@@ -35,7 +35,15 @@ struct Context {
     mobile::RawImage raw_preview;
     int raw_preview_edge = 0;
     mobile::FoliageGateMap foliage_gate;
+    spk_result preview_source{};
+    std::string preview_params;
+    void clear_preview() {
+        spk_result_free(&preview_source);
+        preview_source = {};
+        preview_params.clear();
+    }
     ~Context() {
+        clear_preview();
         if (session)
             spk_session_release(session);
         if (engine)
@@ -93,6 +101,8 @@ void open_rgb(Context *c, const float *rgb, uint32_t w, uint32_t h, const std::s
     if (c->session)
         spk_session_release(c->session);
     c->session = next;
+    // The cached preview belongs to the previous photo, even when the params match.
+    c->clear_preview();
     c->foliage_gate = mobile::build_foliage_gate(rgb, w, h, linear_prophoto);
 }
 mobile::Image16 bitmap_pixels(JNIEnv *e, jobject bitmap) {
@@ -166,22 +176,39 @@ bool is_monochrome_params(const std::string &p, const spk::Json &edits) {
     return false;
 }
 mobile::Image16 render_edit(Context *c, const std::string &p, const spk::Json &edits, bool full,
-                          spk::Json *timings = nullptr, bool transparent_frame = false) {
+                          spk::Json *timings = nullptr, bool transparent_frame = false,
+                          mobile::PreviewAnalysis *analysis = nullptr,
+                          bool cache_preview = false) {
+    if (full) c->clear_preview();
+    const mobile::FoliageGateMap *foliage_gate =
+        is_monochrome_params(p, edits) ? nullptr : &c->foliage_gate;
+    auto edit = [&](const spk_result &source) {
+        auto start = Clock::now();
+        auto out = mobile::apply_edits(source.rgba16, source.width, source.height,
+                                       source.row_stride_px, edits, transparent_frame,
+                                       foliage_gate, c->resources, analysis);
+        if (timings) timings->set("edits_ms", spk::Json(elapsed_ms(start)));
+        return out;
+    };
+    if (!full && cache_preview && c->preview_source.rgba16 && c->preview_params == p)
+        return edit(c->preview_source);
+
     auto start = Clock::now();
     set_params(c, p);
     if (timings) timings->set("set_params_ms", spk::Json(elapsed_ms(start)));
-    const mobile::FoliageGateMap *foliage_gate =
-        is_monochrome_params(p, edits) ? nullptr : &c->foliage_gate;
     spk_result result{};
     try {
         start = Clock::now();
         check(c, spk_render(c->session, full ? "full" : "live", &result));
         if (timings) timings->set("spectral_ms", spk::Json(elapsed_ms(start)));
-        start = Clock::now();
-        auto out = mobile::apply_edits(result.rgba16, result.width, result.height,
-                                       result.row_stride_px, edits, transparent_frame,
-                                       foliage_gate, c->resources);
-        if (timings) timings->set("edits_ms", spk::Json(elapsed_ms(start)));
+        auto out = edit(result);
+        // Retain only the bounded editor preview. Thumbnails do not evict it.
+        if (cache_preview && !full && result.width <= 1024 && result.height <= 1024) {
+            c->clear_preview();
+            c->preview_params = p;
+            c->preview_source = result;
+            result = {};
+        }
         spk_result_free(&result);
         return out;
     } catch (...) {
@@ -338,11 +365,30 @@ extern "C" JNIEXPORT jobject JNICALL Java_app_spektrafilm_NativeEngine_render(JN
 }
 extern "C" JNIEXPORT jobject JNICALL
 Java_app_spektrafilm_NativeEngine_renderEdited(JNIEnv *e, jclass, jlong p, jstring params,
-                                               jstring edits, jboolean full) {
+                                               jstring edits, jboolean full,
+                                               jboolean cache_preview) {
     try {
         const auto options = json(utf(e, edits));
         auto im = render_edit(ctx(p), utf(e, params), options, full, nullptr,
-                              options.at("edge_preserve_alpha").as_bool());
+                              options.at("edge_preserve_alpha").as_bool(), nullptr,
+                              cache_preview);
+        return bitmap(e, im.rgba.data(), im.width, im.height, im.width, im.has_alpha);
+    } catch (const std::exception &ex) {
+        fail(e, ex.what());
+        return nullptr;
+    }
+}
+extern "C" JNIEXPORT jobject JNICALL
+Java_app_spektrafilm_NativeEngine_renderAnalyzed(JNIEnv *e, jclass, jlong p, jstring params,
+                                              jstring edits, jintArray data,
+                                              jboolean return_bitmap) {
+    try {
+        const auto options = json(utf(e, edits));
+        mobile::PreviewAnalysis analysis;
+        auto im = render_edit(ctx(p), utf(e, params), options, false, nullptr,
+                              options.at("edge_preserve_alpha").as_bool(), &analysis, true);
+        e->SetIntArrayRegion(data, 0, jsize(analysis.data.size()), analysis.data.data());
+        if (!return_bitmap || e->ExceptionCheck()) return nullptr;
         return bitmap(e, im.rgba.data(), im.width, im.height, im.width, im.has_alpha);
     } catch (const std::exception &ex) {
         fail(e, ex.what());
@@ -396,6 +442,7 @@ extern "C" JNIEXPORT void JNICALL Java_app_spektrafilm_NativeEngine_closeImage(J
                                                                                jlong p) {
     if (p) {
         auto c = ctx(p);
+        c->clear_preview();
         if (c->session) {
             spk_session_release(c->session);
             c->session = nullptr;

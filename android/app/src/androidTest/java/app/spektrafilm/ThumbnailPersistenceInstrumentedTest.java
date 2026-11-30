@@ -78,7 +78,7 @@ public final class ThumbnailPersistenceInstrumentedTest
     Bitmap red = Bitmap.createBitmap(256, 256, Bitmap.Config.ARGB_8888);
     red.setHasAlpha(false);
     red.eraseColor(Color.RED);
-    main(() -> images.storeDevelopedOwned(id, red, () -> {
+    main(() -> images.storeDevelopedOwned(developed, red, () -> {
       if (Looper.myLooper() != Looper.getMainLooper() && calls.incrementAndGet() == 2) {
         beforeSave.countDown();
         try { return release.await(5, TimeUnit.SECONDS); }
@@ -105,7 +105,7 @@ public final class ThumbnailPersistenceInstrumentedTest
     red.eraseColor(Color.RED);
     main(() -> {
       scroll.setVisibility(View.GONE);
-      images.storeDevelopedOwned(id, red, () -> {
+      images.storeDevelopedOwned(developed, red, () -> {
         if (Looper.myLooper() != Looper.getMainLooper()) {
           beforeSave.countDown();
           try { return release.await(5, TimeUnit.SECONDS); }
@@ -132,6 +132,30 @@ public final class ThumbnailPersistenceInstrumentedTest
     assertEquals("Closed owner cancels receipt", 0, received.get());
   }
 
+  public void testRebuiltEffectsLookReplacesLegacyFile() throws Exception {
+    assertTrue(developed.getParentFile().isDirectory() || developed.getParentFile().mkdirs());
+    java.nio.file.Files.copy(original.toPath(), developed.toPath());
+    File revised = images.developedLook(id, true);
+    Bitmap red = Bitmap.createBitmap(128, 128, Bitmap.Config.ARGB_8888);
+    red.setHasAlpha(false);
+    red.eraseColor(Color.RED);
+    CountDownLatch saved = new CountDownLatch(1);
+    try {
+      main(() -> {
+        images.bind(image, original, revised, null, false);
+        images.setDevelopedListener(ready -> {
+          if (id.equals(ready)) saved.countDown();
+        });
+        images.storeDevelopedOwned(revised, red, () -> true);
+      });
+      assertTrue("Rebuilt look was published", saved.await(5, TimeUnit.SECONDS));
+      assertTrue(revised.isFile());
+      assertFalse("Old look was removed after publication", developed.exists());
+    } finally {
+      main(() -> images.removeDeveloped(id));
+    }
+  }
+
   public void testTransparentFilmLookKeepsAlphaOnDiskAndUsesMatteAtHome() throws Exception {
     Bitmap film = Bitmap.createBitmap(128, 128, Bitmap.Config.ARGB_8888);
     film.eraseColor(0x80334455);
@@ -141,7 +165,7 @@ public final class ThumbnailPersistenceInstrumentedTest
       images.setDevelopedListener(ready -> {
         if (id.equals(ready)) saved.countDown();
       });
-      images.storeDevelopedOwned(id, film, () -> true);
+      images.storeDevelopedOwned(developed, film, () -> true);
     });
     assertTrue("Film preview was published", saved.await(5, TimeUnit.SECONDS));
     File alpha = HomePhotoImages.alphaLook(developed);

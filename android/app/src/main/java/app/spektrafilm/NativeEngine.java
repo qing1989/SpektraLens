@@ -32,7 +32,15 @@ public final class NativeEngine {
 
   public static native void openRaw(long engine, String path, String params, int longEdge);
 
-  public static native Bitmap renderEdited(long engine, String params, String edits, boolean full);
+  public static Bitmap renderEdited(long engine, String params, String edits, boolean full) {
+    return renderEdited(engine, params, edits, full, false);
+  }
+
+  static native Bitmap renderEdited(
+      long engine, String params, String edits, boolean full, boolean cachePreview);
+
+  public static native Bitmap renderAnalyzed(
+      long engine, String params, String edits, int[] data, boolean returnBitmap);
 
   public static native Bitmap editBitmap(Bitmap source, String edits);
 

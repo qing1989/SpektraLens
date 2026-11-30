@@ -202,90 +202,59 @@ public final class EditorInteractionInstrumentedTest
     return null;
   }
 
-  public void testLightLeakStrengthShuffleAndUndo() throws Exception {
-    String amount = "light_leak_amount", seed = "light_leak_seed";
+  public void testFixedLightLeakModesShuffleAndUndo() throws Exception {
     page(5, "基础");
     main(
         () -> {
-          AdjustmentSeekBar strength = bar(amount);
-          assertEquals(0, strength.getProgress());
-          assertFalse(settings().has(seed));
-          String initial = settings().toString();
-          float y = strength.getHeight() / 2f;
-          float left = strength.getPaddingLeft();
-          float right = strength.getWidth() - strength.getPaddingRight();
-          event(strength, MotionEvent.ACTION_DOWN, left, y);
-          event(strength, MotionEvent.ACTION_MOVE, right, y);
-          assertEquals(100, strength.getProgress());
-          event(strength, MotionEvent.ACTION_MOVE, left, y);
-          event(strength, MotionEvent.ACTION_UP, left, y);
-          assertEquals(initial, settings().toString());
-          assertTrue(history("undoStack").isEmpty());
-          change(strength);
-          assertEquals(100, settings().getInt(amount));
-          assertTrue(settings().getInt(seed) > 0);
-          assertEquals(1, history("undoStack").size());
-          historyStep(false);
-          assertEquals(0, bar(amount).getProgress());
-          assertFalse(settings().has(seed));
-        });
-    main(
-        () -> {
+          View off = tagged("editor.light_leak.off");
+          View color = tagged("editor.light_leak.color");
+          View leader = tagged("editor.light_leak.first_roll");
           View shuffle = tagged("editor.light_leak.shuffle");
-          assertNotNull(shuffle);
-          LinearLayout strengthRow = (LinearLayout) bar(amount).getParent();
-          View strengthHeader = strengthRow.getChildAt(0);
-          assertEquals(strengthRow.getLeft() + strengthHeader.getLeft()
-              + strengthHeader.getPaddingLeft(), shuffle.getLeft());
-          assertEquals(strengthRow.getLeft() + strengthHeader.getRight()
-              - strengthHeader.getPaddingRight(), shuffle.getRight());
+          assertTrue(off.isSelected());
+          assertFalse(shuffle.isEnabled());
+          assertTrue(color.performClick());
+          assertEquals(100, settings().getInt("light_leak_amount"));
+          assertEquals("top_color_glow", settings().getString("light_leak_mode"));
+          assertEquals(3, settings().getInt("light_leak_layout"));
+          assertEquals(0, settings().getInt("light_leak_placement"));
+          assertFalse(settings().has("light_leak_seed"));
+          assertTrue(shuffle.isEnabled());
+          int first = settings().getInt("light_leak_placement");
           assertTrue(shuffle.performClick());
-          int first = settings().getInt(seed);
-          assertEquals(50, bar(amount).getProgress());
-          assertEquals(50, settings().getInt(amount));
+          assertTrue(first != settings().getInt("light_leak_placement"));
           assertEquals(1, history("undoStack").size());
-          change(bar(amount));
-          assertEquals(100, settings().getInt(amount));
-          assertEquals(first, settings().getInt(seed));
-          assertTrue(shuffle.performClick());
-          int second = settings().getInt(seed);
-          assertTrue(first != second);
-          assertEquals(100, settings().getInt(amount));
-          assertEquals(3, history("undoStack").size());
-          assertFalse(renderParameters().has(seed));
           historyStep(false);
-          assertEquals(first, settings().getInt(seed));
-          historyStep(true);
-          assertEquals(second, settings().getInt(seed));
-          assertEquals(100, bar(amount).getProgress());
-        });
-    main(
-        () -> {
-          int current = settings().getInt(seed);
-          doubleTap(bar(amount), bar(amount).thumbCenterX());
-          assertEquals(0, settings().getInt(amount));
-          assertEquals(current, settings().getInt(seed));
+          assertEquals(first, settings().getInt("light_leak_placement"));
+          assertTrue(leader.performClick());
+          assertEquals("leader_burn", settings().getString("light_leak_mode"));
+          assertEquals(100, settings().getInt("light_leak_amount"));
+          assertTrue(off.performClick());
+          assertFalse(settings().has("light_leak_amount"));
+          assertFalse(settings().has("light_leak_mode"));
+          assertFalse(shuffle.isEnabled());
         });
   }
 
-  public void testLightLeakModePreservesStrengthAndCanBeUndone() throws Exception {
+  public void testLegacyLightLeakKeepsRenderingUntilReselected() throws Exception {
     page(5, "基础");
     main(
         () -> {
-          assertTrue(tagged("editor.light_leak.color").isSelected());
-          assertTrue(tagged("editor.light_leak.first_roll").performClick());
-          assertEquals(0, bar("light_leak_amount").getProgress());
-          assertTrue(tagged("editor.light_leak.shuffle").performClick());
-          assertEquals(50, bar("light_leak_amount").getProgress());
+          setting("light_leak_amount", 50);
+          setting("light_leak_mode", "first_roll");
+          setting("light_leak_seed", 42);
+          call("buildPanel");
+          assertEquals("Legacy recipe must not migrate on open", 50,
+              settings().getInt("light_leak_amount"));
           assertEquals("first_roll", settings().getString("light_leak_mode"));
-          int seed = settings().getInt("light_leak_seed");
-          assertTrue(tagged("editor.light_leak.color").performClick());
-          assertEquals(50, bar("light_leak_amount").getProgress());
-          assertEquals(seed, settings().getInt("light_leak_seed"));
-          historyStep(false);
+          assertEquals(42, settings().getInt("light_leak_seed"));
           assertTrue(tagged("editor.light_leak.first_roll").isSelected());
-          assertEquals(50, bar("light_leak_amount").getProgress());
-          assertEquals(seed, settings().getInt("light_leak_seed"));
+          View shuffle = tagged("editor.light_leak.shuffle");
+          assertTrue(shuffle.isEnabled());
+          assertTrue(shuffle.performClick());
+          assertEquals("leader_burn", settings().getString("light_leak_mode"));
+          assertEquals(100, settings().getInt("light_leak_amount"));
+          assertEquals(3, settings().getInt("light_leak_layout"));
+          assertFalse(settings().has("light_leak_seed"));
         });
   }
 

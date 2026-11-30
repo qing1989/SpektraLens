@@ -692,12 +692,177 @@ void check_film_cards(const std::string &resources) {
           "Missing bundled inter_card.ttf");
     std::cout << "Film cards: white & black cards (landscape/portrait), canister blit, typography, and 25 assets passed\n";
 }
+
+void check_fixed_light_leaks() {
+    constexpr int width = 180, height = 120;
+    constexpr uint16_t gray = 92 * 257;
+    auto pixel = [](const mobile::Image16 &image, int x, int y) {
+        return image.rgba.data() + (size_t(y) * image.width + x) * 4;
+    };
+    for (const std::string mode : {"top_color_glow", "leader_burn"}) {
+        auto edits = spk::Json::object();
+        edits.set("light_leak_mode", spk::Json(mode));
+        auto render = [&](int w, int h, int amount) {
+            std::vector<uint16_t> source(size_t(w) * h * 4, gray);
+            for (size_t i = 3; i < source.size(); i += 4) source[i] = 65535;
+            edits.set("light_leak_amount", spk::Json(double(amount)));
+            return mobile::apply_edits(source.data(), w, h, w, edits);
+        };
+        const auto original = render(width, height, 0);
+        const auto result = render(width, height, 100);
+        check(std::all_of(original.rgba.begin(), original.rgba.end(),
+                          [](uint16_t c) { return c == gray || c == 65535; }),
+              "Disabled preset altered the original");
+        edits.set("light_leak_seed", spk::Json(42.0));
+        check(result.rgba == render(width, height, 25).rgba,
+              "Fixed preset changed with a legacy strength or seed");
+        const auto enlarged = render(width * 3, height * 3, 100);
+        const auto portrait = render(height, width, 100);
+        const bool glow = mode == "top_color_glow";
+        for (int y = 0; y < height; ++y)
+            for (int x = 0; x < width; ++x) {
+                const auto *at = pixel(result, x, y);
+                for (int k = 0; k < 3; ++k) {
+                    if (glow ? (y + .5f) / height >= .65f : (x + .5f) / width >= .34f)
+                        check(at[k] == gray, "Fixed preset changed the untouched area");
+                    check(std::abs(int(pixel(enlarged, 3 * x + 1, 3 * y + 1)[k]) - at[k]) <= 2,
+                          "Fixed preset geometry shifted with resolution");
+                }
+            }
+        if (glow) {
+            const auto *pale = pixel(result, width / 2, 0);
+            const auto *warm = pixel(result, width - 5, height / 5);
+            check(pale[2] > 215 * 257 && warm[0] > warm[1] + 55 * 257 &&
+                  warm[1] > warm[2] + 20 * 257, "Top glow lost its pale top or its orange corner");
+            check(pixel(portrait, height / 2, 0)[0] > 235 * 257,
+                  "Top glow moved away from the top in portrait");
+        } else {
+            const auto *core = pixel(result, width / 8, height / 2);
+            const auto *rim = pixel(result, width / 4, height / 2);
+            // The burn now thins towards the frame, so the rim is warm rather than blown white.
+            check(core[0] > core[1] && core[1] > core[2] && core[2] > 205 * 257 &&
+                  rim[0] > 200 * 257 && rim[1] > 175 * 257 && rim[2] < 125 * 257,
+                  "Leader burn lost its cream core or yellow rim");
+            check(pixel(portrait, height / 8, width / 2)[2] > 215 * 257,
+                  "Leader burn moved away from the left in portrait");
+        }
+        // The colour wash mirrors when it enters from the opposite edge (slot bit 1). The leader
+        // burn always crosses from the left, so its slots vary depth, raggedness and rim instead.
+        edits.set("light_leak_placement", spk::Json(glow ? 2.0 : 1.0));
+        const auto opposite = render(width, height, 100);
+        check(opposite.rgba != result.rgba && opposite.rgba == render(width, height, 100).rgba,
+              "Shuffle must change the placement persistently");
+        if (glow) {
+            for (int y = 0; y < height; ++y)
+                for (int x = 0; x < width; ++x) {
+                    const auto *expected = pixel(result, x, height - 1 - y);
+                    const auto *actual = pixel(opposite, x, y);
+                    check(std::equal(expected, expected + 4, actual),
+                          "Opposite entry must mirror the wash");
+                }
+        } else {
+            const auto *shallow = pixel(result, width / 4, height / 2);
+            const auto *deep = pixel(opposite, width / 4, height / 2);
+            check(deep[0] != shallow[0] || deep[2] != shallow[2],
+                  "Leader burn depth did not change with the slot");
+            check(pixel(opposite, 4, height / 2)[2] > 215 * 257,
+                  "Leader burn must keep entering from the left");
+        }
+        edits.set("light_leak_placement", spk::Json(8.0));
+        const auto alternate = render(width, height, 100);
+        check(alternate.rgba != result.rgba && alternate.rgba != opposite.rgba,
+              "Missing preset variant");
+        edits.set("light_leak_monochrome", spk::Json(true));
+        const auto mono = render(width, height, 100);
+        for (size_t i = 0; i < mono.rgba.size(); i += 4)
+            check(mono.rgba[i] == mono.rgba[i + 1] && mono.rgba[i + 1] == mono.rgba[i + 2],
+                  "Fixed preset tinted a monochrome scan");
+        if (glow) {
+            edits.set("light_leak_monochrome", spk::Json(false));
+            std::array<mobile::Image16, 3> colors;
+            const int placements[] = {32, 44, 56};
+            for (int i = 0; i < 3; ++i) {
+                edits.set("light_leak_placement", spk::Json(double(placements[i])));
+                colors[i] = render(width, height, 100);
+                check(colors[i].rgba != result.rgba, "New color wash must differ from original");
+                check(pixel(colors[i], width - 4, height - 4)[0] == gray,
+                      "Edge light must leave the far side unchanged");
+            }
+            const auto *red = pixel(colors[0], width - 4, 4);
+            const auto *amber = pixel(colors[1], width - 4, height / 5);
+            const auto *blue = pixel(colors[2], width - 4, height / 5);
+            check(red[0] > red[1] * 2 && amber[0] > amber[1] && amber[1] > amber[2]
+                      && blue[2] > blue[1] && blue[1] > blue[0],
+                  "Crimson, amber and blue-white need distinct channel profiles");
+        } else {
+            edits.set("light_leak_monochrome", spk::Json(false));
+            for (int slot = 0; slot < 16; ++slot) {
+                edits.set("light_leak_placement", spk::Json(double(slot)));
+                const auto leader = render(1000, 600, 100);
+                for (int y = 0; y < 600; ++y) {
+                    check(pixel(leader, 0, y)[2] > 215 * 257 &&
+                              pixel(leader, 450, y)[2] == gray,
+                          "Leader must enter from the left and fade back to the source");
+                    for (int x = 130; x < 450; ++x) {
+                        check(std::abs(int(pixel(leader, x, y)[0]) -
+                                       int(pixel(leader, x - 1, y)[0])) < 12 * 257,
+                              "Leader feather must remain continuous at every depth");
+                    }
+                }
+            }
+        }
+    }
+    std::cout << "Fixed light leaks: independent of stored strength/seed, color, framing, scale and monochrome\n";
+}
+}
+
+static void test_preview_analysis() {
+    const uint32_t w = 120, h = 84;
+    std::vector<uint16_t> pixels(size_t(w) * h * 4);
+    for (size_t i = 0; i < pixels.size(); i += 4) {
+        pixels[i] = 40 * 257;
+        pixels[i + 1] = 80 * 257;
+        pixels[i + 2] = 120 * 257;
+        pixels[i + 3] = 65535;
+    }
+    auto edits = spk::Json::object();
+    mobile::PreviewAnalysis identity;
+    auto plain = mobile::apply_edits(pixels.data(), w, h, w, edits, false, nullptr, "", &identity);
+    check(plain.rgba == pixels, "Identity analysis must reuse preview");
+    check(identity.data[4 + 40] == int(w * h) &&
+          identity.data[4 + 256 + 80] == int(w * h) &&
+          identity.data[4 + 512 + 120] == int(w * h), "Incorrect channel bins");
+    edits.set("geo_w", spk::Json(0.5));
+    edits.set("geo_turns", spk::Json(1.0));
+    edits.set("edge_style", spk::Json(std::string("135_black")));
+    edits.set("edge_amount", spk::Json(14.0));
+    edits.set("date_enabled", spk::Json(true));
+    edits.set("date_text", spk::Json(std::string("2026.11.30")));
+    mobile::PreviewAnalysis decorated;
+    auto framed = mobile::apply_edits(pixels.data(), w, h, w, edits, true, nullptr, "", &decorated);
+    auto reference = mobile::apply_edits(pixels.data(), w, h, w, edits, true);
+    check(framed.rgba == reference.rgba && framed.has_alpha == reference.has_alpha,
+          "Analysis changed the composed preview");
+    check(decorated.data[0] > 0 && decorated.data[1] > 0 &&
+          decorated.data[2] == int(h) && decorated.data[3] == int(w / 2),
+          "Wrong photo bounds for rotated crop with frame");
+    check(decorated.data[4 + 40] == int(w * h / 2) &&
+          decorated.data[4 + 256 + 80] == int(w * h / 2) &&
+          decorated.data[4 + 512 + 120] == int(w * h / 2),
+          "Decorations entered the histogram");
+    edits.set("light_leak_amount", spk::Json(100.0));
+    mobile::PreviewAnalysis leak;
+    mobile::apply_edits(pixels.data(), w, h, w, edits, true, nullptr, "", &leak);
+    check(leak.data != decorated.data, "Light leak must contribute to the histogram");
+    std::cout << "Preview RGB analysis: bins, rotated crop, light leak and unchanged composition\n";
 }
 
 int main(int argc, char **argv) {
     try {
         check(argc == 3, "Usage: export_quality_test resources output");
         check_light_leak();
+        check_fixed_light_leaks();
+        test_preview_analysis();
         check_highlight_expansion();
         check_film_border();
         check_date_imprint();

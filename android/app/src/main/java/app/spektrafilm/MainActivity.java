@@ -56,13 +56,19 @@ public final class MainActivity extends Activity {
   private static final int REQUEST_IMPORT_FILES = 42;
   private static final PathInterpolator EDITOR_EASING = new PathInterpolator(.2f, 0f, 0f, 1f);
   private static final int GALLERY_SOURCE_MIN_EDGE = 384;
-  private static final int GALLERY_WARM_COUNT = 3;
+  private static final int GALLERY_WARM_COUNT = 9;
   private static final long GALLERY_CACHE_BYTES = 24L * 1024 * 1024;
   private static final String LIGHT_LEAK_AMOUNT = "light_leak_amount";
   private static final String LIGHT_LEAK_SEED = "light_leak_seed";
+  private static final String LIGHT_LEAK_PLACEMENT = "light_leak_placement";
+  private static final String LIGHT_LEAK_LAYOUT = "light_leak_layout";
+  private static final int CURRENT_LIGHT_LEAK_LAYOUT = 3;
   private static final String LIGHT_LEAK_MODE = "light_leak_mode";
+  private static final String LIGHT_LEAK_MONOCHROME = "light_leak_monochrome";
   private static final String FIRST_ROLL_LEAK = "first_roll";
-  private static final int LIGHT_LEAK_START_AMOUNT = 50;
+  private static final String TOP_COLOR_GLOW = "top_color_glow";
+  private static final String LEADER_BURN = "leader_burn";
+  private static final int FIXED_LIGHT_LEAK_AMOUNT = 100;
   private UpdateController updates;
   private final Set<String> favoriteFilms = new LinkedHashSet<>();
   private final Map<String, ImageView> filmBadges = new HashMap<>();
@@ -187,6 +193,22 @@ public final class MainActivity extends Activity {
   private volatile String edgePhotoKey = "";
   private volatile String edgePrint = "";
   private volatile boolean edgeBusy;
+  private boolean edgeWarmScheduled;
+  private String edgeHydratedPrint = "";
+  /** Gallery order, also the order border samples are warmed and rendered in. */
+  private static final FrameStyle[] EDGE_STYLES = {
+    FrameStyle.NONE,
+    FrameStyle.WHITE,
+    FrameStyle.INSTANT,
+    FrameStyle.BLACK_135,
+    FrameStyle.WARM_135,
+    FrameStyle.SILVER_135,
+    FrameStyle.SLIDE,
+    FrameStyle.MEDIUM_120,
+    FrameStyle.SHEET,
+    FrameStyle.FILM_CARD_WHITE,
+    FrameStyle.FILM_CARD_BLACK
+  };
   private final Runnable edgeRefreshRunnable = this::pumpEdgeThumbs;
   private TextView frameCurrentStyleView;
   private View frameWidthSection, frameNumberSection, frameCaptionSection;
@@ -226,6 +248,7 @@ public final class MainActivity extends Activity {
   private int warmIndex;
   private final ArrayList<String> warmStocks = new ArrayList<>();
   private final Set<String> thumbFailed = new HashSet<>();
+  private final Map<String, Integer> thumbRetries = new HashMap<>();
   private int previewWorkTicket = -1;
   // 面板每次重建都会换掉 ImageView，所以渲染完成时不能只认建时的那个引用。
   private final Map<String, ImageView> thumbTargets = new HashMap<>();
@@ -290,6 +313,16 @@ public final class MainActivity extends Activity {
   private ExportSheet exportSheet;
   private int selectedTab;
   private boolean panelCollapsed;
+  private static final String HISTOGRAM_OPEN_PREF = "histogram_open";
+  private boolean histogramOpen;
+  private volatile boolean histogramVisible;
+  private int histogramPendingRevision = -1;
+  private HistogramPanel histogramPanel;
+  private View lightLeakShuffle;
+  /** The histogram may occupy index 0, so keep a reference to the scrolling body. */
+  private View panelBody;
+  private ImageButton histogramButton;
+  private PreviewAnalysis previewAnalysis;
   private ValueAnimator panelAnimator;
   private String filmCategory = "全部";
   private final ArrayList<Frame> library = new ArrayList<>();
@@ -450,6 +483,7 @@ public final class MainActivity extends Activity {
         32L * 1024 * 1024);
     updates = new UpdateController(this);
     prefs = getSharedPreferences("darkroom", MODE_PRIVATE);
+    histogramOpen = prefs.getBoolean(HISTOGRAM_OPEN_PREF, false);
     AppStyle.loadTheme(this);
     syncStyleAliases();
     Haptics.enabled = prefs.getBoolean("haptics_enabled", true);
@@ -1050,6 +1084,15 @@ public final class MainActivity extends Activity {
         resetButton, new FrameLayout.LayoutParams(-2, dp(32), Gravity.CENTER));
     LinearLayout viewActions = horizontal();
     viewActions.setGravity(Gravity.CENTER_VERTICAL);
+    histogramPanel = new HistogramPanel(this);
+    histogramPanel.setFrame(previewAnalysis);
+    histogramButton =
+        iconButton(R.drawable.ic_editor_histogram, "直方图", this::toggleHistogram);
+    histogramButton.setTooltipText("直方图");
+    histogramButton.setImageTintList(AppStyle.accentToggleTint());
+    controls.add(histogramButton);
+    viewActions.addView(histogramButton, new LinearLayout.LayoutParams(dp(40), dp(40)));
+    syncHistogramVisibility();
     FrameLayout cropSlot = new FrameLayout(this);
     cropButton = iconButton(R.drawable.ic_editor_crop, "裁切", this::openCropPage);
     cropButton.setTag("editor.crop");
@@ -1187,6 +1230,7 @@ public final class MainActivity extends Activity {
         previewColumn.setLayoutParams(new LinearLayout.LayoutParams(-1, previewHeightPx()));
         toolsColumn.setLayoutParams(new LinearLayout.LayoutParams(-1, -2));
       }
+      positionHistogram();
       updatePanelHeight();
       refreshEditorStrip(false);
       updatePhotoStageHeight();
@@ -1208,7 +1252,7 @@ public final class MainActivity extends Activity {
 
   private void fixPanelContentHeight(boolean animating) {
     if (panel.getChildCount() == 0) return;
-    View content = panel.getChildAt(0);
+    View content = panelBody != null ? panelBody : panel.getChildAt(0);
     LinearLayout.LayoutParams layout = (LinearLayout.LayoutParams) content.getLayoutParams();
     // 外层负责裁切收放，内部 ScrollView 保持完整高度，避免视口逐帧变小导致滚动跳动。
     layout.height = animating ? dp(panelHeight()) : 0;
@@ -2018,6 +2062,7 @@ public final class MainActivity extends Activity {
       homeThumbPaused = false;
       homeScreen.setVisibility(View.VISIBLE);
       editorScreen.setVisibility(View.GONE);
+      syncHistogramVisibility();
       saveDevelopedLook();
       if (!batchImportRunning && !selectionActive()) setHomeImportHint(idleHomeHint());
       if (activeHomeTab != HomeTab.HOME) selectHomeTab(HomeTab.HOME);
@@ -2043,7 +2088,7 @@ public final class MainActivity extends Activity {
     if (frame == null || !frame.id.equals(developedPhotoId)
         || !frame.params.equals(developedRecipe)) return;
     homeThumbJobs.invalidate(frame.id);
-    homeImages.storeDeveloped(frame.id, developed);
+    homeImages.storeDeveloped(developedLook(frame), developed);
     storedHomeLook = developed;
     storedHomeLookId = frame.id;
     syncHeroLook();
@@ -2068,7 +2113,7 @@ public final class MainActivity extends Activity {
       return;
     }
     File heroFile = new File(recent.path);
-    homeImages.bind(homeHero, heroFile, developedLook(recent.id), null, true);
+    homeImages.bind(homeHero, heroFile, developedLook(recent), null, true);
     homeHero.setClickable(true);
     homeHero.setFocusable(true);
     homeHero.setContentDescription("编辑 " + PhotoLabels.title(recent.name));
@@ -2078,12 +2123,21 @@ public final class MainActivity extends Activity {
         });
   }
 
-  private File developedLook(String id) {
-    return id == null ? null : new File(new File(getFilesDir(), "developed"), id + ".jpg");
+  private File developedLook(Frame frame) {
+    if (frame == null || frame.id == null) return null;
+    boolean revised = false;
+    if (frame.params != null) {
+      try {
+        revised = usesFixedLightLeak(new JSONObject(frame.params));
+      } catch (JSONException ignored) {
+        // Unreadable recipes keep the legacy look file.
+      }
+    }
+    return homeImages.developedLook(frame.id, revised);
   }
 
   private boolean hasDevelopedLook(Frame frame) {
-    File jpeg = developedLook(frame.id);
+    File jpeg = developedLook(frame);
     FrameStyle style = FrameStyle.NONE;
     if (frame.params != null) {
       try {
@@ -2332,6 +2386,7 @@ public final class MainActivity extends Activity {
     compared = null;
     developedPhotoId = null;
     developedRecipe = null;
+    setPreviewAnalysis(null);
     scheduleLibraryWrite();
     showHome();
   }
@@ -2341,6 +2396,7 @@ public final class MainActivity extends Activity {
     homeThumbPaused = true;
     homeScreen.setVisibility(View.GONE);
     editorScreen.setVisibility(View.VISIBLE);
+    syncHistogramVisibility();
     refreshEditorStrip(true);
     homeImages.loadVisible();
     main.postDelayed(this::warmGalleryThumbs, 900);
@@ -2355,6 +2411,80 @@ public final class MainActivity extends Activity {
 
   private boolean isCurrentTool(int tool) {
     return selectedTab == tool || (tool == 0 && selectedTab == 1);
+  }
+
+  private boolean isAdjustTool() {
+    return selectedTab == 2;
+  }
+
+  private void toggleHistogram() {
+    if (!isAdjustTool() || exporting || activeImport != null) return;
+    histogramOpen = !histogramOpen;
+    prefs.edit().putBoolean(HISTOGRAM_OPEN_PREF, histogramOpen).apply();
+    if (histogramOpen && panelCollapsed) togglePanelVisibility();
+    else syncHistogramVisibility();
+    updateEditorLayout();
+  }
+
+  private void syncHistogramVisibility() {
+    if (histogramPanel == null) return;
+    boolean inAdjust = isAdjustTool();
+    boolean visible = inAdjust && histogramOpen && !panelCollapsed;
+    histogramVisible = visible && editorScreen.getVisibility() == View.VISIBLE;
+    histogramPanel.setVisibility(visible ? View.VISIBLE : View.GONE);
+    if (histogramButton != null) {
+      histogramButton.setVisibility(inAdjust ? View.VISIBLE : View.GONE);
+      histogramButton.setSelected(inAdjust && histogramOpen);
+      histogramButton.setContentDescription(histogramOpen ? "收起直方图" : "直方图");
+    }
+    requestHistogramAnalysis();
+  }
+
+  private void positionHistogram() {
+    if (histogramPanel == null || editor == null || !isAdjustTool()) return;
+    histogramPanel.setCompact(panelHeight() < 320);
+    if (histogramPanel.getParent() != panel) {
+      panel.addView(histogramPanel, 0, new LinearLayout.LayoutParams(-1, -2));
+    }
+  }
+
+  private void requestHistogramAnalysis() {
+    if (!histogramVisible || !ready || renderer == null
+        || exporting || activeImport != null || destroyed
+        || source == null || developed == null
+        || previewAnalysis != null || mainPreviewPending() || histogramPendingRevision == revision
+        || !activeId.equals(developedPhotoId) || !settings.toString().equals(developedRecipe)) return;
+    int ticket = revision;
+    histogramPendingRevision = ticket;
+    Bitmap input = source;
+    File original = sourceFile;
+    boolean raw = sourceRaw;
+    String params = params();
+    String edits = editParams(settings, sourceMetadata, true);
+    worker.execute(() -> {
+      PreviewAnalysis result = null;
+      boolean hidden = !histogramVisible;
+      try {
+        if (ticket == revision && !hidden && !destroyed) {
+          ensureOpen(input, original, raw, params);
+          result = renderer.analyzePreview(params, edits);
+        }
+      } catch (Exception error) {
+        android.util.Log.w("SpektraLensAndroid", "Histogram analysis unavailable", error);
+      }
+      PreviewAnalysis analysis = result;
+      main.post(() -> {
+        if (histogramPendingRevision == ticket) histogramPendingRevision = -1;
+        if (ticket != revision || destroyed || previewAnalysis != null) return;
+        if (analysis != null) setPreviewAnalysis(analysis);
+        else if (hidden) requestHistogramAnalysis();
+      });
+    });
+  }
+
+  private void setPreviewAnalysis(PreviewAnalysis next) {
+    if (histogramPanel != null) histogramPanel.setFrame(next);
+    previewAnalysis = next;
   }
 
   private void finishPendingSliderTaps() {
@@ -2407,6 +2537,7 @@ public final class MainActivity extends Activity {
   /** Flips only presentation state; selectedTab retains the last tool and secondary tab. */
   private void togglePanelVisibility() {
     panelCollapsed = !panelCollapsed;
+    syncHistogramVisibility();
     // 不重建参数内容：保留面板滚动位置、二级页签、画廊 View 和已完成的缩略图。
     buildToolNavigation();
     animatePanel();
@@ -2562,6 +2693,7 @@ public final class MainActivity extends Activity {
     }
     controls.removeIf(v -> descendant(v, panel));
     clearFavoriteMenu();
+    lightLeakShuffle = null;
     panel.removeAllViews();
     filmScrollRef = null;
     filmGridRef = null;
@@ -2602,6 +2734,7 @@ public final class MainActivity extends Activity {
     panelTopFade.setAlpha(0f);
     body.addView(panelTopFade, new FrameLayout.LayoutParams(-1, dp(26), Gravity.TOP));
     scroll.setOnScrollChangeListener((v, x, y, oldX, oldY) -> updatePanelFade());
+    panelBody = body;
     panel.addView(body, new LinearLayout.LayoutParams(-1, 0, 1));
     editor = vertical();
     // 外层面板顶圆角 20dp，顶部和左右留 16dp 同心呼吸空间，避免首行控件撞圆角或顶边发挤。
@@ -2612,6 +2745,8 @@ public final class MainActivity extends Activity {
         (v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) ->
             panel.post(this::updatePanelFade));
     scroll.addView(editor);
+    positionHistogram();
+    syncHistogramVisibility();
     if (!preserveTransition) updateEditorLayout();
     if (selectedTab <= 1) {
       LinearLayout modes = horizontal();
@@ -2741,6 +2876,9 @@ public final class MainActivity extends Activity {
       final int stride = thumbSize + thumbGap;
       final int cardHeight = thumbSize + 7 + labelHeight + 4;
       syncThumbCache();
+      // The active card is the one the user is looking at: give it a fresh render chance even
+      // if an earlier transient failure (renderer restart, OOM) had marked it unavailable.
+      thumbFailed.remove(settings.optString("film_stock"));
       thumbTargets.clear();
       filmBadges.clear();
       filmFrames.clear();
@@ -2755,6 +2893,22 @@ public final class MainActivity extends Activity {
         for (Stock stock : films)
           if (filmCategory.equals("全部") || filmCategory.equals(category(stock)))
             visibleStocks.add(stock);
+      }
+      if (!visibleStocks.isEmpty()) {
+        // Fill the active card and the first screen from this session's exact neutral files
+        // before the first frame; the remaining cards continue to render in the background.
+        List<String> hydrate = new ArrayList<>();
+        String selectedStock = settings.optString("film_stock");
+        for (Stock stock : visibleStocks)
+          if (stock.id.equals(selectedStock)) {
+            hydrate.add(stock.id);
+            break;
+          }
+        for (Stock stock : visibleStocks) {
+          if (hydrate.size() >= 8) break;
+          if (!hydrate.contains(stock.id)) hydrate.add(stock.id);
+        }
+        hydrateFilmSamplesFromDisk(hydrate, 8);
       }
       if (filmCategory.equals("收藏") && visibleStocks.isEmpty()) {
         TextView empty = text("长按胶片可收藏", AppStyle.TYPE_BODY, MUTED);
@@ -2803,6 +2957,9 @@ public final class MainActivity extends Activity {
             thumb.setTag(stock.id);
             thumb.setBackground(box(AppStyle.CONTROL, 9f));
             thumb.setClipToOutline(true);
+            Bitmap cachedThumb = filmThumbs.get(stock.id);
+            if (cachedThumb != null && !cachedThumb.isRecycled())
+              thumb.setImageBitmap(cachedThumb);
             frame.addView(thumb, new FrameLayout.LayoutParams(-1, -1));
             card.addView(frame, new LinearLayout.LayoutParams(-1, -2));
 
@@ -2899,6 +3056,9 @@ public final class MainActivity extends Activity {
           thumb.setTag(stock.id);
           thumb.setBackground(box(AppStyle.CONTROL, 9f));
           thumb.setClipToOutline(true);
+          Bitmap cachedThumb = filmThumbs.get(stock.id);
+          if (cachedThumb != null && !cachedThumb.isRecycled())
+            thumb.setImageBitmap(cachedThumb);
           frame.addView(thumb, new FrameLayout.LayoutParams(-1, -1));
           add(card, frame, thumbSize, thumbSize);
 
@@ -3936,19 +4096,7 @@ public final class MainActivity extends Activity {
   private void addFrameStyleCards(LinearLayout parent, FrameStyle selected) {
     // Ordered by darkroom mental model: None -> Paper/Instant (free export) -> 35mm ->
     // Medium/Large format -> Archive cards.
-    FrameStyle[] styles = {
-      FrameStyle.NONE,
-      FrameStyle.WHITE,
-      FrameStyle.INSTANT,
-      FrameStyle.BLACK_135,
-      FrameStyle.WARM_135,
-      FrameStyle.SILVER_135,
-      FrameStyle.SLIDE,
-      FrameStyle.MEDIUM_120,
-      FrameStyle.SHEET,
-      FrameStyle.FILM_CARD_WHITE,
-      FrameStyle.FILM_CARD_BLACK
-    };
+    FrameStyle[] styles = EDGE_STYLES;
     edgeSlots.clear();
 
     // Orientation-aware compact darkroom tray dimensions: leaves border width & date switch
@@ -4279,16 +4427,14 @@ public final class MainActivity extends Activity {
    * <p>When only tuning or border width changes on the same photo, stale bitmaps stay visible on
    * screen until their fresh replacements arrive (stale-while-revalidate) instead of flashing gray.
    */
-  private void pumpEdgeThumbs() {
-    if (destroyed || !ready || renderer == null || edgeSlots.isEmpty()) return;
-    String photo = currentEdgePhotoKey();
-    String print = edgeFingerprint();
-    String basePrint = edgeBaseFingerprint();
+  /** Keeps the edge caches, their fingerprints and the base bitmap in one generation. */
+  private void syncEdgeCaches(String photo, String print, String basePrint) {
     boolean photoChanged = !photo.equals(edgePhotoKey);
     if (photoChanged) {
       edgePhotoKey = photo;
       edgePrint = print;
       edgeBasePrint = "";
+      edgeHydratedPrint = "";
       Bitmaps.release(edgeBaseBitmap);
       edgeBaseBitmap = null;
       for (EdgeSlot slot : new java.util.ArrayList<>(edgeSlots)) slot.sample.clearSample();
@@ -4305,6 +4451,18 @@ public final class MainActivity extends Activity {
         edgeBaseBitmap = null;
       }
     }
+  }
+
+  private void pumpEdgeThumbs() {
+    if (destroyed || !ready || renderer == null || edgeSlots.isEmpty()) return;
+    String photo = currentEdgePhotoKey();
+    String print = edgeFingerprint();
+    String basePrint = edgeBaseFingerprint();
+    syncEdgeCaches(photo, print, basePrint);
+    if (edgeThumbs.isEmpty() && !print.equals(edgeHydratedPrint)) {
+      edgeHydratedPrint = print;
+      hydrateEdgeSamplesFromDisk(print);
+    }
 
     java.util.ArrayList<String> missing = new java.util.ArrayList<>();
     for (EdgeSlot slot : new java.util.ArrayList<>(edgeSlots)) {
@@ -4320,6 +4478,78 @@ public final class MainActivity extends Activity {
     if (missing.isEmpty()) return;
     // Always render strictly in gallery display order starting from the first tile.
     requestEdgeThumbs(missing, print, basePrint);
+  }
+
+  /**
+   * Renders the 11 border samples while the user is still on another tool, so opening the border
+   * page attaches finished bitmaps instead of starting an engine/CPU batch in front of them.
+   */
+  private void warmEdgeThumbs() {
+    edgeWarmScheduled = false;
+    if (destroyed || !ready || renderer == null || exporting || activeImport != null
+        || source == null || editorScreen == null
+        || editorScreen.getVisibility() != View.VISIBLE || !edgeSlots.isEmpty()) return;
+    syncEdgeCaches(currentEdgePhotoKey(), edgeFingerprint(), edgeBaseFingerprint());
+    if (edgeBusy || thumbBusy || mainPreviewPending() || previewWorkTicket == revision) {
+      scheduleEdgeWarm(500);
+      return;
+    }
+    java.util.ArrayList<String> missing = new java.util.ArrayList<>();
+    String print = edgeFingerprint();
+    for (FrameStyle style : EDGE_STYLES) {
+      String id = style.id;
+      Bitmap cached = edgeThumbs.get(id);
+      if (cached != null && !cached.isRecycled() && print.equals(edgeThumbPrints.get(id))) continue;
+      if (edgeFailed.contains(id) || missing.contains(id)) continue;
+      missing.add(id);
+    }
+    if (missing.isEmpty()) return;
+    requestEdgeThumbs(missing, print, edgeBaseFingerprint());
+  }
+
+  private void scheduleEdgeWarm(long delay) {
+    if (destroyed || edgeWarmScheduled || !edgeSlots.isEmpty()) return;
+    edgeWarmScheduled = true;
+    main.postDelayed(
+        () -> {
+          edgeWarmScheduled = false;
+          warmEdgeThumbs();
+        },
+        delay);
+  }
+
+  /**
+   * The first frame after opening the border page can attach last session's exact sample files
+   * before layout, so a cold entry does not start from eleven gray placeholders.
+   */
+  private void hydrateEdgeSamplesFromDisk(String print) {
+    if (edgeDiskCache == null || sourceFile == null) return;
+    try {
+      String renderParams = params();
+      String baseEdits = editParams(settings, sourceMetadata);
+      String photoKey = ThumbnailDiskCache.key(sourceFile.getAbsolutePath());
+      int baseEdge = Math.min(340, Math.max(240, dp(116)));
+      for (EdgeSlot slot : new java.util.ArrayList<>(edgeSlots)) {
+        String id = slot.style.id;
+        if (edgeThumbs.containsKey(id)) continue;
+        String key =
+            edgeDiskKey(photoKey, sourceFile, renderParams, baseEdits, id, baseEdge);
+        if (key == null) continue;
+        File entry = edgeDiskCache.get(key);
+        if (entry == null) continue;
+        BitmapFactory.Options bounds = new BitmapFactory.Options();
+        bounds.inJustDecodeBounds = true;
+        BitmapFactory.decodeFile(entry.getAbsolutePath(), bounds);
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0
+            || Math.max(bounds.outWidth, bounds.outHeight) > 640) continue;
+        Bitmap bitmap = BitmapFactory.decodeFile(entry.getAbsolutePath());
+        if (bitmap == null) continue;
+        edgeThumbs.put(id, bitmap);
+        edgeThumbPrints.put(id, print);
+      }
+    } catch (Throwable ignored) {
+      // A missing or unreadable cache only costs one render; never block opening the page.
+    }
   }
 
   private Bitmap scaleEdgeBase(Bitmap src, int maxEdge) {
@@ -4342,6 +4572,7 @@ public final class MainActivity extends Activity {
       JSONObject dev = new JSONObject(developedRecipe);
       if (FrameStyle.fromId(dev.optString("edge_style")) != FrameStyle.NONE) return false;
       if (dev.optBoolean("date_enabled", false)) return false;
+      if (usesFixedLightLeak(dev)) return false;
       return expectedBasePrint.equals(edgeBaseFingerprintFor(dev));
     } catch (JSONException ex) {
       return false;
@@ -4362,6 +4593,9 @@ public final class MainActivity extends Activity {
     final Bitmap input = source;
     final File file = sourceFile;
     final boolean raw = sourceRaw;
+    final boolean composeLeak = usesFixedLightLeak(settings);
+    final String recipeSnapshot = settings.toString();
+    final JSONObject metadata = sourceMetadata;
     final SpectralRenderer activeRenderer = renderer;
     final int baseEdge = Math.min(340, Math.max(240, dp(116)));
     final String photoKey = file == null ? null : ThumbnailDiskCache.key(file.getAbsolutePath());
@@ -4390,8 +4624,9 @@ public final class MainActivity extends Activity {
           String renderParams = null, baseEdits = null;
           JSONObject baseEditsJson = null;
           try {
-            renderParams = params();
-            baseEdits = editParams(settings, sourceMetadata);
+            JSONObject recipe = new JSONObject(recipeSnapshot);
+            renderParams = params(recipe, find(films, recipe.optString("film_stock")), raw);
+            baseEdits = editParams(recipe, metadata);
             baseEditsJson = new JSONObject(baseEdits);
           } catch (Throwable ex) {
             renderParams = null;
@@ -4431,6 +4666,8 @@ public final class MainActivity extends Activity {
                   JSONObject noBorderEdits = new JSONObject(baseEdits);
                   noBorderEdits.put("edge_style", "none");
                   noBorderEdits.put("date_enabled", false);
+                  // Keep the base unexposed so the same leak can continue onto each acetate frame.
+                  if (composeLeak) noBorderEdits.remove(LIGHT_LEAK_AMOUNT);
                   localBase =
                       activeRenderer.render(renderParams, noBorderEdits.toString(), false, baseEdge);
                   baseMs = android.os.SystemClock.elapsedRealtime() - t0;
@@ -4438,11 +4675,11 @@ public final class MainActivity extends Activity {
                 }
                 if (localBase != null) {
                   long t1 = android.os.SystemClock.elapsedRealtime();
-                  if ("none".equals(id)) {
+                  if ("none".equals(id) && !composeLeak) {
                     made = localBase.copy(Bitmap.Config.ARGB_8888, false);
                   } else {
-                    String borderOnly = buildBorderOnlyEdits(baseEditsJson, id);
-                    made = activeRenderer.editBitmap(localBase, borderOnly);
+                    made = activeRenderer.editBitmap(
+                        localBase, buildEdgeSampleEdits(baseEditsJson, id, composeLeak));
                   }
                   borderMs += android.os.SystemClock.elapsedRealtime() - t1;
                   ++rendered;
@@ -4527,12 +4764,15 @@ public final class MainActivity extends Activity {
               () -> {
                 edgeBusy = false;
                 pumpEdgeThumbs();
+                // The border batch had the worker; let the neutral film gallery warm next.
+                if (edgeSlots.isEmpty()) main.postDelayed(this::warmGalleryThumbs, 200);
               });
         });
   }
 
-  /** Builds minimal edits JSON containing only border metadata so editBitmap runs the memcpy fast path. */
-  private String buildBorderOnlyEdits(JSONObject baseEdits, String styleId) throws JSONException {
+  /** Applies the frame and optional shaped leak to the single developed gallery base. */
+  private String buildEdgeSampleEdits(JSONObject baseEdits, String styleId, boolean composeLeak)
+      throws JSONException {
     JSONObject b = new JSONObject();
     b.put("edge_style", styleId);
     b.put("edge_amount", baseEdits.optDouble("edge_amount", 6.0));
@@ -4552,6 +4792,12 @@ public final class MainActivity extends Activity {
     };
     for (String k : passthrough) {
       if (baseEdits.has(k)) b.put(k, baseEdits.opt(k));
+    }
+    if (composeLeak) {
+      b.put(LIGHT_LEAK_MODE, baseEdits.getString(LIGHT_LEAK_MODE));
+      b.put(LIGHT_LEAK_PLACEMENT, baseEdits.optInt(LIGHT_LEAK_PLACEMENT));
+      b.put(LIGHT_LEAK_AMOUNT, baseEdits.getDouble(LIGHT_LEAK_AMOUNT));
+      b.put(LIGHT_LEAK_MONOCHROME, baseEdits.optBoolean(LIGHT_LEAK_MONOCHROME));
     }
     return b.toString();
   }
@@ -4635,13 +4881,26 @@ public final class MainActivity extends Activity {
     copy.remove("date_color");
     copy.remove("date_size");
     copy.remove("date_intensity");
+    // Fixed presets are stamped onto each border afterwards, so the base stays unexposed.
+    // Legacy recipes bake the seeded leak into the base and must keep it in the fingerprint.
+    if (usesFixedLightLeak(copy)) {
+      copy.remove(LIGHT_LEAK_MODE);
+      copy.remove(LIGHT_LEAK_AMOUNT);
+      copy.remove(LIGHT_LEAK_SEED);
+      copy.remove(LIGHT_LEAK_PLACEMENT);
+      copy.remove(LIGHT_LEAK_LAYOUT);
+    }
     return photo + "|" + thumbPrint + "|" + galleryBackendKey() + "|" + copy;
   }
 
   private String edgeFingerprint() {
-    return edgeBaseFingerprint()
-        + "|edge_amount="
-        + String.format(Locale.US, "%.1f", settings.optDouble("edge_amount", 6.0));
+    String fingerprint =
+        edgeBaseFingerprint()
+            + "|edge_amount="
+            + String.format(Locale.US, "%.1f", settings.optDouble("edge_amount", 6.0));
+    if (usesFixedLightLeak(settings))
+      fingerprint += "|" + lightLeakUiMode(settings) + "|" + lightLeakPlacement(settings);
+    return fingerprint;
   }
 
   private void addDateWatermarkRow(LinearLayout parent) {
@@ -4814,26 +5073,16 @@ public final class MainActivity extends Activity {
     LinearLayout modes = horizontal();
     modes.setBackground(AppStyle.shape(this, AppStyle.CONTROL, AppStyle.R_SMALL, true));
     modes.setPadding(dp(2), dp(2), dp(2), dp(2));
+    modes.setMinimumWidth(dp(116));
+    TextView off = button("关", MUTED, BG);
     TextView color = button("彩光", MUTED, BG);
-    TextView firstRoll = button("开卷", MUTED, BG);
+    TextView leader = button("开卷", MUTED, BG);
+    off.setTag("editor.light_leak.off");
     color.setTag("editor.light_leak.color");
-    firstRoll.setTag("editor.light_leak.first_roll");
-    for (TextView mode : new TextView[] {color, firstRoll}) {
-      mode.setTextSize(AppStyle.TYPE_MICRO);
-      mode.setMinHeight(0);
-      modes.addView(mode, new LinearLayout.LayoutParams(0, -1, 1));
-    }
-    add(header, modes, 116, 30);
-    add(editor, header, -1, 34);
-    gap(editor, 8);
-    updateLightLeakModes(color, firstRoll);
-    color.setOnClickListener(v -> selectLightLeakMode(false, color, firstRoll));
-    firstRoll.setOnClickListener(v -> selectLightLeakMode(true, color, firstRoll));
+    leader.setTag("editor.light_leak.first_roll");
+    TextView[] choices = {off, color, leader};
+    String[] keys = {"", TOP_COLOR_GLOW, LEADER_BURN};
 
-    slider(LIGHT_LEAK_AMOUNT, "漏光强度", 0, 100, 1, " %");
-    SeekBar strength = sliders.get(LIGHT_LEAK_AMOUNT);
-    strength.setContentDescription("漏光强度");
-    TextView value = values.get(LIGHT_LEAK_AMOUNT);
     LinearLayout shuffle = horizontal();
     shuffle.setTag("editor.light_leak.shuffle");
     shuffle.setGravity(Gravity.CENTER);
@@ -4857,35 +5106,83 @@ public final class MainActivity extends Activity {
     shuffleLabel.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
     shuffle.addView(shuffleLabel, new LinearLayout.LayoutParams(-2, -2));
     controls.add(shuffle);
+
+    for (int i = 0; i < choices.length; i++) {
+      TextView mode = choices[i];
+      String key = keys[i];
+      mode.setTextSize(AppStyle.TYPE_MICRO);
+      mode.setMinHeight(0);
+      mode.setMinWidth(0);
+      mode.setAutoSizeTextTypeUniformWithConfiguration(
+          8, AppStyle.TYPE_MICRO, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
+      modes.addView(mode, new LinearLayout.LayoutParams(0, -1, 1));
+      mode.setOnClickListener(v -> selectLightLeakMode(key, choices, keys));
+    }
+    add(editor, header, -1, 26);
+    add(editor, modes, -1, AppStyle.TOUCH_MIN);
+    gap(editor, 8);
+    lightLeakShuffle = shuffle;
+    syncLightLeakShuffle();
     shuffle.setOnClickListener(
         v -> {
           if (exporting || activeImport != null || destroyed) return;
-          rollLightLeakSeed();
-          if (settings.optInt(LIGHT_LEAK_AMOUNT) == 0) {
-            set(LIGHT_LEAK_AMOUNT, LIGHT_LEAK_START_AMOUNT);
-            strength.setProgress(LIGHT_LEAK_START_AMOUNT);
-            refreshSliderValue(LIGHT_LEAK_AMOUNT, LIGHT_LEAK_START_AMOUNT, " %", strength, value);
-          }
+          String mode = lightLeakUiMode(settings);
+          if (mode.isEmpty()) return;
+          int previous = lightLeakPlacement(settings);
+          int slots = LEADER_BURN.equals(mode) ? 16 : 64;
+          int next = ThreadLocalRandom.current().nextInt(slots - 1);
+          if (next >= previous) next++;
+          // Legacy recipes switch to the fixed preset the moment they are shuffled.
+          settings.remove(LIGHT_LEAK_SEED);
+          set(LIGHT_LEAK_MODE, mode);
+          set(LIGHT_LEAK_PLACEMENT, next);
+          set(LIGHT_LEAK_LAYOUT, CURRENT_LIGHT_LEAK_LAYOUT);
+          set(LIGHT_LEAK_AMOUNT, FIXED_LIGHT_LEAK_AMOUNT);
+          syncLightLeakShuffle();
+          updateLightLeakModes(choices, keys);
           scheduleRender();
         });
-    add(editor, shuffle, -1, 38);
+    add(editor, shuffle, -1, AppStyle.TOUCH_MIN);
     gap(editor, 14);
+    updateLightLeakModes(choices, keys);
   }
 
-  private void selectLightLeakMode(boolean first, TextView color, TextView firstRoll) {
-    if (exporting || activeImport != null || destroyed || first == firstRoll.isSelected()) return;
-    if (first) set(LIGHT_LEAK_MODE, FIRST_ROLL_LEAK);
-    else settings.remove(LIGHT_LEAK_MODE);
-    updateLightLeakModes(color, firstRoll);
+  private void selectLightLeakMode(String key, TextView[] choices, String[] keys) {
+    if (exporting || activeImport != null || destroyed) return;
+    boolean fixed = usesFixedLightLeak(settings);
+    boolean same = key.equals(lightLeakUiMode(settings));
+    if (same && fixed) return;
+    if (same && key.isEmpty() && !settings.has(LIGHT_LEAK_MODE) && !settings.has(LIGHT_LEAK_SEED)
+        && !settings.has(LIGHT_LEAK_PLACEMENT) && !settings.has(LIGHT_LEAK_LAYOUT)
+        && settings.optInt(LIGHT_LEAK_AMOUNT, 0) == 0) return;
+    if (key.isEmpty()) {
+      settings.remove(LIGHT_LEAK_MODE);
+      settings.remove(LIGHT_LEAK_AMOUNT);
+      settings.remove(LIGHT_LEAK_SEED);
+      settings.remove(LIGHT_LEAK_PLACEMENT);
+      settings.remove(LIGHT_LEAK_LAYOUT);
+    } else {
+      int previous = lightLeakPlacement(settings);
+      int slots = LEADER_BURN.equals(key) ? 16 : 64;
+      int placement = previous % slots;
+      settings.remove(LIGHT_LEAK_SEED);
+      set(LIGHT_LEAK_MODE, key);
+      set(LIGHT_LEAK_PLACEMENT, placement);
+      set(LIGHT_LEAK_LAYOUT, CURRENT_LIGHT_LEAK_LAYOUT);
+      set(LIGHT_LEAK_AMOUNT, FIXED_LIGHT_LEAK_AMOUNT);
+    }
+    syncLightLeakShuffle();
+    updateLightLeakModes(choices, keys);
     scheduleRender();
   }
 
-  private void updateLightLeakModes(TextView color, TextView firstRoll) {
-    boolean first = FIRST_ROLL_LEAK.equals(settings.optString(LIGHT_LEAK_MODE));
-    color.setSelected(!first);
-    firstRoll.setSelected(first);
-    for (TextView mode : new TextView[] {color, firstRoll}) {
-      boolean selected = mode.isSelected();
+  private void updateLightLeakModes(TextView[] modes, String[] keys) {
+    String current = lightLeakUiMode(settings);
+    int active = Math.max(0, java.util.Arrays.asList(keys).indexOf(current));
+    for (int i = 0; i < modes.length; i++) {
+      TextView mode = modes[i];
+      boolean selected = i == active;
+      mode.setSelected(selected);
       mode.setTextColor(selected ? INK : MUTED);
       mode.setBackground(
           new android.graphics.drawable.RippleDrawable(
@@ -4893,22 +5190,43 @@ public final class MainActivity extends Activity {
               selected ? AppStyle.selectedShape(this, 6f) : null,
               AppStyle.shape(this, Color.WHITE, 6f, false)));
       AppStyle.setTypeface(mode, selected ? AppStyle.FONT_SEMIBOLD : AppStyle.FONT_MEDIUM);
-      mode.setPadding(0, 0, 0, 0);
+      mode.setPadding(dp(4), 0, dp(4), 0);
     }
   }
 
-  private void rollLightLeakSeed() {
-    int previous = settings.optInt(LIGHT_LEAK_SEED);
-    int seed;
-    do {
-      seed = ThreadLocalRandom.current().nextInt(1, Integer.MAX_VALUE);
-    } while (seed == previous);
-    set(LIGHT_LEAK_SEED, seed);
+  /** The chip shows the leak family; legacy recipes keep their saved seeded render until touched. */
+  private static String lightLeakUiMode(JSONObject recipe) {
+    if (recipe.optDouble(LIGHT_LEAK_AMOUNT, 0) <= 0) return "";
+    String mode = recipe.optString(LIGHT_LEAK_MODE);
+    return LEADER_BURN.equals(mode) || FIRST_ROLL_LEAK.equals(mode)
+        ? LEADER_BURN : TOP_COLOR_GLOW;
+  }
+
+  private static boolean usesFixedLightLeak(JSONObject recipe) {
+    if (recipe.optDouble(LIGHT_LEAK_AMOUNT, 0) <= 0) return false;
+    String mode = recipe.optString(LIGHT_LEAK_MODE);
+    return TOP_COLOR_GLOW.equals(mode) || LEADER_BURN.equals(mode);
+  }
+
+  private static int lightLeakPlacement(JSONObject recipe) {
+    int placement = Math.max(0, Math.min(63, recipe.optInt(LIGHT_LEAK_PLACEMENT)));
+    if (!TOP_COLOR_GLOW.equals(lightLeakUiMode(recipe))) return placement & 15;
+    int layout = recipe.optInt(LIGHT_LEAK_LAYOUT);
+    if (layout < 2 && placement < 8) {
+      // Unmarked three-bit recipes use opposite/mirror/sideways in that order.
+      return ((placement & 3) << 1) | (placement >> 2);
+    }
+    return layout < CURRENT_LIGHT_LEAK_LAYOUT ? placement & 31 : placement;
+  }
+
+  private void syncLightLeakShuffle() {
+    if (lightLeakShuffle == null) return;
+    boolean enabled = !exporting && activeImport == null && !lightLeakUiMode(settings).isEmpty();
+    lightLeakShuffle.setEnabled(enabled);
+    lightLeakShuffle.setAlpha(enabled ? 1f : .45f);
   }
 
   private void commitSliderChange(String key) {
-    if (LIGHT_LEAK_AMOUNT.equals(key) && settings.optInt(LIGHT_LEAK_AMOUNT) > 0
-        && settings.optInt(LIGHT_LEAK_SEED) == 0) rollLightLeakSeed();
     scheduleRender();
     if ("edge_amount".equals(key)) scheduleEdgeThumbRefresh();
   }
@@ -5399,6 +5717,7 @@ public final class MainActivity extends Activity {
     for (ImageView view : thumbTargets.values()) view.setImageDrawable(null);
     filmThumbs.clear();
     thumbFailed.clear();
+    thumbRetries.clear();
     thumbDiskChecked.clear();
     thumbDiskPending.clear();
     thumbStockDiskKeys.clear();
@@ -5498,7 +5817,8 @@ public final class MainActivity extends Activity {
         || editorScreen.getVisibility() != View.VISIBLE
         || thumbStocksRef.isEmpty()) return;
     syncThumbCache();
-    String print = thumbFingerprint() + ":" + gallerySourceEdge();
+    String print =
+        thumbFingerprint() + ":" + gallerySourceEdge() + ":" + settings.optString("film_stock");
     if (!print.equals(warmPrint)) {
       warmPrint = print;
       warmIndex = 0;
@@ -5532,24 +5852,8 @@ public final class MainActivity extends Activity {
     }
   }
 
-  private void requestFilmThumb(String stock, ImageView target) {
-    Bitmap cached = filmThumbs.get(stock);
-    if (cached != null && !cached.isRecycled()) {
-      if (target != null) target.setImageBitmap(cached);
-      return;
-    }
-    // One thumbnail at a time lets a newly requested main preview jump ahead of the rest.
-    if (thumbFailed.contains(stock)
-        || source == null
-        || !ready
-        || activeImport != null) return;
-    String knownKey = thumbStockDiskKeys.get(stock);
-    if (knownKey != null && thumbDiskPending.containsKey(knownKey)) return;
-    boolean waitForPreview = thumbBusy || exporting || mainPreviewPending()
-        || previewWorkTicket == revision || thumbWrites.get() >= 2;
-    if (waitForPreview && (sourceFile == null
-        || (knownKey != null && thumbDiskChecked.contains(knownKey)))) return;
-    final String renderParams, openParams1;
+  /** Neutral recipe shared by the gallery render and its disk hydration. */
+  private String[] filmThumbParams(String stock) {
     try {
       Stock choice = find(films, stock);
       JSONObject recipe = new JSONObject();
@@ -5579,12 +5883,95 @@ public final class MainActivity extends Activity {
       // Neutral recipe only: user exposure/curves/HSL/paper/grain/date edits stay in the main view.
       // Engine constraints: minimum 800, product_defaults only in the separate open parameters.
       j.put("preview_long_edge", 800);
-      renderParams = j.toString();
-      openParams1 = openParams(renderParams);
+      String renderParams = j.toString();
+      return new String[] {renderParams, openParams(renderParams)};
     } catch (JSONException ex) {
+      return null;
+    }
+  }
+
+  private String filmThumbDiskKey(String renderParams) {
+    File file = sourceFile;
+    if (file == null || renderParams == null) return null;
+    String photoKey = ThumbnailDiskCache.key(file.getAbsolutePath());
+    return photoKey
+        + "-"
+        + ThumbnailDiskCache.key(
+            "neutral-gallery-v4",
+            file.getAbsolutePath(),
+            Long.toString(file.length()),
+            Long.toString(file.lastModified()),
+            galleryBackendKey(),
+            Integer.toString(gallerySourceEdge()),
+            renderParams,
+            Integer.toString(galleryThumbEdge()));
+  }
+
+  /**
+   * Attaches this session's exact neutral thumbnails before the first frame, so re-entering the
+   * gallery or restarting with the same photo does not repaint the cards one render at a time.
+   */
+  private void hydrateFilmSamplesFromDisk(List<String> stocks, int limit) {
+    if (filmDiskCache == null || sourceFile == null || stocks.isEmpty()) return;
+    int decoded = 0;
+    for (String stock : stocks) {
+      if (decoded >= limit) break;
+      if (filmThumbs.containsKey(stock) || thumbFailed.contains(stock)) continue;
+      String[] neutral = filmThumbParams(stock);
+      if (neutral == null) continue;
+      String diskKey = filmThumbDiskKey(neutral[0]);
+      if (diskKey == null) continue;
+      thumbStockDiskKeys.put(stock, diskKey);
+      if (thumbDiskChecked.contains(diskKey)) continue;
+      File entry = filmDiskCache.get(diskKey);
+      if (entry == null) {
+        thumbDiskChecked.add(diskKey);
+        continue;
+      }
+      BitmapFactory.Options bounds = new BitmapFactory.Options();
+      bounds.inJustDecodeBounds = true;
+      BitmapFactory.decodeFile(entry.getAbsolutePath(), bounds);
+      if (bounds.outWidth <= 0 || bounds.outHeight <= 0
+          || Math.max(bounds.outWidth, bounds.outHeight) > 512) {
+        filmDiskCache.remove(diskKey);
+        thumbDiskChecked.add(diskKey);
+        continue;
+      }
+      Bitmap bitmap = BitmapFactory.decodeFile(entry.getAbsolutePath());
+      if (bitmap == null) {
+        filmDiskCache.remove(diskKey);
+        thumbDiskChecked.add(diskKey);
+        continue;
+      }
+      filmThumbs.put(stock, bitmap);
+      thumbDiskChecked.add(diskKey);
+      ++decoded;
+    }
+  }
+
+  private void requestFilmThumb(String stock, ImageView target) {
+    Bitmap cached = filmThumbs.get(stock);
+    if (cached != null && !cached.isRecycled()) {
+      if (target != null) target.setImageBitmap(cached);
+      return;
+    }
+    // One thumbnail at a time lets a newly requested main preview jump ahead of the rest.
+    if (thumbFailed.contains(stock)
+        || source == null
+        || !ready
+        || activeImport != null) return;
+    String knownKey = thumbStockDiskKeys.get(stock);
+    if (knownKey != null && thumbDiskPending.containsKey(knownKey)) return;
+    boolean waitForPreview = thumbBusy || exporting || mainPreviewPending()
+        || previewWorkTicket == revision || thumbWrites.get() >= 2;
+    if (waitForPreview && (sourceFile == null
+        || (knownKey != null && thumbDiskChecked.contains(knownKey)))) return;
+    String[] neutral = filmThumbParams(stock);
+    if (neutral == null) {
       thumbFailed.add(stock);
       return;
     }
+    final String renderParams = neutral[0], openParams1 = neutral[1];
     final Bitmap input = source;
     final File file = sourceFile;
     final boolean raw = sourceRaw;
@@ -5595,10 +5982,7 @@ public final class MainActivity extends Activity {
     final SpectralRenderer activeRenderer = renderer;
     final String backendKey = galleryBackendKey();
     final String photoKey = file == null ? null : ThumbnailDiskCache.key(file.getAbsolutePath());
-    final String diskKey = file == null ? null : photoKey + "-" + ThumbnailDiskCache.key(
-        "neutral-gallery-v4", file.getAbsolutePath(), Long.toString(file.length()),
-        Long.toString(file.lastModified()), backendKey, Integer.toString(sourceEdge), renderParams,
-        Integer.toString(postLongEdge));
+    final String diskKey = filmThumbDiskKey(renderParams);
     if (diskKey != null) thumbStockDiskKeys.put(stock, diskKey);
     if (diskKey != null && !thumbDiskChecked.contains(diskKey)) {
       if (!thumbDiskPending.containsKey(diskKey)) {
@@ -5665,7 +6049,8 @@ public final class MainActivity extends Activity {
                     ? "{\"silver_highlight_edr\":true}" : "{}";
                 made = activeRenderer.render(renderParams, thumbEdits, false, postLongEdge);
                 ++thumbRenderCount;
-                if (!destroyed && diskKey != null && backendKey.equals(galleryBackendKey())
+                if (made != null && !destroyed && diskKey != null
+                    && backendKey.equals(galleryBackendKey())
                     && !removedGalleryPhotos.contains(photoKey) && thumbWrites.get() < 2) {
                   Bitmap diskCopy = made.copy(Bitmap.Config.ARGB_8888, false);
                   if (diskCopy != null) {
@@ -5696,19 +6081,20 @@ public final class MainActivity extends Activity {
                   }
                 }
                 long rendered = SystemClock.elapsedRealtime();
-                android.util.Log.i(
-                    "FilmThumb",
-                    stock
-                        + " opened="
-                        + (opened - started)
-                        + "ms rendered="
-                        + (rendered - opened)
-                        + "ms bitmap="
-                        + made.getWidth()
-                        + "x"
-                        + made.getHeight()
-                        + " source="
-                        + sourceEdge);
+                if (made != null)
+                  android.util.Log.i(
+                      "FilmThumb",
+                      stock
+                          + " opened="
+                          + (opened - started)
+                          + "ms rendered="
+                          + (rendered - opened)
+                          + "ms bitmap="
+                          + made.getWidth()
+                          + "x"
+                          + made.getHeight()
+                          + " source="
+                          + sourceEdge);
               } finally {
                 openedSource = null;
               }
@@ -5728,17 +6114,30 @@ public final class MainActivity extends Activity {
                         && generation == thumbGeneration
                         && fingerprint.equals(thumbFingerprint());
                 if (current && result != null) {
+                  thumbRetries.remove(stock);
                   cacheFilmThumb(stock, result);
                   ImageView live = thumbTargets.get(stock);
                   if (live != null && stock.equals(live.getTag())) live.setImageBitmap(result);
                 } else Bitmaps.release(result);
-                if (current && error) thumbFailed.add(stock);
+                boolean retry = false;
+                if (current && error) {
+                  int attempts = thumbRetries.getOrDefault(stock, 0) + 1;
+                  thumbRetries.put(stock, attempts);
+                  // A renderer restart or a transient OOM should not leave a card blank forever.
+                  // Retry twice, then give up until the photo or engine generation changes.
+                  if (attempts < 3) retry = true;
+                  else thumbFailed.add(stock);
+                }
                 if (!destroyed) {
                   if (selectedTab == 4) {
                     pumpEdgeThumbs();
                   } else {
-                    refillThumbs();
-                    warmGalleryThumbs();
+                    if (!retry) {
+                      refillThumbs();
+                      warmGalleryThumbs();
+                    } else {
+                      main.postDelayed(this::refillThumbs, 800);
+                    }
                   }
                 }
               });
@@ -5875,7 +6274,12 @@ public final class MainActivity extends Activity {
                 try {
                   ensureOpen(input, original, raw, p);
                   long start = System.nanoTime();
-                  Bitmap image = renderer.render(p, edits, false);
+                  PreviewAnalysis nextAnalysis =
+                      histogramVisible ? renderer.renderAnalyzed(p, edits) : null;
+                  Bitmap image =
+                      nextAnalysis != null
+                          ? nextAnalysis.preview
+                          : renderer.renderPreview(p, edits);
                   JSONObject comparison = new JSONObject(edits);
                   comparison.remove("edge_preserve_alpha");
                   comparison.remove("silver_highlight_edr");
@@ -5897,6 +6301,7 @@ public final class MainActivity extends Activity {
                         developedRecipe = recipeForResult;
                         compared = before;
                         photo.images(before, image);
+                        setPreviewAnalysis(nextAnalysis);
                         if (old != image) Bitmaps.release(old);
                         Bitmaps.release(oldBefore);
                         setStatus(
@@ -5912,9 +6317,12 @@ public final class MainActivity extends Activity {
                         exportButton.setOnClickListener(v -> exportOptions());
                         previewWorkTicket = -1;
                         mainPreviewRevision = -1;
+                        requestHistogramAnalysis();
+                        // The main preview just released the engine slot: border samples go first so
+                        // the border page is warm by the time the user switches tools.
+                        if (edgeSlots.isEmpty()) warmEdgeThumbs();
+                        else pumpEdgeThumbs();
                         refillThumbs();
-                        // The main preview just released the engine slot: border samples can go now.
-                        pumpEdgeThumbs();
                         main.postDelayed(this::warmGalleryThumbs, 350);
                         if (homeScreen != null && homeScreen.getVisibility() == View.VISIBLE)
                           saveDevelopedLook();
@@ -6126,6 +6534,7 @@ public final class MainActivity extends Activity {
       Bitmaps.release(compared);
       compared = null;
     }
+    setPreviewAnalysis(null);
     source = image.bitmap;
     if (syncHomeHero && homeHero != null) {
       boolean changed = homeImages.bind(homeHero, image.file, null, null, true);
@@ -7328,6 +7737,11 @@ public final class MainActivity extends Activity {
             + (ready ? "已初始化" : "准备中或不可用")
             + "\n"
             + edgeTiming
+            + "\n胶片缩略图：已渲染 "
+            + thumbRenderCount
+            + " 次 · 磁盘命中 "
+            + thumbDiskHits
+            + (thumbFailed.isEmpty() ? "" : " · 失败 " + thumbFailed)
             + "\n\n";
     File file = new File(getFilesDir(), "last_import.json");
     try (InputStream in = new FileInputStream(file);
@@ -7837,7 +8251,7 @@ public final class MainActivity extends Activity {
         homeImages.bind(
             image,
             new File(frame.path),
-            developedLook(frame.id),
+            developedLook(frame),
             new File(new File(getFilesDir(), "thumbnails"), frame.id + ".jpg"),
             false);
         View scrim = new View(this);
@@ -8457,7 +8871,8 @@ public final class MainActivity extends Activity {
         Frame current = findFrame(job.id);
         if (!destroyed && sameEngine && homeThumbJobs.isCurrent(job) && current != null
             && job.params.equals(current.params) && result != null) {
-          homeImages.storeDevelopedOwned(job.id, result, () -> homeThumbJobs.isCurrent(job));
+          homeImages.storeDevelopedOwned(
+              developedLook(current), result, () -> homeThumbJobs.isCurrent(job));
         } else Bitmaps.release(result);
         pumpHomeThumbnails();
       });
@@ -8916,6 +9331,7 @@ public final class MainActivity extends Activity {
     if (cropButton != null) cropButton.setEnabled(!exporting && source != null);
     updateCropIndicator();
     if (compareButton != null) compareButton.setEnabled(!exporting);
+    syncLightLeakShuffle();
   }
 
   private boolean hasGeometryEdits() {
@@ -9115,7 +9531,11 @@ public final class MainActivity extends Activity {
     for (View v : controls) v.setEnabled(!value);
     exportButton.setEnabled(!value && developed != null);
     updateHistoryButtons();
-    if (!value) refillThumbs();
+    if (!value) {
+      refillThumbs();
+      requestHistogramAnalysis();
+    }
+    syncLightLeakShuffle();
   }
 
   private static String awaitHash(Future<String> hash) throws Exception {
@@ -9499,7 +9919,7 @@ public final class MainActivity extends Activity {
     ArrayList<LightTablePage.SourcePhoto> out = new ArrayList<>();
     for (Frame frame : library) {
       File thumbnail = new File(new File(getFilesDir(), "thumbnails"), frame.id + ".jpg");
-      File developed = developedLook(frame.id);
+      File developed = developedLook(frame);
       File original = new File(frame.path);
       String filmLabel = "";
       if (frame.edited && frame.params != null && !frame.params.isBlank()) {
@@ -9756,6 +10176,7 @@ public final class MainActivity extends Activity {
 
   @Override
   protected void onDestroy() {
+    setPreviewAnalysis(null);
     main.removeCallbacks(edgeRefreshRunnable);
     Bitmaps.release(edgeBaseBitmap);
     edgeBaseBitmap = null;

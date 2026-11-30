@@ -12,6 +12,14 @@ struct Image16 {
     std::vector<uint16_t> rgba;
     bool has_alpha = false;
 };
+struct PreviewAnalysis {
+    // Photo bounds in the composed preview, followed by 256 bins per channel (R, G, B).
+    // The Android layer keeps this bin length in sync; masks are not compiled into this build.
+    static constexpr size_t bin_count = 256;
+    static constexpr size_t bin_offset = 4;
+    static constexpr size_t data_size = bin_offset + 3 * bin_count;
+    std::array<int32_t, data_size> data{};
+};
 struct Geometry {
     double x = 0, y = 0, w = 1, h = 1, angle = 0;
     int turns = 0;
@@ -42,7 +50,8 @@ FoliageGateMap build_foliage_gate(const float *rgb, uint32_t width, uint32_t hei
 Image16 apply_edits(const uint16_t *rgba, uint32_t width, uint32_t height, uint32_t stride,
                     const spk::Json &edits, bool transparent_frame = false,
                     const FoliageGateMap *foliage_gate = nullptr,
-                    const std::string &resources = "");
+                    const std::string &resources = "",
+                    PreviewAnalysis *analysis = nullptr);
 spk::Json output_dimensions(uint32_t width, uint32_t height, const spk::Json &edits);
 void write_image(const Image16 &, const std::string &path, const std::string &format,
                  const std::string &resources, const spk::Json &edits);

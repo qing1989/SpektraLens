@@ -90,6 +90,12 @@ final class HomePhotoImages implements AutoCloseable {
     return alpha.isFile() ? alpha : jpeg;
   }
 
+  /** Fixed light-leak presets render differently from their legacy recipes, so they get a new dir. */
+  File developedLook(String id, boolean revisedEffects) {
+    String directory = revisedEffects ? "developed-effects-v2" : "developed";
+    return new File(new File(context.getFilesDir(), directory), id + ".jpg");
+  }
+
   int visibilityRank(String id) {
     int rank = 2;
     for (Item item : items.values()) {
@@ -337,46 +343,47 @@ final class HomePhotoImages implements AutoCloseable {
   /** 底片从历史里移除时，把它名下的显影小图缓存一并清掉。 */
   void removeDeveloped(String id) {
     invalidateDeveloped(id);
-    File jpeg = new File(new File(context.getFilesDir(), "developed"), id + ".jpg");
-    if (closed) {
-      jpeg.delete();
-      alphaLook(jpeg).delete();
-      return;
-    }
-    io.execute(
-        () -> {
-          jpeg.delete();
-          alphaLook(jpeg).delete();
-          File[] files = cache.listFiles(
-              (dir, name) -> name.startsWith("developed-" + id + ".jpg-")
-                  || name.startsWith("developed-" + id + ".png-"));
-          if (files != null) for (File file : files) file.delete();
-        });
+    Runnable remove = () -> {
+      deleteLook(developedLook(id, false));
+      deleteLook(developedLook(id, true));
+      File[] files = cache.listFiles(
+          (dir, name) -> name.startsWith("developed-" + id + ".jpg-")
+              || name.startsWith("developed-" + id + ".png-"));
+      if (files != null) for (File file : files) file.delete();
+    };
+    if (closed) remove.run();
+    else io.execute(remove);
+  }
+
+  private static void deleteLook(File jpeg) {
+    jpeg.delete();
+    alphaLook(jpeg).delete();
   }
 
   /** Main-preview bitmaps remain owned by the editor, so take one bounded copy. */
-  void storeDeveloped(String id, Bitmap image) {
-    if (closed || id == null || image == null || image.isRecycled()) return;
+  void storeDeveloped(File jpeg, Bitmap image) {
+    if (closed || jpeg == null || image == null || image.isRecycled()) return;
     float scale = Math.min(1, 1024f / Math.max(image.getWidth(), image.getHeight()));
     Bitmap small = Bitmap.createScaledBitmap(image,
         Math.max(1, Math.round(image.getWidth() * scale)),
         Math.max(1, Math.round(image.getHeight() * scale)), true);
     if (small == image) small = image.copy(Bitmap.Config.ARGB_8888, false);
-    if (small != null) storeDevelopedOwned(id, small, () -> true);
+    if (small != null) storeDevelopedOwned(jpeg, small, () -> true);
   }
 
   /** Takes ownership. Visible crops are posted before encoding the developed file. */
-  void storeDevelopedOwned(String id, Bitmap small, BooleanSupplier current) {
+  void storeDevelopedOwned(File jpeg, Bitmap small, BooleanSupplier current) {
     if (closed || !current.getAsBoolean()) {
       Bitmaps.release(small);
       return;
     }
+    String id = developedId(jpeg);
     final long version = writes.begin(id);
     bumpDevelopedGeneration(id);
     pendingWrites.incrementAndGet();
     ArrayList<Request> visible = new ArrayList<>();
     for (Item item : items.values()) {
-      if (!matches(item, id)) continue;
+      if (!jpeg.equals(item.developed)) continue;
       ++item.imageVersion;
       Request active = inFlight.get(item);
       if (active != null) active.current = false;
@@ -414,7 +421,7 @@ final class HomePhotoImages implements AutoCloseable {
             } else Bitmaps.release(crop);
           });
         }
-        published = writeDeveloped(id, small, version, current);
+        published = writeDeveloped(id, jpeg, small, version, current);
       } catch (Exception ex) {
         Log.w("SpektraLensAndroid", "Developed thumbnail unavailable", ex);
       } finally {
@@ -446,12 +453,12 @@ final class HomePhotoImages implements AutoCloseable {
     return !closed && writes.isCurrent(id, version) && current.getAsBoolean();
   }
 
-  private boolean writeDeveloped(String id, Bitmap small, long version, BooleanSupplier current)
+  private boolean writeDeveloped(
+      String id, File jpeg, Bitmap small, long version, BooleanSupplier current)
       throws IOException {
     if (!writeCurrent(id, version, current)) return false;
-    File dir = new File(context.getFilesDir(), "developed");
+    File dir = jpeg.getParentFile();
     if (!dir.isDirectory() && !dir.mkdirs()) return false;
-    File jpeg = new File(dir, id + ".jpg");
     File alpha = alphaLook(jpeg);
     boolean preserveAlpha = small.hasAlpha();
     File target = preserveAlpha ? alpha : jpeg;
@@ -467,6 +474,8 @@ final class HomePhotoImages implements AutoCloseable {
       return writes.commit(id, version, current, () -> {
         if (!temp.renameTo(target)) return false;
         previousFormat.delete();
+        File legacy = developedLook(id, false);
+        if (!jpeg.equals(legacy)) deleteLook(legacy);
         return true;
       });
     } finally {
@@ -591,6 +600,9 @@ final class HomePhotoImages implements AutoCloseable {
           "developed-"
               + developed.getName()
               + "-"
+              + (developed.getParentFile().getName().equals("developed")
+                  ? ""
+                  : developed.getParentFile().getName() + "-")
               + developed.length()
               + "-"
               + developed.lastModified();

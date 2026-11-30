@@ -191,12 +191,42 @@ final class SpectralRenderer implements AutoCloseable {
 
   /** Optionally reduce the returned bitmap after the engine's required render resolution. */
   Bitmap render(String params, String edits, boolean full, int postLongEdge) {
+    return render(params, edits, full, postLongEdge, false);
+  }
+
+  /** Keeps the bounded spectral result so a later histogram pass can skip the exposure step. */
+  Bitmap renderPreview(String params, String edits) {
+    return render(params, edits, false, 0, true);
+  }
+
+  private Bitmap render(
+      String params, String edits, boolean full, int postLongEdge, boolean cachePreview) {
     Bundle a = new Bundle();
     a.putString("params", params);
     a.putString("edits", edits);
     a.putBoolean("full", full);
+    a.putBoolean("cache_preview", cachePreview);
     if (postLongEdge > 0) a.putInt("post_edge", postLongEdge);
     return request(RendererService.RENDER, a, full ? 180000 : 60000).getParcelable("bitmap");
+  }
+
+  PreviewAnalysis renderAnalyzed(String params, String edits) {
+    return renderAnalyzed(params, edits, false);
+  }
+
+  /** Reuses the cached developed base and returns only the histogram bins. */
+  PreviewAnalysis analyzePreview(String params, String edits) {
+    return renderAnalyzed(params, edits, true);
+  }
+
+  private PreviewAnalysis renderAnalyzed(String params, String edits, boolean analysisOnly) {
+    Bundle args = new Bundle();
+    args.putString("params", params);
+    args.putString("edits", edits);
+    args.putBoolean("analyze", true);
+    args.putBoolean("analysis_only", analysisOnly);
+    Bundle result = request(RendererService.RENDER, args, 60000);
+    return new PreviewAnalysis(result.getParcelable("bitmap"), result.getIntArray("analysis"));
   }
 
   /**

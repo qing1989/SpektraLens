@@ -200,18 +200,27 @@ void apply_foliage_guard_pixel(float c[3], float w_src, float h_src) {
 }
 uint16_t quant(float x) { return uint16_t(std::lround(sat(x) * 65535.f)); }
 
-// Scan-side light added to the developed image. The saved seed determines the
-// shape once per render; resizing evaluates the same shape at new pixel centers.
+// Scan-side light added to the developed image. Legacy recipes keep their
+// seeded strength-and-shape render; the fixed presets use a placement slot so
+// "换一个" always changes the picture without a strength slider.
 struct LightLeak {
+    enum class Mode { Color, FirstRoll, TopColorGlow, LeaderBurn };
     float amount;
     bool monochrome;
-    bool firstRoll;
+    Mode mode;
+    int placement;
     uint32_t seed;
 
     explicit LightLeak(const spk::Json &edits)
         : amount(num(edits, "light_leak_amount", 0, 0, 100) / 100),
           monochrome(edits.at("light_leak_monochrome").as_bool()),
-          firstRoll(edits.at("light_leak_mode").as_string() == "first_roll"), seed(0) {
+          mode(Mode::Color),
+          placement(std::clamp(edits.at("light_leak_placement").as_int(), 0, 63)),
+          seed(0) {
+        const auto name = edits.at("light_leak_mode").as_string();
+        if (name == "first_roll") mode = Mode::FirstRoll;
+        if (name == "top_color_glow") mode = Mode::TopColorGlow;
+        if (name == "leader_burn") mode = Mode::LeaderBurn;
         double saved = edits.at("light_leak_seed").as_double();
         if (saved >= 0 && saved <= std::numeric_limits<int32_t>::max())
             seed = static_cast<uint32_t>(saved);
@@ -221,11 +230,10 @@ struct LightLeak {
 
     void apply(Image16 &out, int left, int top, int width, int height, bool filmBorder) const {
         if (!active()) return;
-        // The slider uses a square-root response so low values reach a visible
-        // fog earlier while 0/100 stay fixed. The saved seed rebuilds the same
-        // shape, and resizing evaluates the normalized profiles at new pixel
-        // centers.
-        const float strength = std::sqrt(amount);
+        if (mode == Mode::TopColorGlow || mode == Mode::LeaderBurn) {
+            applyPreset(out, left, top, width, height, filmBorder);
+            return;
+        }
         // A fixed integer generator keeps stored recipes independent of the
         // platform's standard-library distribution implementations.
         uint32_t state = seed;
@@ -235,6 +243,7 @@ struct LightLeak {
             bits = (bits ^ (bits >> 15)) * 0x735a2d97u;
             return float((bits ^ (bits >> 15)) >> 8) / 16777216.f;
         };
+        const bool firstRoll = mode == Mode::FirstRoll;
         const int edge = int(next() * (firstRoll ? 2 : 4));
         if (firstRoll) {
             const float widthFraction = .19f + .09f * next();
@@ -242,6 +251,11 @@ struct LightLeak {
             applyFirstRoll(out, left, top, width, height, filmBorder, edge != 0, widthFraction, phase);
             return;
         }
+        // The slider uses a square-root response so low values reach a visible
+        // fog earlier while 0/100 stay fixed. The saved seed rebuilds the same
+        // shape, and resizing evaluates the normalized profiles at new pixel
+        // centers.
+        const float strength = std::sqrt(amount);
         const bool sideEdge = edge < 2;  // Left/right, then top/bottom.
         const bool farEdge = (edge & 1) != 0;
         const float center = .08f + .84f * next();
@@ -304,6 +318,138 @@ struct LightLeak {
 
     static uint16_t blend(uint16_t from, uint16_t to, float mix) {
         return uint16_t(std::lround(from + (int(to) - from) * mix));
+    }
+
+    /**
+     * Both presets are drawn from a placement slot so that "换一个" always changes the picture.
+     * Colour wash: 32 original arrangements plus 12 crimson, 12 amber and 8 blue-white.
+     * Leader burn: 16 arrangements (depth, wave, rim) and it always crosses the frame from the
+     * left, the way a partly loaded roll does.
+     */
+    void applyPreset(Image16 &out, int left, int top, int width, int height,
+                     bool filmBorder) const {
+        const bool color = mode == Mode::TopColorGlow;
+        const int slot = color ? placement : (placement & 15);
+        const bool crimson = color && slot >= 32 && slot < 44;
+        const bool amber = color && slot >= 44 && slot < 56;
+        const bool blueWhite = color && slot >= 56;
+        const bool alternate = crimson || amber || blueWhite;
+        const int geometry = crimson ? slot - 32 : amber ? slot - 44 : blueWhite ? slot - 56 : slot;
+        const bool sideways = color && (geometry & 1) != 0;
+        const bool opposite = color && (geometry & 2) != 0;
+        const bool mirror = color && (geometry & 4) != 0;
+        const bool wide = color && (geometry & 8) != 0;
+        const bool cool = color && (slot & 16) != 0;
+        static const float kLeaderDepth[4] = {.260f, .335f, .190f, .142f};
+        const float depth = kLeaderDepth[slot & 3];
+        const bool roughWave = (slot & 4) != 0;
+        const bool warmRim = (slot & 8) != 0;
+        const float hue[3] = {crimson ? .86f : amber ? 1.f : .47f,
+                              crimson ? .052f : amber ? .58f : .69f,
+                              crimson ? .075f : amber ? .13f : .94f};
+        const float light[3] = {crimson ? 1.f : amber ? 1.f : .89f,
+                                crimson ? .25f : amber ? .96f : .95f,
+                                crimson ? .18f : amber ? .72f : 1.f};
+
+        int xBegin = filmBorder ? -left : 0;
+        int yBegin = filmBorder ? -top : 0;
+        int xEnd = filmBorder ? int(out.width) - left : width;
+        int yEnd = filmBorder ? int(out.height) - top : height;
+        const bool alongY = color && !sideways;
+        const int acrossSize = alongY ? height : width;
+        const float fade = crimson ? (wide ? .22f : .16f) : amber ? (wide ? .60f : .49f)
+            : blueWhite ? .53f : (wide ? .72f : .65f);
+        if (color) {
+            const int reach = int(std::ceil(fade * acrossSize));
+            if (opposite) (alongY ? yBegin : xBegin) = acrossSize - reach;
+            else (alongY ? yEnd : xEnd) = reach;
+        }
+
+        // The same gradient enters from a camera seam; mirroring moves the
+        // warm corner along that seam without altering its color or exposure.
+        std::vector<float> corner;
+        std::vector<std::array<float, 2>> veil;
+        const int start = sideways ? yBegin : xBegin;
+        const int end = sideways ? yEnd : xEnd;
+        const int span = sideways ? height : width;
+        const int depthStart = alongY ? yBegin : xBegin;
+        const int depthEnd = alongY ? yEnd : xEnd;
+        if (color) {
+            const float outer = wide ? .26f : .19f;
+            const float glowDepth = wide ? .24f : .205f;
+            veil.reserve(depthEnd - depthStart);
+            for (int i = depthStart; i < depthEnd; ++i) {
+                const float d = ((opposite ? acrossSize - 1 - i : i) + .5f) / acrossSize;
+                if (alternate) {
+                    const float shoulder = crimson ? .015f : amber ? .055f : .025f;
+                    const float coreDepth = crimson ? .036f : amber ? .13f : .20f;
+                    veil.push_back({1 - smooth(shoulder, fade, d), 1 - smooth(0, coreDepth, d)});
+                } else {
+                    veil.push_back({smooth(-.035f, .16f, d) * (1 - smooth(outer, fade, d)),
+                                    .94f * (1 - smooth(.005f, glowDepth, d))});
+                }
+            }
+            corner.reserve(end - start);
+            for (int i = start; i < end; ++i) {
+                const float u = ((mirror ? span - 1 - i : i) + .5f) / span;
+                corner.push_back(alternate ? smooth(.06f, .96f, u)
+                    : .80f * smooth(.63f, 1, u) + .20f * (1 - smooth(0, .24f, u)));
+            }
+        }
+
+        constexpr float leaderFeather = .052f;
+        for (int y = yBegin; y < yEnd; ++y) {
+            const float v = (y + .5f) / height;
+            // The exposed leader crosses from just one end of the film. Its loading depth and
+            // the ragged edge of the burn carry the variation instead of a hidden phase shift.
+            const float amp1 = roughWave ? .026f : .012f;
+            const float amp2 = roughWave ? .014f : .006f;
+            const float boundary = color ? 0.f : depth + .045f * (v - .5f)
+                + amp1 * std::sin(7 * v + .7f) + amp2 * std::sin(25 * v - 1);
+            const int rowEnd = color ? xEnd
+                : std::min(xEnd, int(std::ceil((boundary + leaderFeather) * width)));
+            auto *pixel = out.rgba.data() + (size_t(y + top) * out.width + left + xBegin) * 4;
+            for (int x = xBegin; x < rowEnd; ++x, pixel += 4) {
+                float opacity;
+                float tint[3];
+                if (color) {
+                    const auto [warm, pale] = veil[(alongY ? y : x) - depthStart];
+                    const float heat = corner[(sideways ? y : x) - start];
+                    if (alternate) {
+                        opacity = warm * (crimson ? .18f + .63f * heat
+                            : amber ? .08f + .66f * heat : .20f + .39f * heat);
+                        const float core = pale * (crimson ? .32f : amber ? .74f : .82f);
+                        for (int k = 0; k < 3; ++k)
+                            tint[k] = opacity * std::lerp(hue[k], light[k], core);
+                    } else {
+                        const float wash = warm * (.22f + .64f * heat);
+                        const float glow = pale * (1 - .40f * heat);
+                        const float redWash = wash * (1 - glow);
+                        opacity = redWash + glow;
+                        tint[0] = redWash * .996f + glow * .997f;
+                        tint[1] = redWash * ((cool ? .71f : .58f) - .28f * heat) + glow * .982f;
+                        tint[2] = redWash * ((cool ? .63f : .44f) - .32f * heat) + glow * .913f;
+                    }
+                } else {
+                    const float d = (x + .5f) / width - boundary;
+                    // Brightest where the leader met the light, thinning towards the frame so the
+                    // block reads as a burn instead of a flat cream stripe.
+                    const float depthT =
+                        std::clamp(((x + .5f) / width) / std::max(boundary, .02f), 0.f, 1.f);
+                    // Falloff only over the last third, so the burnt core stays solid.
+                    opacity =
+                        (1 - smooth(-.006f, leaderFeather, d)) * (1.f - .20f * smooth(.62f, 1.f, depthT));
+                    const float yellow = smooth(-.060f, -.010f, d);
+                    tint[0] = opacity * std::lerp(.976f, 1.f, yellow);
+                    tint[1] = opacity * std::lerp(.947f, warmRim ? .885f : .929f, yellow);
+                    tint[2] = opacity * std::lerp(.866f, warmRim ? .075f : .16f, yellow);
+                }
+                if (opacity <= 0) continue;
+                if (monochrome) tint[0] = tint[1] = tint[2] = luma(tint);
+                for (int k = 0; k < 3; ++k)
+                    pixel[k] = uint16_t(std::lround(pixel[k] * (1 - opacity) + 65535.f * tint[k]));
+            }
+        }
     }
 
     void applyFirstRoll(Image16 &out, int left, int top, int width, int height,
@@ -956,9 +1102,31 @@ FoliageGateMap build_foliage_gate(const float *rgb, uint32_t width, uint32_t hei
     return map;
 }
 
+/**
+ * Bins the sRGB photo inside the composed preview. Frame base, perforations, captions and the
+ * date watermark sit outside this rectangle, so they never enter the histogram.
+ */
+static void analyze_photo(PreviewAnalysis &analysis, const Image16 &image,
+                          uint32_t left, uint32_t top, uint32_t width, uint32_t height) {
+    auto &data = analysis.data;
+    std::fill(data.begin(), data.end(), 0);
+    data[0] = int32_t(left);
+    data[1] = int32_t(top);
+    data[2] = int32_t(width);
+    data[3] = int32_t(height);
+    for (uint32_t y = 0; y < height; ++y) {
+        const auto *pixel = image.rgba.data() + (size_t(y + top) * image.width + left) * 4;
+        for (uint32_t x = 0; x < width; ++x, pixel += 4)
+            for (size_t c = 0; c < 3; ++c)
+                ++data[PreviewAnalysis::bin_offset + PreviewAnalysis::bin_count * c
+                       + (uint32_t(pixel[c]) + 128) / 257];
+    }
+}
+
 Image16 apply_edits(const uint16_t *pixels, uint32_t w, uint32_t h, uint32_t stride,
                     const spk::Json &edits, bool transparent_frame,
-                    const FoliageGateMap *foliage_gate, const std::string &resources) {
+                    const FoliageGateMap *foliage_gate, const std::string &resources,
+                    PreviewAnalysis *analysis) {
     if (!w || !h || !pixels)
         throw std::runtime_error("No rendered pixels");
     Geometry geo(edits, w, h);
@@ -986,6 +1154,7 @@ Image16 apply_edits(const uint16_t *pixels, uint32_t w, uint32_t h, uint32_t str
             // that may still carry an alpha channel.
             for (uint32_t x = 0; x < w; x++) row[size_t(x) * 4 + 3] = 65535;
         }
+        if (analysis) analyze_photo(*analysis, out, 0, 0, w, h);
         return out;
     }
     Image16 out;
@@ -1097,9 +1266,23 @@ Image16 apply_edits(const uint16_t *pixels, uint32_t w, uint32_t h, uint32_t str
             }
         }
     }
-    if (f.film != FilmBorder::None) paint_film_base(out, f);
+    // Physical film gates alter the very edge of the photo. Analyze before painting them,
+    // applying the same light leak to the undecorated copy when both effects are active.
+    const bool film_edge = f.film != FilmBorder::None;
+    if (analysis && film_edge) {
+        if (leak.active()) {
+            auto bare = out;
+            leak.apply(bare, f.left, f.top, geo.out_w, geo.out_h, f.acetate());
+            analyze_photo(*analysis, bare, f.left, f.top, geo.out_w, geo.out_h);
+        } else {
+            analyze_photo(*analysis, out, f.left, f.top, geo.out_w, geo.out_h);
+        }
+    }
+    if (film_edge) paint_film_base(out, f);
     // The leak exposes the acetate before the perforations and optical lettering are applied.
     leak.apply(out, f.left, f.top, geo.out_w, geo.out_h, f.acetate());
+    if (analysis && !film_edge)
+        analyze_photo(*analysis, out, f.left, f.top, geo.out_w, geo.out_h);
     paper_caption(out, f, edits, geo.out_h);
     date(out, edits, f.left, f.top, geo.out_w, geo.out_h);
     if (f.film != FilmBorder::None) finish_film_border(out, f, edits, transparent_frame);

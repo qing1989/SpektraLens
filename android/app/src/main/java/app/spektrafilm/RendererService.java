@@ -96,15 +96,26 @@ public class RendererService extends Service {
                             engine, args.getString("path"), args.getInt("edge")));
                     break;
                   case RENDER:
-                    result.putParcelable(
-                        "bitmap",
-                        resizeForTransfer(
-                            NativeEngine.renderEdited(
-                                engine,
-                                args.getString("params"),
-                                args.getString("edits"),
-                                args.getBoolean("full")),
-                            args.getInt("post_edge", 0)));
+                    if (args.getBoolean("analyze")) {
+                      int[] analysis = new int[PreviewAnalysis.DATA_LENGTH];
+                      boolean returnBitmap = !args.getBoolean("analysis_only");
+                      Bitmap preview = NativeEngine.renderAnalyzed(
+                          engine, args.getString("params"), args.getString("edits"), analysis,
+                          returnBitmap);
+                      if (returnBitmap) result.putParcelable("bitmap", preview);
+                      result.putIntArray("analysis", analysis);
+                    } else {
+                      result.putParcelable(
+                          "bitmap",
+                          resizeForTransfer(
+                              NativeEngine.renderEdited(
+                                  engine,
+                                  args.getString("params"),
+                                  args.getString("edits"),
+                                  args.getBoolean("full"),
+                                  args.getBoolean("cache_preview")),
+                              args.getInt("post_edge", 0)));
+                    }
                     break;
                   case EXPORT:
                     result.putString(
