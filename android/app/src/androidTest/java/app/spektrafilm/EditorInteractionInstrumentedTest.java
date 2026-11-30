@@ -758,7 +758,8 @@ public final class EditorInteractionInstrumentedTest
           assertNavigationVisible();
           LinearLayout navigation = (LinearLayout) get("tabRow");
           for (int i = 0; i < navigation.getChildCount(); i++)
-            assertFalse("Hidden tools aren't marked open", navigation.getChildAt(i).isSelected());
+            assertEquals("Only the current tool stays selected",
+                i == 1, navigation.getChildAt(i).isSelected());
           assertEquals(params[0], settings().toString());
           assertEquals(revision[0], (int) (Integer) get("revision"));
         });
@@ -947,7 +948,13 @@ public final class EditorInteractionInstrumentedTest
   public void testPaperSubtabIsRetainedWhenFilmToolClosesAndReopens() throws Exception {
     page(1, "基础");
     tool(0);
-    main(() -> assertTrue((Boolean) get("panelCollapsed")));
+    main(
+        () -> {
+          assertTrue((Boolean) get("panelCollapsed"));
+          LinearLayout navigation = (LinearLayout) get("tabRow");
+          assertTrue("Current tool stays selected while collapsed",
+              navigation.getChildAt(0).isSelected());
+        });
     tool(0);
     main(
         () -> {

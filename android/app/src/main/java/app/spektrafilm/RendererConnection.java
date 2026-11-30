@@ -124,6 +124,15 @@ final class RendererConnection implements AutoCloseable {
   }
 
   Bundle request(int code, Bundle args, long timeoutMs) {
+    return request(code, args, timeoutMs, true);
+  }
+
+  /**
+   * A deadline is only a liveness probe for real render work. Bookkeeping calls sit behind a
+   * long render in the engine's queue, so missing their deadline says nothing about the process:
+   * killing it there threw away a healthy session and surfaced later as "显影进程已退出".
+   */
+  Bundle request(int code, Bundle args, long timeoutMs, boolean killOnTimeout) {
     if (closed) throw new IllegalStateException("显影进程已关闭");
     IBinder target = binder;
     if (target == null) throw new IllegalStateException("显影进程已退出");
@@ -147,12 +156,15 @@ final class RendererConnection implements AutoCloseable {
     try {
       return future.get(timeoutMs, TimeUnit.MILLISECONDS);
     } catch (TimeoutException ex) {
-      close();
+      // The next real render still owns the kill: a wedged engine misses that longer deadline
+      // too, so a deferred bookkeeping call can never leave a stuck session behind.
+      if (killOnTimeout) close();
+      else android.util.Log.w("SpektraLensRenderer", "Bookkeeping call timed out; process kept");
       throw new IllegalStateException(
           (mode.equals("cpu") ? "兼容" : "GPU") + "显影进程响应超时（" + timeoutMs / 1000.0 + " 秒）", ex);
     } catch (InterruptedException ex) {
       Thread.currentThread().interrupt();
-      close();
+      if (killOnTimeout) close();
       throw new IllegalStateException("显影等待被中断", ex);
     } catch (ExecutionException ex) {
       Throwable cause = ex.getCause();

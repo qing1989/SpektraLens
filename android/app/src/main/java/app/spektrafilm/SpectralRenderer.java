@@ -249,9 +249,17 @@ final class SpectralRenderer implements AutoCloseable {
     return request(RendererService.EXPORT, a, 240000).getString("text");
   }
 
+  /**
+   * Runs at the end of an export, where the engine may still be draining the last frame. A short
+   * deadline there used to kill a healthy process; queueing behind the engine is the correct
+   * behaviour, so this call never ends the process and never fails the export.
+   */
   void closeImage() {
     try {
-      request(RendererService.CLOSE_IMAGE, new Bundle(), 3000);
+      RendererConnection c = connection;
+      if (c != null) c.request(RendererService.CLOSE_IMAGE, new Bundle(), 15000, false);
+    } catch (IllegalStateException ex) {
+      android.util.Log.w("SpektraLensRenderer", "closeImage deferred", ex);
     } finally {
       lastOpen = null;
     }

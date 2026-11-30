@@ -338,11 +338,12 @@ public final class FloatingUiInstrumentedTest
         () ->
             invoke(
                 "editTextValue",
-                new Class<?>[] {String.class, String.class, int.class, String.class},
+                new Class<?>[] {View.class, String.class, String.class, int.class, String.class},
+                null,
                 "edge_caption",
                 "相纸文字",
-                20,
-                "仅支持英文字母与数字"));
+                42,
+                "支持英文、数字、空格及 - . /，最多 42 字符"));
     try {
       Bundle input = new Bundle();
       input.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "中文");

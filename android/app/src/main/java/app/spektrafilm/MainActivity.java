@@ -55,7 +55,6 @@ public final class MainActivity extends Activity {
   private static final int MAX_BATCH_IMPORT = 20;
   private static final int REQUEST_IMPORT_FILES = 42;
   private static final PathInterpolator EDITOR_EASING = new PathInterpolator(.2f, 0f, 0f, 1f);
-  private static final int GALLERY_SOURCE_MIN_EDGE = 384;
   private static final int GALLERY_WARM_COUNT = 9;
   private static final long GALLERY_CACHE_BYTES = 24L * 1024 * 1024;
   private static final String LIGHT_LEAK_AMOUNT = "light_leak_amount";
@@ -271,9 +270,19 @@ public final class MainActivity extends Activity {
   private int engineBootGeneration;
   private long engineBootStarted;
   private boolean engineBootPending;
+  /** Silent restarts of a dead compatibility renderer, reset by the next finished preview. */
+  private int cpuRecoveryCount;
+  private long cpuRecoveryAt;
+  /** One-shot backend for the next boot without rewriting the user's saved engine mode. */
+  private String pendingBootMode;
   private String engineBootStage = "连接计算进程";
   private boolean bootStateReading;
   private volatile Bitmap openedSource;
+  /** Source currently opened at gallery resolution, so one stock batch pays for one open. */
+  private volatile Bitmap thumbSource;
+  private volatile boolean editorSourceLoading;
+  /** One owned, 1024px raster preview from the latest successful import, waiting to be opened. */
+  private LoadedPhoto importedEditorPreview;
   private boolean ready, comparing;
   private volatile boolean exporting, batchImportRunning;
   private String filename = "胶片边缘 · 示例照片";
@@ -512,10 +521,15 @@ public final class MainActivity extends Activity {
     final long photoGeneration = photoLoadGeneration;
     final Frame restoreFrame = findFrame(activeId);
     final boolean restore = source == null;
+    // A recovery restart picks its backend for this boot only; the saved preference stays.
+    final String bootMode =
+        pendingBootMode != null ? pendingBootMode : prefs.getString("engine_mode", "auto");
+    pendingBootMode = null;
     ready = false;
     if (homeImages != null) homeImages.setRenderer(null);
     engine = 0;
     openedSource = null;
+    thumbSource = null;
     engineBootPending = true;
     engineBootStage = "连接计算进程";
     bootStateReading = false;
@@ -536,8 +550,7 @@ public final class MainActivity extends Activity {
                 java.nio.file.Files.readAllBytes(new File(resources, ".ready").toPath()),
                 android.util.Base64.NO_WRAP)
                 + ":" + getPackageManager().getPackageInfo(getPackageName(), 0).lastUpdateTime;
-            String capabilities =
-                next.start(resources.getAbsolutePath(), prefs.getString("engine_mode", "auto"));
+            String capabilities = next.start(resources.getAbsolutePath(), bootMode);
             if (destroyed || boot != engineBootGeneration) {
               next.close();
               return;
@@ -702,6 +715,10 @@ public final class MainActivity extends Activity {
   }
 
   private void restartRenderer(String mode) {
+    restartRenderer(mode, true);
+  }
+
+  private void restartRenderer(String mode, boolean persistMode) {
     if (exporting) return;
     if (activeImport != null) cancelImport("已取消导入");
     ++revision;
@@ -709,8 +726,34 @@ public final class MainActivity extends Activity {
     if (pending != null) main.removeCallbacks(pending);
     SpectralRenderer old = renderer;
     if (old != null) old.close();
-    prefs.edit().putString("engine_mode", mode).apply();
+    if (persistMode) prefs.edit().putString("engine_mode", mode).apply();
+    else pendingBootMode = mode;
     initializeRenderer();
+  }
+
+  /**
+   * A dead compatibility process used to need a manual restart. One silent restart absorbs an
+   * occasional system kill; a second death inside a minute means something keeps ending it, so
+   * the manual button stays and says so. The boot mode is not persisted: recovery must not turn
+   * a device that only fell back to CPU into a permanently CPU-only install.
+   */
+  private boolean recoverCompatibilityRenderer() {
+    if (engineBootPending) return true;
+    if (exporting) return false;
+    long now = SystemClock.elapsedRealtime();
+    if (now - cpuRecoveryAt > 60_000) cpuRecoveryCount = 0;
+    if (cpuRecoveryCount >= 2) return false;
+    ++cpuRecoveryCount;
+    cpuRecoveryAt = now;
+    // Stop queuing work against the dead binder while the restart is in flight.
+    ready = false;
+    setStatus("兼容显影进程已退出 · 正在自动重启", true);
+    main.postDelayed(
+        () -> {
+          if (!destroyed) restartRenderer("cpu", false);
+        },
+        250);
+    return true;
   }
 
   private void chooseRendererMode() {
@@ -718,17 +761,15 @@ public final class MainActivity extends Activity {
     String[] modes = {"auto", "gpu", "cpu"};
     String selected = prefs.getString("engine_mode", "auto");
     int choice = selected.equals("cpu") ? 2 : selected.equals("gpu") ? 1 : 0;
-    new Haptics.DialogBuilder(this)
-        .setTitle("选择显影模式")
-        .setSingleChoiceItems(
-            new String[] {"自动 · 优先 GPU，故障时兼容显影", "GPU · 重新尝试本机驱动", "兼容显影 · CPU 计算"},
-            choice,
-            (dialog, which) -> {
-              dialog.dismiss();
-              restartRenderer(modes[which]);
-            })
-        .setNegativeButton("取消", null)
-        .show();
+    PickerDialogs.choose(
+        this,
+        panel,
+        "选择显影模式",
+        new String[] {"自动 · 优先 GPU，故障时兼容显影", "GPU · 重新尝试本机驱动", "兼容显影 · CPU 计算"},
+        choice,
+        PickerDialogs.Style.DESCRIPTION,
+        PickerDialogs.LegacyList.RADIO,
+        which -> restartRenderer(modes[which]));
   }
 
   /** The unedited-photo default is C200 even when new stocks sort ahead of it. */
@@ -2048,6 +2089,7 @@ public final class MainActivity extends Activity {
 
   private void showHome(boolean keepEdits) {
     ++frameLoadTicket;
+    editorSourceLoading = false;
     closeCropPage();
     if (photo != null) photo.cancelPendingSingleTap();
     finishPendingSliderTaps();
@@ -2541,7 +2583,7 @@ public final class MainActivity extends Activity {
     // 不重建参数内容：保留面板滚动位置、二级页签、画廊 View 和已完成的缩略图。
     buildToolNavigation();
     animatePanel();
-    animateSelectedTool();
+    if (!panelCollapsed) animateSelectedTool();
   }
 
   private void buildToolNavigation() {
@@ -2552,7 +2594,8 @@ public final class MainActivity extends Activity {
     int[] tools = {0, 2, 4, 5};
     for (int i = 0; i < labels.length; i++) {
       final int tool = tools[i];
-      boolean selected = !panelCollapsed && isCurrentTool(tool);
+      boolean current = isCurrentTool(tool);
+      boolean selected = current;
       TextView tab =
           button(
               labels[i],
@@ -2565,7 +2608,7 @@ public final class MainActivity extends Activity {
       AppStyle.setTypeface(
           tab, selected ? AppStyle.FONT_BOLD : AppStyle.FONT_REGULAR);
       tab.setContentDescription(
-          labels[i] + (selected ? "，收起参数面板" : "，展开参数面板"));
+          labels[i] + (current && !panelCollapsed ? "，收起参数面板" : "，展开参数面板"));
       if (selected) {
         GradientDrawable tabBg = AppStyle.selectedShape(this, 10f);
         tab.setBackground(
@@ -3188,7 +3231,7 @@ public final class MainActivity extends Activity {
       // 宽度跟着文字走：一旦被挤就整行折成两行，药丸里塞两行很难看，所以锁死单行。
       pick.setSingleLine(true);
       pick.setEllipsize(android.text.TextUtils.TruncateAt.END);
-      pick.setOnClickListener(v -> chooseStock(false));
+      pick.setOnClickListener(v -> chooseStock(v, false));
       if (paperCount > 1) add(heading, pick, -2, 32);
       add(editor, heading, -1, 34);
       gap(editor, 8);
@@ -3207,7 +3250,7 @@ public final class MainActivity extends Activity {
       add(names, paperSub, -1, 24);
       material.addView(names, new LinearLayout.LayoutParams(0, -2, 1));
       if (paperCount > 1) {
-        material.setOnClickListener(v -> chooseStock(false));
+        material.setOnClickListener(v -> chooseStock(v, false));
         controls.add(material);
       }
       add(editor, material, -1, 78);
@@ -3296,17 +3339,22 @@ public final class MainActivity extends Activity {
       pick.setEllipsize(android.text.TextUtils.TruncateAt.END);
       pick.setMinHeight(0);
       pick.setOnClickListener(
-          v ->
-              new Haptics.DialogBuilder(this)
-                  .setTitle("胶片画幅")
-                  .setItems(
-                      new String[] {"135 · 36 mm", "中画幅 · 60 mm", "小画幅 · 18 mm"},
-                      (d, n) -> {
-                        set("film_format_mm", new int[] {36, 60, 18}[n]);
-                        scheduleRender();
-                        buildPanel();
-                      })
-                  .show());
+          v -> {
+            int mm = settings.optInt("film_format_mm", 36);
+            PickerDialogs.choose(
+                this,
+                v,
+                "胶片画幅",
+                new String[] {"135 · 36 mm", "中画幅 · 60 mm", "小画幅 · 18 mm"},
+                mm == 60 ? 1 : mm == 18 ? 2 : 0,
+                PickerDialogs.Style.FORMAT,
+                PickerDialogs.LegacyList.OPTIONS,
+                n -> {
+                  set("film_format_mm", new int[] {36, 60, 18}[n]);
+                  scheduleRender();
+                  buildPanel();
+                });
+          });
       LinearLayout.LayoutParams pickLayout = new LinearLayout.LayoutParams(-2, dp(40));
       pickLayout.leftMargin = dp(10);
       format.addView(pick, pickLayout);
@@ -3376,19 +3424,19 @@ public final class MainActivity extends Activity {
     controls.add(row);
     row.setOnClickListener(
         v ->
-            new Haptics.DialogBuilder(this)
-                .setTitle("黑白滤镜")
-                .setSingleChoiceItems(
-                    names,
-                    selected,
-                    (dialog, which) -> {
-                      set("camera_filter", ids[which]);
-                      scheduleRender();
-                      buildPanel();
-                      dialog.dismiss();
-                    })
-                .setNegativeButton("取消", null)
-                .show());
+            PickerDialogs.choose(
+                this,
+                v,
+                "黑白滤镜",
+                names,
+                selected,
+                PickerDialogs.Style.DESCRIPTION,
+                PickerDialogs.LegacyList.RADIO,
+                which -> {
+                  set("camera_filter", ids[which]);
+                  scheduleRender();
+                  buildPanel();
+                }));
     add(editor, row, -1, 44);
     gap(editor, 10);
   }
@@ -3526,12 +3574,9 @@ public final class MainActivity extends Activity {
         });
   }
 
-  private void choice(String title, String[] names, String[] ids, String key) {
-    choice(editor, title, names, ids, key);
-  }
-
   private void choice(
-      LinearLayout parent, String title, String[] names, String[] ids, String key) {
+      LinearLayout parent, String title, String[] names, String[] ids, String key,
+      PickerDialogs.Style style) {
     String current = settings.optString(key, ids[0]);
     int index = Arrays.asList(ids).indexOf(current);
     TextView pick =
@@ -3541,18 +3586,22 @@ public final class MainActivity extends Activity {
     add(parent, pick, -1, 39);
     gap(parent, 10);
     pick.setOnClickListener(
-        v ->
-            new Haptics.DialogBuilder(this)
-                .setTitle(title)
-                .setItems(
-                    names,
-                    (d, n) -> {
-                      set(key, ids[n]);
-                      pick.setText(title + "   " + names[n]);
-                      scheduleRender();
-                    })
-                .setNegativeButton("取消", null)
-                .show());
+        v -> {
+          int selected = Math.max(0, Arrays.asList(ids).indexOf(settings.optString(key, ids[0])));
+          PickerDialogs.choose(
+              this,
+              v,
+              title,
+              names,
+              selected,
+              style,
+              PickerDialogs.LegacyList.OPTIONS_WITH_CANCEL,
+              n -> {
+                set(key, ids[n]);
+                pick.setText(title + "   " + names[n]);
+                scheduleRender();
+              });
+        });
   }
 
   private void buildGradePanel() {
@@ -3608,23 +3657,23 @@ public final class MainActivity extends Activity {
     } else if (gradeSection.equals("颜色分级")) {
       String[] ids = {"master", "shadows", "midtones", "highlights"},
           names = {"全局", "阴影", "中间调", "高光"};
-      TextView zone =
-          button(
-              "区域   " + names[Math.max(0, Arrays.asList(ids).indexOf(balanceZone))] + "",
-              INK,
-              AppStyle.CONTROL);
+      int selected = Math.max(0, Arrays.asList(ids).indexOf(balanceZone));
+      TextView zone = button("区域   " + names[selected] + "", INK, AppStyle.CONTROL);
       add(editor, zone, -1, 38);
       zone.setOnClickListener(
           v ->
-              new Haptics.DialogBuilder(this)
-                  .setTitle("颜色分级区域")
-                  .setItems(
-                      names,
-                      (d, n) -> {
-                        balanceZone = ids[n];
-                        buildPanel();
-                      })
-                  .show());
+              PickerDialogs.choose(
+                  this,
+                  v,
+                  "颜色分级区域",
+                  names,
+                  selected,
+                  PickerDialogs.Style.PLAIN,
+                  PickerDialogs.LegacyList.OPTIONS,
+                  n -> {
+                    balanceZone = ids[n];
+                    buildPanel();
+                  }));
       gap(editor, 14);
       String key = "balance_" + balanceZone;
       slider(key + "_hue", "色相", 0, 360, 1, " °");
@@ -3633,23 +3682,23 @@ public final class MainActivity extends Activity {
     } else if (gradeSection.equals("颜色混合")) {
       String[] ids = {"red", "orange", "yellow", "green", "cyan", "blue", "purple", "magenta"},
           names = {"红", "橙", "黄", "绿", "青", "蓝", "紫", "洋红"};
-      TextView band =
-          button(
-              "色彩   " + names[Math.max(0, Arrays.asList(ids).indexOf(hslBand))] + "",
-              INK,
-              AppStyle.CONTROL);
+      int selected = Math.max(0, Arrays.asList(ids).indexOf(hslBand));
+      TextView band = button("色彩   " + names[selected] + "", INK, AppStyle.CONTROL);
       add(editor, band, -1, 38);
       band.setOnClickListener(
           v ->
-              new Haptics.DialogBuilder(this)
-                  .setTitle("颜色混合（HSL）")
-                  .setItems(
-                      names,
-                      (d, n) -> {
-                        hslBand = ids[n];
-                        buildPanel();
-                      })
-                  .show());
+              PickerDialogs.choose(
+                  this,
+                  v,
+                  "颜色混合（HSL）",
+                  names,
+                  selected,
+                  PickerDialogs.Style.HSL,
+                  PickerDialogs.LegacyList.OPTIONS,
+                  n -> {
+                    hslBand = ids[n];
+                    buildPanel();
+                  }));
       gap(editor, 14);
       String key = "hsl_" + hslBand;
       slider(key + "_hue", "色相", -100, 100, 1, "");
@@ -3950,43 +3999,17 @@ public final class MainActivity extends Activity {
     }
   }
 
-  private void editTextValue(String key, String title, int limit, String allowed) {
-    EditText input = new EditText(this);
-    AppStyle.field(input);
-    input.setSingleLine(true);
-    input.setText(settings.optString(key));
-    input.setFilters(
-        new android.text.InputFilter[] {new android.text.InputFilter.LengthFilter(limit)});
-    LinearLayout body = vertical();
-    body.setPadding(dp(20), dp(6), dp(20), dp(6));
-    add(body, input, -1, 48);
-    TextView note = text(allowed, AppStyle.TYPE_MICRO, MUTED);
-    add(body, note, -1, -2);
-    AlertDialog dialog =
-        new Haptics.DialogBuilder(this)
-            .setTitle(title)
-            .setView(body)
-            .setPositiveButton("应用", null)
-            .setNegativeButton("取消", null)
-            .create();
-    dialog.setOnShowListener(
-        v ->
-            dialog
-                .getButton(AlertDialog.BUTTON_POSITIVE)
-                .setOnClickListener(
-                    w -> {
-                      String value = input.getText().toString().toUpperCase(Locale.US);
-                      if (key.equals("date_text")) value = value.replace('’', '\'').replace(',', '.');
-                      if (!value.matches("[A-Z0-9 ./'-]*")) {
-                        input.setError("请使用英文字母、数字、空格或 - . / 符号");
-                        return;
-                      }
-                      set(key, value);
-                      scheduleRender();
-                      buildPanel();
-                      dialog.dismiss();
-                    }));
-    dialog.show();
+  private void editTextValue(View anchor, String key, String title, int limit, String allowed) {
+    PickerDialogs.editText(
+        this,
+        anchor,
+        key.equals("date_text"),
+        settings.optString(key),
+        value -> {
+          set(key, value);
+          scheduleRender();
+          buildPanel();
+        });
   }
 
   private void buildFramePanel() {
@@ -4031,7 +4054,7 @@ public final class MainActivity extends Activity {
     add(captionSection, caption, -1, 39);
     gap(captionSection, 10);
     caption.setOnClickListener(
-        v -> editTextValue("edge_caption", "相纸文字", 42, "支持英文、数字、空格及 - . /，最多 42 字符"));
+        v -> editTextValue(v, "edge_caption", "相纸文字", 42, "支持英文、数字、空格及 - . /，最多 42 字符"));
     frameCaptionSection = captionSection;
     add(editor, captionSection, -1, -2);
 
@@ -4049,7 +4072,7 @@ public final class MainActivity extends Activity {
     add(editor, date, -1, 39);
     gap(editor, 10);
     date.setOnClickListener(
-        v -> editTextValue("date_text", "日期文字", 24, "支持数字、空格、撇号、句点和逗号，最多 24 字符"));
+        v -> editTextValue(v, "date_text", "日期文字", 24, "支持数字、空格、撇号、句点和逗号，最多 24 字符"));
     if (sourceMetadata.optLong("timestamp") > 0) {
       TextView shot = button("使用原片拍摄日期", GOLD, AppStyle.CONTROL);
       add(editor, shot, -1, 36);
@@ -4068,13 +4091,15 @@ public final class MainActivity extends Activity {
         "日期位置",
         new String[] {"右下", "左下", "右上", "左上"},
         new String[] {"bottom_right", "bottom_left", "top_right", "top_left"},
-        "date_corner");
+        "date_corner",
+        PickerDialogs.Style.DATE_POSITION);
     choice(
         editor,
         "日期颜色",
         new String[] {"琥珀橙", "暖白"},
         new String[] {"orange", "white"},
-        "date_color");
+        "date_color",
+        PickerDialogs.Style.DATE_COLOR);
     gap(editor, 4);
     slider(editor, "date_size", "日期字号", .5, 3, .1, " ×");
     slider(editor, "date_intensity", "日期亮度", .1, 2, .05, " ×");
@@ -4490,7 +4515,8 @@ public final class MainActivity extends Activity {
         || source == null || editorScreen == null
         || editorScreen.getVisibility() != View.VISIBLE || !edgeSlots.isEmpty()) return;
     syncEdgeCaches(currentEdgePhotoKey(), edgeFingerprint(), edgeBaseFingerprint());
-    if (edgeBusy || thumbBusy || mainPreviewPending() || previewWorkTicket == revision) {
+    if (edgeBusy || thumbBusy || mainPreviewPending() || previewWorkTicket == revision
+        || (galleryVisible() && (!thumbDiskPending.isEmpty() || thumbWrites.get() >= 2))) {
       scheduleEdgeWarm(500);
       return;
     }
@@ -4636,7 +4662,7 @@ public final class MainActivity extends Activity {
           boolean touchedEngine = false;
           try {
             for (String id : ids) {
-              if (destroyed || !print.equals(edgePrint)) break;
+              if (destroyed || !print.equals(edgePrint) || mainPreviewPending()) break;
               String diskKey = edgeDiskKey(photoKey, file, renderParams, baseEdits, id, baseEdge);
               Bitmap made = null;
               if (diskKey != null && edgeDiskCache != null) {
@@ -4656,6 +4682,7 @@ public final class MainActivity extends Activity {
                 if (localBase == null && renderParams != null) {
                   long t0 = android.os.SystemClock.elapsedRealtime();
                   openedSource = null;
+                  thumbSource = null;
                   touchedEngine = true;
                   if (raw && file != null)
                     activeRenderer.openRaw(file.getAbsolutePath(), openParams(renderParams), 800);
@@ -4726,7 +4753,10 @@ public final class MainActivity extends Activity {
             android.util.Log.w("EdgeThumb", "batch failed", ex);
           } finally {
             Bitmaps.release(localBase);
-            if (touchedEngine) openedSource = null;
+            if (touchedEngine) {
+              openedSource = null;
+              thumbSource = null;
+            }
           }
           long total = android.os.SystemClock.elapsedRealtime() - batchStart;
           String modeLabel = rendered == 0 && diskHits > 0 ? "磁盘缓存" : seedSource;
@@ -4764,6 +4794,7 @@ public final class MainActivity extends Activity {
               () -> {
                 edgeBusy = false;
                 pumpEdgeThumbs();
+                refillThumbs();
                 // The border batch had the worker; let the neutral film gallery warm next.
                 if (edgeSlots.isEmpty()) main.postDelayed(this::warmGalleryThumbs, 200);
               });
@@ -5502,7 +5533,7 @@ public final class MainActivity extends Activity {
     }
   }
 
-  private void chooseStock(boolean isFilm) {
+  private void chooseStock(View anchor, boolean isFilm) {
     if (exporting) return;
     ArrayList<Stock> list = isFilm ? films : availablePapers();
     String key = isFilm ? "film_stock" : "print_stock";
@@ -5513,20 +5544,20 @@ public final class MainActivity extends Activity {
       names[i] = s.name;
       if (s.id.equals(settings.optString(key))) selected = i;
     }
-    new Haptics.DialogBuilder(this)
-        .setTitle(isFilm ? "选择胶片 · 光谱配置" : "选择相纸 / 拷贝片")
-        .setSingleChoiceItems(
-            names,
-            selected,
-            (dialog, n) -> {
-              set(key, list.get(n).id);
-              updateStockLabels();
-              scheduleRender();
-              buildPanel();
-              dialog.dismiss();
-            })
-        .setNegativeButton("取消", null)
-        .show();
+    PickerDialogs.choose(
+        this,
+        anchor,
+        isFilm ? "选择胶片 · 光谱配置" : "选择相纸 / 拷贝片",
+        names,
+        selected,
+        PickerDialogs.Style.PLAIN,
+        PickerDialogs.LegacyList.RADIO,
+        n -> {
+          set(key, list.get(n).id);
+          updateStockLabels();
+          scheduleRender();
+          buildPanel();
+        });
   }
 
   private boolean positiveFilm() {
@@ -5713,6 +5744,7 @@ public final class MainActivity extends Activity {
     if (print.equals(thumbPrint)) return;
     thumbPrint = print;
     ++thumbGeneration;
+    thumbSource = null;
     // Never manually recycle cached bitmaps (RenderThread may still draw the last frame).
     for (ImageView view : thumbTargets.values()) view.setImageDrawable(null);
     filmThumbs.clear();
@@ -5897,7 +5929,7 @@ public final class MainActivity extends Activity {
     return photoKey
         + "-"
         + ThumbnailDiskCache.key(
-            "neutral-gallery-v4",
+            sourceRaw ? "neutral-gallery-v5" : "neutral-gallery-v6-raster",
             file.getAbsolutePath(),
             Long.toString(file.length()),
             Long.toString(file.lastModified()),
@@ -5962,7 +5994,7 @@ public final class MainActivity extends Activity {
         || activeImport != null) return;
     String knownKey = thumbStockDiskKeys.get(stock);
     if (knownKey != null && thumbDiskPending.containsKey(knownKey)) return;
-    boolean waitForPreview = thumbBusy || exporting || mainPreviewPending()
+    boolean waitForPreview = thumbBusy || edgeBusy || exporting || mainPreviewPending()
         || previewWorkTicket == revision || thumbWrites.get() >= 2;
     if (waitForPreview && (sourceFile == null
         || (knownKey != null && thumbDiskChecked.contains(knownKey)))) return;
@@ -6024,8 +6056,8 @@ public final class MainActivity extends Activity {
       return;
     }
     // Disk hits need no renderer slot; only cache misses wait for the main preview.
-    if (thumbBusy || exporting || mainPreviewPending() || previewWorkTicket == revision
-        || thumbWrites.get() >= 2) return;
+    if (thumbBusy || edgeBusy || exporting || mainPreviewPending()
+        || previewWorkTicket == revision || thumbWrites.get() >= 2) return;
     thumbBusy = true;
     thumbQueued.add(stock);
     worker.execute(
@@ -6035,15 +6067,23 @@ public final class MainActivity extends Activity {
           try {
             if (!destroyed && generation == thumbGeneration && activeRenderer == renderer
                 && !mainPreviewPending()) {
-              // Each stock must reopen the current photo. Always invalidate main-preview state,
-              // including errors, because opening a thumbnail changes the engine's fixed stock.
+              // One open per batch, not per stock: the engine switches film stock inside
+              // set_params, which rebuilds the pipeline and drops the cached negative anyway.
+              // Reopening only added a decode, a source upload and a meter pass per tile.
               try {
-                openedSource = null;
                 long started = SystemClock.elapsedRealtime();
-                if (raw) activeRenderer.openRaw(file.getAbsolutePath(), openParams1, 800);
-                else if (file != null)
-                  activeRenderer.openFile(file.getAbsolutePath(), openParams1, sourceEdge);
-                else activeRenderer.open(input, openParams1);
+                if (thumbSource != input) {
+                  // The session now holds the gallery-sized source, so the preview must reopen.
+                  openedSource = null;
+                  if (raw) activeRenderer.openRaw(file.getAbsolutePath(), openParams1, 800);
+                  else {
+                    // Reuse the editor's oriented, color-managed decode at card size instead of
+                    // decoding the file again for every strip.
+                    Bitmap small = downscalePreview(input, sourceEdge);
+                    activeRenderer.open(small, openParams1);
+                  }
+                  thumbSource = input;
+                }
                 long opened = SystemClock.elapsedRealtime();
                 String thumbEdits = FilmStockPolicy.monochrome(stock)
                     ? "{\"silver_highlight_edr\":true}" : "{}";
@@ -6096,11 +6136,16 @@ public final class MainActivity extends Activity {
                           + " source="
                           + sourceEdge);
               } finally {
+                // Only the preview's marker: the engine still holds this batch's gallery source,
+                // which is what keeps the next stock from paying for another open.
                 openedSource = null;
               }
             }
           } catch (Throwable ex) {
             failed = true;
+            // The session state is unknown after a failure: make the next stock open again.
+            thumbSource = null;
+            openedSource = null;
             android.util.Log.w("FilmThumb", stock + " failed", ex);
           }
           final Bitmap result = made;
@@ -6156,12 +6201,23 @@ public final class MainActivity extends Activity {
   }
 
   /**
-   * The gallery source is already at or below the engine's live-tier edge, so the engine shares
-   * it instead of downscaling an 800px image. This cuts pixels per stock by roughly 3x while the
-   * 88dp card still receives a 1x-4x-density bitmap.
+   * The gallery renders at exactly the size the card shows. The engine shares a source at or
+   * below the live tier, so this is also the pixel count the film simulation develops: a larger
+   * source was developed and then downscaled again, paying ~40% more per stock for detail the
+   * card never displays.
    */
   private int gallerySourceEdge() {
-    return Math.max(GALLERY_SOURCE_MIN_EDGE, galleryThumbEdge());
+    return galleryThumbEdge();
+  }
+
+  private static Bitmap downscalePreview(Bitmap input, int longEdge) {
+    int width = input.getWidth();
+    int height = input.getHeight();
+    int current = Math.max(width, height);
+    if (current <= longEdge) return input;
+    float scale = longEdge / (float) current;
+    return Bitmap.createScaledBitmap(
+        input, Math.max(1, Math.round(width * scale)), Math.max(1, Math.round(height * scale)), true);
   }
 
   private void cacheFilmThumb(String stock, Bitmap bitmap) {
@@ -6214,7 +6270,7 @@ public final class MainActivity extends Activity {
   }
 
   private boolean mainPreviewPending() {
-    return mainPreviewRevision == revision;
+    return editorSourceLoading || mainPreviewRevision == revision;
   }
 
   private void scheduleRender() {
@@ -6222,7 +6278,20 @@ public final class MainActivity extends Activity {
   }
 
   private void scheduleRender(Runnable onRendered) {
-    if (activeImport != null) return;
+    scheduleRender(onRendered, 220);
+  }
+
+  private void scheduleEditorEntryRender(long started) {
+    scheduleRender(
+        () ->
+            android.util.Log.i(
+                "SpektraPreview",
+                "entry_to_preview=" + (SystemClock.elapsedRealtime() - started) + "ms"),
+        0);
+  }
+
+  private void scheduleRender(Runnable onRendered, long delayMs) {
+    if (activeImport != null || editorSourceLoading) return;
     String now = settings.toString();
     if (committed != null && !committed.equals(now)) {
       Frame active = findFrame(activeId);
@@ -6288,6 +6357,9 @@ public final class MainActivity extends Activity {
                   comparison.remove(LIGHT_LEAK_AMOUNT);
                   Bitmap before = renderer.editBitmap(input, comparison.toString());
                   double sec = (System.nanoTime() - start) / 1e9;
+                  android.util.Log.i(
+                      "SpektraPreview",
+                      String.format(java.util.Locale.US, "develop=%.0fms", sec * 1000));
                   ui(
                       () -> {
                         if (ticket != revision) {
@@ -6315,14 +6387,25 @@ public final class MainActivity extends Activity {
                         exportButton.setText("导出照片");
                         exportButton.setEnabled(true);
                         exportButton.setOnClickListener(v -> exportOptions());
+                        // A finished preview proves the renderer is healthy again.
+                        cpuRecoveryCount = 0;
                         previewWorkTicket = -1;
                         mainPreviewRevision = -1;
                         requestHistogramAnalysis();
                         // The main preview just released the engine slot: border samples go first so
                         // the border page is warm by the time the user switches tools.
-                        if (edgeSlots.isEmpty()) warmEdgeThumbs();
-                        else pumpEdgeThumbs();
-                        refillThumbs();
+                        if (!edgeSlots.isEmpty()) {
+                          pumpEdgeThumbs();
+                          refillThumbs();
+                        } else if (galleryVisible()) {
+                          // The visible film cards own the freshly released renderer; border
+                          // prewarm starts after their disk probes settle.
+                          refillThumbs();
+                          scheduleEdgeWarm(450);
+                        } else {
+                          warmEdgeThumbs();
+                          refillThumbs();
+                        }
                         main.postDelayed(this::warmGalleryThumbs, 350);
                         if (homeScreen != null && homeScreen.getVisibility() == View.VISIBLE)
                           saveDevelopedLook();
@@ -6344,11 +6427,12 @@ public final class MainActivity extends Activity {
                           () -> {
                             if (ticket != revision) return;
                             if (current.backend().equals("gpu")) restartRenderer();
-                            else {
+                            else if (!recoverCompatibilityRenderer()) {
                               ready = false;
                               homeImages.setRenderer(null);
                               engine = 0;
                               openedSource = null;
+                              thumbSource = null;
                               setStatus("兼容显影进程已退出 · 可重启", false, true);
                               exportButton.setText("重启兼容显影");
                               exportButton.setEnabled(true);
@@ -6360,7 +6444,7 @@ public final class MainActivity extends Activity {
                 }
               });
         };
-    main.postDelayed(pending, 220);
+    main.postDelayed(pending, delayMs);
   }
 
   private void ensureOpen(Bitmap input, File file, boolean raw, String params)
@@ -6369,6 +6453,8 @@ public final class MainActivity extends Activity {
       if (raw) renderer.openRaw(file.getAbsolutePath(), openParams(params), 1024);
       else renderer.open(input, openParams(params));
       openedSource = input;
+      // The preview source replaced whatever the film gallery had opened.
+      thumbSource = null;
     }
   }
 
@@ -6695,6 +6781,7 @@ public final class MainActivity extends Activity {
   private void runBatchImport(
       List<GalleryPhotos.Photo> photos, int generation, String pristineParams) {
     ArrayList<PendingImport> imported = new ArrayList<>();
+    LoadedPhoto reusable = null;
     int failed = 0;
     for (int index = 0; index < photos.size(); index++) {
       if (destroyed || generation != batchImportGeneration) break;
@@ -6740,8 +6827,13 @@ public final class MainActivity extends Activity {
                   stored.length()));
           stored = null;
           writeImportDiagnostic(job, "completed", null);
+          if (!loaded.raw) {
+            if (reusable != null) Bitmaps.release(reusable.bitmap);
+            reusable = loaded;
+            loaded = null;
+          }
         } finally {
-          Bitmaps.release(loaded.bitmap);
+          if (loaded != null) Bitmaps.release(loaded.bitmap);
         }
       } catch (Throwable error) {
         if (generation == batchImportGeneration && !(error instanceof OperationCanceledException)) {
@@ -6766,11 +6858,13 @@ public final class MainActivity extends Activity {
     }
     final ArrayList<PendingImport> completed = imported;
     final int failures = failed;
+    final LoadedPhoto preview = reusable;
     if (destroyed || generation != batchImportGeneration) {
+      if (preview != null) Bitmaps.release(preview.bitmap);
       deletePendingImports(completed);
       return;
     }
-    ui(() -> finishBatchImport(completed, failures, generation));
+    main.post(() -> finishBatchImport(completed, failures, generation, preview));
   }
 
   private void deletePendingImports(List<PendingImport> imported) {
@@ -6885,9 +6979,9 @@ public final class MainActivity extends Activity {
   }
 
   private void finishBatchImport(
-      ArrayList<PendingImport> imported, int failed, int generation) {
-    if (destroyed) return;
-    if (generation != batchImportGeneration) {
+      ArrayList<PendingImport> imported, int failed, int generation, LoadedPhoto preview) {
+    if (destroyed || generation != batchImportGeneration) {
+      if (preview != null) Bitmaps.release(preview.bitmap);
       deletePendingImports(imported);
       return;
     }
@@ -6910,6 +7004,7 @@ public final class MainActivity extends Activity {
     }
     sortLibrary();
     if (!added.isEmpty() && !writeLibrary()) {
+      if (preview != null) Bitmaps.release(preview.bitmap);
       library.removeAll(added);
       sortLibrary();
       deletePendingImports(imported);
@@ -6924,6 +7019,10 @@ public final class MainActivity extends Activity {
           .show();
       return;
     }
+    if (preview != null) {
+      clearImportedEditorPreview();
+      importedEditorPreview = preview;
+    }
     boolean transitionedFromEmpty = importStartedFromEmpty && !imported.isEmpty();
     if (transitionedFromEmpty) {
       // Avoid flashing the top progress banner when transitioning from empty welcome card to gallery.
@@ -6932,6 +7031,7 @@ public final class MainActivity extends Activity {
     syncHeroLook();
     refreshHistory();
     if (imported.isEmpty()) {
+      if (preview != null) Bitmaps.release(preview.bitmap);
       setHomeImportHint("没有导入照片 · 可重新选择");
       resetHomeImportButton();
       new Haptics.DialogBuilder(this)
@@ -8537,6 +8637,8 @@ public final class MainActivity extends Activity {
 
   /** Removes one photo's private copy and every derived preview. Library records stay untouched. */
   private void removeFrameArtifacts(Frame frame) {
+    if (importedEditorPreview != null && frame.path.equals(importedEditorPreview.file.getPath()))
+      clearImportedEditorPreview();
     batchSelection.remove(frame.id);
     manageSelection.remove(frame.id);
     homeThumbJobs.invalidate(frame.id);
@@ -8849,6 +8951,7 @@ public final class MainActivity extends Activity {
             engineRecipe.put("preview_long_edge", 1024);
             String engineParams = engineRecipe.toString();
             openedSource = null;
+            thumbSource = null;
             try {
               if (raw) activeRenderer.openRaw(path, openParams(engineParams), 1024);
               else activeRenderer.openFile(path, openParams(engineParams), 1024);
@@ -8856,6 +8959,7 @@ public final class MainActivity extends Activity {
               ++homeThumbRenderCount;
             } finally {
               openedSource = null;
+              thumbSource = null;
             }
           }
         }
@@ -9220,11 +9324,13 @@ public final class MainActivity extends Activity {
 
   private void openFrame(Frame frame, String initialSettings, boolean preserveView) {
     if (exporting || !ready) return;
+    long openedAt = SystemClock.elapsedRealtime();
     boolean enteredFromHome = homeScreen.getVisibility() == View.VISIBLE;
     String entryParams = frame.params;
     boolean entryEdited = frame.edited;
     if (frame.id.equals(activeId)) {
       ++frameLoadTicket;
+      editorSourceLoading = false;
       boolean unedited =
           !frame.id.equals(editorPhotoId) && !frame.edited && initialSettings == null;
       boolean defaultChanged = prepareUneditedPhoto(frame, initialSettings);
@@ -9243,10 +9349,10 @@ public final class MainActivity extends Activity {
         defaults();
         filmCategory = category(find(films, settings.optString("film_stock")));
         buildPanel();
-        scheduleRender();
+        scheduleEditorEntryRender(openedAt);
       } else if (defaultChanged || developed == null) {
         // Startup restores the source on Home and defers developing until this photo is opened.
-        scheduleRender();
+        scheduleEditorEntryRender(openedAt);
       }
       if (enteredFromHome)
         beginEditorSession(frame, entryParams, entryEdited, settings.toString());
@@ -9261,18 +9367,37 @@ public final class MainActivity extends Activity {
     int ticket = ++revision;
     ++editRevision;
     int loadTicket = ++frameLoadTicket;
+    editorSourceLoading = true;
+    LoadedPhoto prepared = takeImportedEditorPreview(frame);
     showEditor();
     if (editorStrip != null) editorStrip.setActive(frame.id, true);
     setStatus("读取照片与编辑记录…", true);
     exportButton.setEnabled(false);
     worker.execute(
         () -> {
+          LoadedPhoto loaded = prepared;
+          long started = SystemClock.elapsedRealtime();
           try {
-            LoadedPhoto b = readPhoto(new File(frame.path), 1024);
-            saveThumbnail(frame.id, b.bitmap);
-            ui(
+            if (destroyed || loadTicket != frameLoadTicket) {
+              if (loaded != null) Bitmaps.release(loaded.bitmap);
+              return;
+            }
+            if (loaded == null) loaded = readPhoto(new File(frame.path), 1024);
+            boolean refreshThumbnail =
+                new File(new File(getFilesDir(), "thumbnails"), frame.id + ".jpg").length() == 0;
+            if (refreshThumbnail) saveThumbnail(frame.id, loaded.bitmap);
+            android.util.Log.i(
+                "SpektraPreview",
+                "entry_source="
+                    + (prepared == null ? "file" : "imported")
+                    + " load="
+                    + (SystemClock.elapsedRealtime() - started)
+                    + "ms");
+            LoadedPhoto b = loaded;
+            main.post(
                 () -> {
-                  if (ticket != revision || loadTicket != frameLoadTicket) {
+                  if (loadTicket == frameLoadTicket) editorSourceLoading = false;
+                  if (destroyed || ticket != revision || loadTicket != frameLoadTicket) {
                     Bitmaps.release(b.bitmap);
                     return;
                   }
@@ -9281,7 +9406,7 @@ public final class MainActivity extends Activity {
                   activeId = frame.id;
                   syncHeroLook();
                   // Opening a photo refreshes its 240px thumbnail; let the strip pick it up.
-                  if (editorStrip != null) editorStrip.invalidate(frame.id);
+                  if (refreshThumbnail && editorStrip != null) editorStrip.invalidate(frame.id);
                   refreshEditorStrip(true);
                   filename = frame.name;
                   try {
@@ -9311,12 +9436,28 @@ public final class MainActivity extends Activity {
                   else photo.resetZoom();
                   buildPanel(false, preserveView);
                   editorNeedsSync = false;
-                  scheduleRender();
+                  scheduleEditorEntryRender(openedAt);
                 });
           } catch (Throwable ex) {
-            report("照片读取失败", ex);
+            if (loaded != null) Bitmaps.release(loaded.bitmap);
+            if (loadTicket == frameLoadTicket) {
+              editorSourceLoading = false;
+              report("照片读取失败", ex);
+            }
           }
         });
+  }
+
+  private LoadedPhoto takeImportedEditorPreview(Frame frame) {
+    LoadedPhoto preview = importedEditorPreview;
+    if (preview == null || !frame.path.equals(preview.file.getPath())) return null;
+    importedEditorPreview = null;
+    return preview;
+  }
+
+  private void clearImportedEditorPreview() {
+    if (importedEditorPreview != null) Bitmaps.release(importedEditorPreview.bitmap);
+    importedEditorPreview = null;
   }
 
   private void updateHistoryButtons() {
@@ -9647,6 +9788,7 @@ public final class MainActivity extends Activity {
             }
             renderer.closeImage();
             openedSource = null;
+            thumbSource = null;
             if (raw) renderer.openRaw(original.getAbsolutePath(), openParams(p), requestedEdge);
             else {
               renderer.openFile(original.getAbsolutePath(), openParams(p), requestedEdge);
@@ -9863,6 +10005,7 @@ public final class MainActivity extends Activity {
               android.util.Log.w("SpektraLensAndroid", "Renderer already closed", ex);
             }
             openedSource = null;
+            thumbSource = null;
           }
         });
     return true;
@@ -10119,28 +10262,18 @@ public final class MainActivity extends Activity {
   private void licenses() {
     try {
       String[] names = getAssets().list("licenses");
-      new Haptics.DialogBuilder(this)
-          .setTitle("许可与署名")
-          .setItems(
-              names,
-              (d, n) -> {
-                try {
-                  ScrollView s = new ScrollView(this);
-                  AppStyle.hideScrollBars(s);
-                  TextView t = text(readAsset("licenses/" + names[n]), AppStyle.TYPE_LABEL, INK);
-                  t.setPadding(dp(20), dp(16), dp(20), dp(16));
-                  s.addView(t);
-                  new Haptics.DialogBuilder(this)
-                      .setTitle(names[n])
-                      .setView(s)
-                      .setPositiveButton("关闭", null)
-                      .show();
-                } catch (IOException e) {
-                  showNotice(e.toString(), true);
-                }
-              })
-          .setPositiveButton("关闭", null)
-          .show();
+      PickerDialogs.licenses(
+          this,
+          aboutPage,
+          names,
+          name -> {
+            try {
+              return readAsset("licenses/" + name);
+            } catch (IOException e) {
+              showNotice(e.toString(), true);
+              return null;
+            }
+          });
     } catch (IOException ex) {
       showNotice(ex.toString(), true);
     }
@@ -10175,7 +10308,14 @@ public final class MainActivity extends Activity {
   }
 
   @Override
+  public void onTrimMemory(int level) {
+    super.onTrimMemory(level);
+    clearImportedEditorPreview();
+  }
+
+  @Override
   protected void onDestroy() {
+    clearImportedEditorPreview();
     setPreviewAnalysis(null);
     main.removeCallbacks(edgeRefreshRunnable);
     Bitmaps.release(edgeBaseBitmap);
