@@ -20,7 +20,13 @@ final class ExportTrace {
 
   ExportTrace(Context context) {
     file = new AtomicFile(new File(context.getFilesDir(), "last_export_diagnostic.json"));
-    put("app_version", "0.3.6");
+    String version = "";
+    try {
+      version = context.getPackageManager().getPackageInfo(context.getPackageName(), 0).versionName;
+    } catch (Exception ignored) {
+      // A package manager that cannot answer still leaves a usable trace.
+    }
+    put("app_version", version == null || version.isEmpty() ? "unknown" : version);
     put("device", Build.MANUFACTURER + " " + Build.MODEL);
     put("android_api", Build.VERSION.SDK_INT);
     put("stage", "等待导出");

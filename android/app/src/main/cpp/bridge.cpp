@@ -37,6 +37,10 @@ struct Context {
     mobile::FoliageGateMap foliage_gate;
     spk_result preview_source{};
     std::string preview_params;
+    // The last params handed to the engine, so a render can send only what changed. The engine
+    // keeps its cached negative for print-layer edits; re-sending every field made every render
+    // look like a film change and dropped that cache.
+    std::string applied_params;
     void clear_preview() {
         spk_result_free(&preview_source);
         preview_source = {};
@@ -80,11 +84,82 @@ spk::Json json(const std::string &s) {
         throw std::runtime_error("Invalid edits: " + error);
     return j;
 }
+bool same_json(const spk::Json &a, const spk::Json &b) {
+    if (a.type() != b.type()) return false;
+    switch (a.type()) {
+        case spk::Json::Type::Null: return true;
+        case spk::Json::Type::Bool: return a.as_bool() == b.as_bool();
+        case spk::Json::Type::Number: return a.as_double() == b.as_double();
+        case spk::Json::Type::String: return a.as_string() == b.as_string();
+        case spk::Json::Type::Array:
+            if (a.items().size() != b.items().size()) return false;
+            for (size_t i = 0; i < a.items().size(); ++i)
+                if (!same_json(a.items()[i], b.items()[i])) return false;
+            return true;
+        case spk::Json::Type::Object:
+            if (a.fields().size() != b.fields().size()) return false;
+            for (const auto &kv : a.fields()) {
+                auto it = b.fields().find(kv.first);
+                if (it == b.fields().end() || !same_json(kv.second, it->second)) return false;
+            }
+            return true;
+    }
+    return false;
+}
+void remember_engine_params(Context *c) {
+    if (!c->session) {
+        c->applied_params.clear();
+        return;
+    }
+    char *reply = nullptr;
+    auto status = spk_get_params(c->session, &reply);
+    if (status == SPK_OK && reply) c->applied_params = reply;
+    else c->applied_params.clear();
+    if (reply) spk_string_free(reply);
+}
 void set_params(Context *c, const std::string &p) {
     if (!c->session)
         throw std::runtime_error("No photograph loaded");
+    if (c->applied_params == p) return;
+    std::string delta = p;
+    spk::Json next, previous;
+    std::string error;
+    if (spk::Json::parse(p, next, error) && next.is_object() &&
+        spk::Json::parse(c->applied_params, previous, error) && previous.is_object()) {
+        spk::Json change = spk::Json::object();
+        for (const auto &kv : next.fields()) {
+            auto it = previous.fields().find(kv.first);
+            if (it == previous.fields().end() || !same_json(it->second, kv.second))
+                change.set(kv.first, kv.second);
+        }
+        // A key removed from the app's object cannot be expressed as a delta; send the full set
+        // rather than silently leaving the engine on the old value.
+        bool removed = false;
+        for (const auto &kv : previous.fields())
+            if (!next.has(kv.first)) {
+                change = next;
+                removed = true;
+                break;
+            }
+        if (!removed && change.fields().empty()) {
+            c->applied_params = p;
+            return;
+        }
+        delta = change.dump();
+    }
     char *reply = nullptr;
-    auto status = spk_set_params(c->session, p.c_str(), &reply);
+    auto status = spk_set_params(c->session, delta.c_str(), &reply);
+    if (status == SPK_OK) {
+        if (reply) {
+            spk::Json applied;
+            if (spk::Json::parse(reply, applied, error) && applied.at("params").is_object())
+                c->applied_params = applied.at("params").dump();
+            else
+                c->applied_params = p;
+        } else {
+            c->applied_params = p;
+        }
+    }
     if (reply)
         spk_string_free(reply);
     check(c, status);
@@ -101,6 +176,7 @@ void open_rgb(Context *c, const float *rgb, uint32_t w, uint32_t h, const std::s
     if (c->session)
         spk_session_release(c->session);
     c->session = next;
+    remember_engine_params(c);
     // The cached preview belongs to the previous photo, even when the params match.
     c->clear_preview();
     c->foliage_gate = mobile::build_foliage_gate(rgb, w, h, linear_prophoto);
@@ -199,8 +275,16 @@ mobile::Image16 render_edit(Context *c, const std::string &p, const spk::Json &e
     spk_result result{};
     try {
         start = Clock::now();
-        check(c, spk_render(c->session, full ? "full" : "live", &result));
-        if (timings) timings->set("spectral_ms", spk::Json(elapsed_ms(start)));
+        // Reprint, not render: the engine drops a tier's negative when set_params sees a
+        // shoot-layer change, and keeps it for print-layer ones. spk_reprint falls back to a
+        // full film pass when no negative is cached, so a fresh session behaves exactly as
+        // before while a print slider now only reruns the print stage.
+        check(c, spk_reprint(c->session, full ? "full" : "live", &result));
+        if (timings) {
+            timings->set("spectral_ms", spk::Json(elapsed_ms(start)));
+            timings->set("reprint", spk::Json(result.reprint != 0));
+            timings->set("negative_cached", spk::Json(result.negative_was_cached != 0));
+        }
         auto out = edit(result);
         // Retain only the bounded editor preview. Thumbnails do not evict it.
         if (cache_preview && !full && result.width <= 1024 && result.height <= 1024) {
@@ -447,6 +531,7 @@ extern "C" JNIEXPORT void JNICALL Java_app_spektrafilm_NativeEngine_closeImage(J
             spk_session_release(c->session);
             c->session = nullptr;
         }
+        c->applied_params.clear();
         c->raw_preview = {};
         c->raw_path.clear();
         c->raw_preview_edge = 0;

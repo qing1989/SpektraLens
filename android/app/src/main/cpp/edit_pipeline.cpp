@@ -7,12 +7,15 @@
 #include "output.hpp"
 #include "platform.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstring>
 #include <fstream>
 #include <limits>
 #include <stdexcept>
+#include <system_error>
+#include <thread>
 #include <vector>
 #include <zlib.h>
 
@@ -1123,6 +1126,41 @@ static void analyze_photo(PreviewAnalysis &analysis, const Image16 &image,
     }
 }
 
+// Full-size exports spend seconds per pass over 20-50 MP; the per-pixel grade and resample
+// loops are independent per row. Keep previews and thumbnails on the calling thread so a
+// slider drag never pays for a pool, and cap the workers so a phone does not fan out to
+// every little core for a single image.
+template <typename Fn>
+static void for_each_row(uint32_t rows, uint32_t width, Fn fn) {
+    const unsigned cores = std::thread::hardware_concurrency();
+    const uint32_t workers = std::min<uint32_t>(8, cores ? cores : 1);
+    if (uint64_t(rows) * width < 2000000ull || workers <= 1 || rows < 64) {
+        for (uint32_t y = 0; y < rows; ++y) fn(y);
+        return;
+    }
+    const uint32_t count = std::min(workers, rows);
+    std::atomic<uint32_t> next{0};
+    auto work = [&] {
+        for (;;) {
+            const uint32_t y = next.fetch_add(1, std::memory_order_relaxed);
+            if (y >= rows) return;
+            fn(y);
+        }
+    };
+    std::vector<std::thread> pool;
+    pool.reserve(count - 1);
+    for (uint32_t i = 1; i < count; ++i) {
+        try {
+            pool.emplace_back(work);
+        } catch (const std::system_error &) {
+            // Out of threads under memory pressure: the calling thread finishes the rows.
+            break;
+        }
+    }
+    work();
+    for (auto &thread : pool) thread.join();
+}
+
 Image16 apply_edits(const uint16_t *pixels, uint32_t w, uint32_t h, uint32_t stride,
                     const spk::Json &edits, bool transparent_frame,
                     const FoliageGateMap *foliage_gate, const std::string &resources,
@@ -1146,14 +1184,14 @@ Image16 apply_edits(const uint16_t *pixels, uint32_t w, uint32_t h, uint32_t str
         out.height = h;
         out.rgba.resize(size_t(w) * h * 4);
         const size_t row_pixels = size_t(w) * 4;
-        for (uint32_t y = 0; y < h; y++) {
+        for_each_row(h, w, [&](uint32_t y) {
             auto *row = &out.rgba[size_t(y) * row_pixels];
             std::memcpy(row, pixels + size_t(y) * stride * 4,
                         row_pixels * sizeof(uint16_t));
             // The slow path always writes opaque output; preserve that for editBitmap inputs
             // that may still carry an alpha channel.
             for (uint32_t x = 0; x < w; x++) row[size_t(x) * 4 + 3] = 65535;
-        }
+        });
         if (analysis) analyze_photo(*analysis, out, 0, 0, w, h);
         return out;
     }
@@ -1203,7 +1241,7 @@ Image16 apply_edits(const uint16_t *pixels, uint32_t w, uint32_t h, uint32_t str
         constexpr float inv65535 = 1.f / 65535.f;
         const float inv_w = 1.f / float(w), inv_h = 1.f / float(h);
         const bool exact_gate = guard && foliage_gate->width == w && foliage_gate->height == h;
-        for (uint32_t y = 0; y < h; ++y) {
+        for_each_row(h, w, [&](uint32_t y) {
             const float ny = (y + .5f) * inv_h;
             const auto *src = pixels + size_t(y) * stride * 4;
             auto *dst = &out.rgba[(size_t(y + f.top) * out.width + f.left) * 4];
@@ -1229,10 +1267,10 @@ Image16 apply_edits(const uint16_t *pixels, uint32_t w, uint32_t h, uint32_t str
                 dst[2] = quant(c[2]);
                 dst[3] = 65535;
             }
-        }
+        });
     } else {
         const float inv_w = 1.f / float(geo.out_w), inv_h = 1.f / float(geo.out_h);
-        for (uint32_t y = 0; y < geo.out_h; y++) {
+        for_each_row(geo.out_h, geo.out_w, [&](uint32_t y) {
             const float ny = (y + .5f) * inv_h;
             auto *dst = &out.rgba[(size_t(y + f.top) * out.width + f.left) * 4];
             for (uint32_t x = 0; x < geo.out_w; x++, dst += 4) {
@@ -1264,7 +1302,7 @@ Image16 apply_edits(const uint16_t *pixels, uint32_t w, uint32_t h, uint32_t str
                 dst[2] = quant(c[2]);
                 dst[3] = 65535;
             }
-        }
+        });
     }
     // Physical film gates alter the very edge of the photo. Analyze before painting them,
     // applying the same light leak to the undecorated copy when both effects are active.
@@ -1316,22 +1354,32 @@ void write_image(const Image16 &im, const std::string &path, const std::string &
         exif.focal_35mm = uint16_t(std::lround(equivalent));
     if (format == "tiff") {
         std::vector<uint16_t> rgb(size_t(im.width) * im.height * 3);
-        for (size_t i = 0; i < rgb.size() / 3; i++)
-            for (int k = 0; k < 3; k++)
-                rgb[i * 3 + k] = im.rgba[i * 4 + k];
+        for_each_row(im.height, im.width, [&](uint32_t y) {
+            const uint16_t *src = &im.rgba[size_t(y) * im.width * 4];
+            uint16_t *dst = &rgb[size_t(y) * im.width * 3];
+            for (size_t x = 0; x < size_t(im.width); ++x, src += 4, dst += 3) {
+                dst[0] = src[0];
+                dst[1] = src[1];
+                dst[2] = src[2];
+            }
+        });
         if (!spkhost::encode_tiff(rgb.data(), im.width, im.height, 16, icc, out, error, &exif))
             throw std::runtime_error(error);
     } else if (format == "png") {
         size_t stride = size_t(im.width) * 6;
         std::vector<uint8_t> raw((stride + 1) * im.height);
-        for (uint32_t y = 0; y < im.height; y++)
-            for (uint32_t x = 0; x < im.width; x++)
-                for (int k = 0; k < 3; k++) {
-                    uint16_t v = im.rgba[(size_t(y) * im.width + x) * 4 + k];
-                    size_t p = size_t(y) * (stride + 1) + 1 + x * 6 + k * 2;
-                    raw[p] = uint8_t(v >> 8);
-                    raw[p + 1] = uint8_t(v);
-                }
+        for_each_row(im.height, im.width, [&](uint32_t y) {
+            auto *dst = &raw[size_t(y) * (stride + 1) + 1];
+            const uint16_t *src = &im.rgba[size_t(y) * im.width * 4];
+            for (uint32_t x = 0; x < im.width; ++x, src += 4, dst += 6) {
+                dst[0] = uint8_t(src[0] >> 8);
+                dst[1] = uint8_t(src[0]);
+                dst[2] = uint8_t(src[1] >> 8);
+                dst[3] = uint8_t(src[1]);
+                dst[4] = uint8_t(src[2] >> 8);
+                dst[5] = uint8_t(src[2]);
+            }
+        });
         uLongf count = compressBound(raw.size());
         std::vector<uint8_t> compressed(count);
         int status = compress2(compressed.data(), &count, raw.data(), raw.size(), 3);
@@ -1360,9 +1408,15 @@ void write_image(const Image16 &im, const std::string &path, const std::string &
         png_chunk(out, "IEND", nullptr, 0);
     } else {
         std::vector<uint8_t> rgb(size_t(im.width) * im.height * 3);
-        for (size_t i = 0; i < rgb.size() / 3; i++)
-            for (int k = 0; k < 3; k++)
-                rgb[i * 3 + k] = uint8_t((uint32_t(im.rgba[i * 4 + k]) + 128) / 257);
+        for_each_row(im.height, im.width, [&](uint32_t y) {
+            const uint16_t *src = &im.rgba[size_t(y) * im.width * 4];
+            uint8_t *dst = &rgb[size_t(y) * im.width * 3];
+            for (uint32_t x = 0; x < im.width; ++x, src += 4, dst += 3) {
+                dst[0] = uint8_t((uint32_t(src[0]) + 128) / 257);
+                dst[1] = uint8_t((uint32_t(src[1]) + 128) / 257);
+                dst[2] = uint8_t((uint32_t(src[2]) + 128) / 257);
+            }
+        });
         if (!spkhost::encode_jpeg(rgb.data(), im.width, im.height,
                                   int(num(edits, "export_quality", 96, 70, 100)), icc, out, error,
                                   &exif))

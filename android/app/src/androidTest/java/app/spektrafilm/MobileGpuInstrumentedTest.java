@@ -43,6 +43,14 @@ public final class MobileGpuInstrumentedTest extends InstrumentationTestCase {
     assertTrue(NativeEngine.gpuCheck(resources, "grain").contains("true"));
   }
 
+  public void testCurveLutsStayWholeAcrossBands() throws Exception {
+    assertTrue(NativeEngine.gpuCheck(resources, "curves").contains("true"));
+  }
+
+  public void testLargeFrameStaysOnGpu() throws Exception {
+    assertTrue(NativeEngine.gpuCheck(resources, "large").contains("true"));
+  }
+
   public void testMappedResultOutlivesItsEngine() throws Exception {
     assertTrue(NativeEngine.gpuCheck(resources, "lifetime").contains("true"));
   }

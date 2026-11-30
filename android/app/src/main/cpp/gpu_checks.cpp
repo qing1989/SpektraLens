@@ -79,7 +79,65 @@ void windows(const std::string& resources){
     require(read(g.get(),b,data.size())==data,"binding-limited image differs from host identity");
 }
 
+void curves(const std::string& resources){
+    Env cap("SPEKTRAFILM_STORAGE_LIMIT","200000"),band("SPK_FORCE_BAND_ROWS","64");
+    auto g=device(resources);std::string error;
+    constexpr uint32_t w=65,h=143,K=4;
+    Image shape;shape.w=w;shape.h=h;shape.c=3;
+    std::vector<float> input(size_t(w)*h*3,.5f);
+    auto x=g->upload(input.data(),input.size()*4,error),out=g->alloc(input.size()*4,error);
+    std::vector<float> ax(K*3),inv((K-1)*3),y(K*3);
+    for(uint32_t i=0;i<K;++i)for(uint32_t c=0;c<3;++c){
+        ax[i*3+c]=float(i)/(K-1);y[i*3+c]=ax[i*3+c]+.1f;
+        if(i+1<K)inv[i*3+c]=float(K-1);
+    }
+    auto ax_b=g->upload(ax.data(),ax.size()*4,error),inv_b=g->upload(inv.data(),inv.size()*4,error),
+         y_b=g->upload(y.data(),y.size()*4,error);
+    const uint32_t meta[2]={K,uint32_t(w)*h};
+    require(dispatch_tiled(g.get(),"spk_curves",
+        {gpu::Arg::buf(x),gpu::Arg::buf(ax_b),gpu::Arg::buf(inv_b),gpu::Arg::buf(y_b),
+         gpu::Arg::inline_bytes(meta,2),gpu::Arg::buf(out)},
+        {12,0,0,0,0,12},shape,size_t(w)*h,error),error);
+    // The LUT bindings must stay whole across every band, and the output must match a whole pass.
+    auto whole=g->alloc(input.size()*4,error);
+    {
+        Env no_band("SPK_FORCE_BAND_ROWS", nullptr);
+        require(dispatch_tiled(g.get(),"spk_curves",
+            {gpu::Arg::buf(x),gpu::Arg::buf(ax_b),gpu::Arg::buf(inv_b),gpu::Arg::buf(y_b),
+             gpu::Arg::inline_bytes(meta,2),gpu::Arg::buf(whole)},
+            {0,0,0,0,0,0},shape,size_t(w)*h,error),error);
+    }
+    std::vector<float> a(input.size()),b(input.size());
+    require(g->read(out.get(),0,a.data(),a.size()*4,error),error);
+    require(g->read(whole.get(),0,b.data(),b.size()*4,error),error);
+    for(size_t i=0;i<a.size();++i)if(a[i]!=b[i]){
+        require(false,"curve output changes when LUT bindings are banded at "+std::to_string(i)+
+                      " ("+std::to_string(a[i])+" vs "+std::to_string(b[i])+")");
+    }
+}
+
 const char* params=R"({"film_stock":"kodak_portra_400","print_stock":"kodak_portra_endura","input_color_space":"sRGB","input_cctf_decoding":true,"output_color_space":"sRGB","output_cctf_encoding":true,"auto_exposure":false,"grain_active":true,"grain_amount":1,"halation_active":false,"glare_active":false,"dir_couplers_active":false})";
+
+void large(const std::string& resources){
+    const char* p=R"({"film_stock":"kodak_portra_400","print_stock":"kodak_portra_endura","input_color_space":"sRGB","input_cctf_decoding":true,"output_color_space":"sRGB","output_cctf_encoding":true,"auto_exposure":false,"grain_active":false,"halation_active":false,"glare_active":false,"dir_couplers_active":false,"striped":true,"strip_rows":512})";
+    spk_engine* e=spk_engine_create(resources.c_str(),nullptr);require(e!=nullptr,spk_last_error(nullptr));
+    const uint32_t w=4000,h=6000;
+    std::vector<float> input(size_t(w)*h*3);
+    for(size_t i=0;i<input.size();++i)input[i]=.1f+float((i*11)%800)/1000.f;
+    spk_image image{input.data(),w,h,3};
+    spk_result result{};
+    try{
+        auto session=spk_open(e,&image,p,nullptr);require(session!=nullptr,spk_last_error(e));
+        char* reply=nullptr;
+        require(spk_set_params(session,R"({"print_exposure":0.1,"print_stock":"kodak_portra_endura"})",&reply)==SPK_OK,
+                spk_last_error(e));
+        if(reply)spk_string_free(reply);
+        auto status=spk_render(session,"full",&result);
+        require(status==SPK_OK,spk_last_error(e));
+        require(result.width==w&&result.height==h,"large render dimensions changed");
+        spk_result_free(&result);spk_session_release(session);spk_engine_destroy(e);
+    }catch(...){spk_result_free(&result);spk_engine_destroy(e);throw;}
+}
 std::vector<uint16_t> picture(const std::string& resources,const char* rows,bool destroy_first){
     Env band("SPK_FORCE_BAND_ROWS",rows);
     spk_engine* e=spk_engine_create(resources.c_str(),nullptr);require(e!=nullptr,spk_last_error(nullptr));
@@ -115,6 +173,8 @@ extern "C" JNIEXPORT jstring JNICALL Java_app_spektrafilm_NativeEngine_gpuCheck(
     try{
         const std::string resources=str(env,path),kind=str(env,name);
         if(kind=="windows")windows(resources);
+        else if(kind=="curves")curves(resources);
+        else if(kind=="large")large(resources);
         else if(kind=="grain"){auto whole=picture(resources,nullptr,false);for(auto rows:{"1","65","129"})require(picture(resources,rows,false)==whole,"grain or spectral output changes with band size");}
         else if(kind=="lifetime")require(picture(resources,nullptr,true)==picture(resources,nullptr,false),"result lost pixels after engine destruction");
         else if(kind=="transfers")transfers(resources);
