@@ -158,7 +158,7 @@ final class PickerDialogs {
       apply.run();
       return true;
     });
-    picker.show();
+    picker.show(input);
   }
 
   static void licenses(Activity activity, View anchor, String[] names, Function<String, String> read) {
@@ -243,16 +243,23 @@ final class PickerDialogs {
     window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
     window.setDimAmount(AppStyle.DIM_AMOUNT);
     window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
-        | WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
+        | (textInput
+            ? WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE
+            : WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN));
     if (!textInput) window.addFlags(WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM);
     Haptics.install(window);
   }
 
   private void show() {
+    show(null);
+  }
+
+  private void show(View initialFocus) {
     dialog.getWindow().setLayout(MATCH, MATCH);
     dialog.show();
     dialog.getWindow().setLayout(MATCH, MATCH);
-    modal.requestFocus();
+    if (initialFocus != null) initialFocus.requestFocus();
+    else modal.requestFocus();
   }
 
   private void setTitle(String title) {
@@ -432,7 +439,7 @@ final class PickerDialogs {
     private final Activity activity;
     private final View anchor, card;
     private final boolean textInput;
-    private final Rect area = new Rect(), hinge = new Rect();
+    private final Rect area = new Rect(), hinge = new Rect(), safeInsets = new Rect();
     private final int[] origin = new int[2], other = new int[2];
     private Runnable stopObserving;
 
@@ -443,10 +450,28 @@ final class PickerDialogs {
       this.card = card;
       this.textInput = textInput;
       addView(card);
+      setOnApplyWindowInsetsListener((v, insets) -> {
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+          android.graphics.Insets sys = insets.getInsets(
+              android.view.WindowInsets.Type.systemBars()
+                  | android.view.WindowInsets.Type.ime()
+                  | android.view.WindowInsets.Type.displayCutout());
+          safeInsets.set(sys.left, sys.top, sys.right, sys.bottom);
+        } else {
+          safeInsets.set(
+              insets.getSystemWindowInsetLeft(),
+              insets.getSystemWindowInsetTop(),
+              insets.getSystemWindowInsetRight(),
+              insets.getSystemWindowInsetBottom());
+        }
+        requestLayout();
+        return insets;
+      });
     }
 
     @Override protected void onAttachedToWindow() {
       super.onAttachedToWindow();
+      requestApplyInsets();
       stopObserving = DialogHinge.observe(activity, value -> {
         hinge.set(value);
         requestLayout();
@@ -461,7 +486,11 @@ final class PickerDialogs {
 
     @Override protected void onMeasure(int widthSpec, int heightSpec) {
       int width = MeasureSpec.getSize(widthSpec), height = MeasureSpec.getSize(heightSpec);
-      area.set(0, 0, width, height);
+      area.set(
+          safeInsets.left,
+          safeInsets.top,
+          Math.max(safeInsets.left, width - safeInsets.right),
+          Math.max(safeInsets.top, height - safeInsets.bottom));
       if (!hinge.isEmpty()) restrictToPane();
       int margin = AppStyle.dp(activity, 16);
       int maxWidth = AppStyle.dp(activity,

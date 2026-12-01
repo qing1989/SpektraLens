@@ -121,13 +121,14 @@ const char* params=R"({"film_stock":"kodak_portra_400","print_stock":"kodak_port
 void large(const std::string& resources){
     const char* p=R"({"film_stock":"kodak_portra_400","print_stock":"kodak_portra_endura","input_color_space":"sRGB","input_cctf_decoding":true,"output_color_space":"sRGB","output_cctf_encoding":true,"auto_exposure":false,"grain_active":false,"halation_active":false,"glare_active":false,"dir_couplers_active":false,"striped":true,"strip_rows":512})";
     spk_engine* e=spk_engine_create(resources.c_str(),nullptr);require(e!=nullptr,spk_last_error(nullptr));
-    const uint32_t w=4000,h=6000;
-    std::vector<float> input(size_t(w)*h*3);
-    for(size_t i=0;i<input.size();++i)input[i]=.1f+float((i*11)%800)/1000.f;
-    spk_image image{input.data(),w,h,3};
     spk_result result{};
+    spk_session* session=nullptr;
     try{
-        auto session=spk_open(e,&image,p,nullptr);require(session!=nullptr,spk_last_error(e));
+        const uint32_t w=4000,h=6000;
+        std::vector<float> input(size_t(w)*h*3);
+        for(size_t i=0;i<input.size();++i)input[i]=.1f+float((i*11)%800)/1000.f;
+        spk_image image{input.data(),w,h,3};
+        session=spk_open(e,&image,p,nullptr);require(session!=nullptr,spk_last_error(e));
         char* reply=nullptr;
         require(spk_set_params(session,R"({"print_exposure":0.1,"print_stock":"kodak_portra_endura"})",&reply)==SPK_OK,
                 spk_last_error(e));
@@ -136,7 +137,7 @@ void large(const std::string& resources){
         require(status==SPK_OK,spk_last_error(e));
         require(result.width==w&&result.height==h,"large render dimensions changed");
         spk_result_free(&result);spk_session_release(session);spk_engine_destroy(e);
-    }catch(...){spk_result_free(&result);spk_engine_destroy(e);throw;}
+    }catch(...){spk_result_free(&result);if(session)spk_session_release(session);spk_engine_destroy(e);throw;}
 }
 std::vector<uint16_t> picture(const std::string& resources,const char* rows,bool destroy_first){
     Env band("SPK_FORCE_BAND_ROWS",rows);

@@ -343,6 +343,8 @@ final class HomePhotoImages implements AutoCloseable {
   /** 底片从历史里移除时，把它名下的显影小图缓存一并清掉。 */
   void removeDeveloped(String id) {
     invalidateDeveloped(id);
+    deleteLook(developedLook(id, false));
+    deleteLook(developedLook(id, true));
     Runnable remove = () -> {
       deleteLook(developedLook(id, false));
       deleteLook(developedLook(id, true));
@@ -383,7 +385,8 @@ final class HomePhotoImages implements AutoCloseable {
     pendingWrites.incrementAndGet();
     ArrayList<Request> visible = new ArrayList<>();
     for (Item item : items.values()) {
-      if (!jpeg.equals(item.developed)) continue;
+      if (item.developed == null || !id.equals(developedId(item.developed))) continue;
+      item.developed = jpeg;
       ++item.imageVersion;
       Request active = inFlight.get(item);
       if (active != null) active.current = false;
@@ -476,6 +479,8 @@ final class HomePhotoImages implements AutoCloseable {
         previousFormat.delete();
         File legacy = developedLook(id, false);
         if (!jpeg.equals(legacy)) deleteLook(legacy);
+        File effects = developedLook(id, true);
+        if (!jpeg.equals(effects)) deleteLook(effects);
         return true;
       });
     } finally {

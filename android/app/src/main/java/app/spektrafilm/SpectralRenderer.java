@@ -9,12 +9,13 @@ import android.os.*;
 /** Same native spectral pipeline, with a bundled CPU Vulkan implementation for compatibility. */
 final class SpectralRenderer implements AutoCloseable {
   private final Context context;
+  private final Object fallbackLock = new Object();
   private volatile RendererConnection connection;
   private volatile boolean closed;
   private volatile String backend = "", capabilities = "", fallbackReason = "";
   private String resourceRoot;
-  private Bundle lastOpen;
-  private int lastOpenCode;
+  private volatile Bundle lastOpen;
+  private volatile int lastOpenCode;
   private long testGpuStorageLimit;
 
   SpectralRenderer(Context c) {
@@ -105,13 +106,14 @@ final class SpectralRenderer implements AutoCloseable {
   }
 
   private Bundle request(int op, Bundle args, long deadline) {
-    if (connection == null) throw new IllegalStateException("显影引擎尚未初始化");
+    RendererConnection active = connection;
+    if (active == null) throw new IllegalStateException("显影引擎尚未初始化");
     try {
-      return connection.request(op, args, deadline);
+      return active.request(op, args, deadline);
     } catch (IllegalStateException ex) {
       String message = String.valueOf(ex.getMessage()).toLowerCase(java.util.Locale.ROOT);
       boolean graphicsFailure =
-          !connection.isAlive()
+          !active.isAlive()
               || message.contains("vulkan")
               || message.contains("vkresult")
               || message.contains("maxstoragebufferrange")
@@ -126,18 +128,29 @@ final class SpectralRenderer implements AutoCloseable {
               || op == RendererService.OPEN_RAW
               || op == RendererService.OPEN_FILE
               || op == RendererService.RAW_PREVIEW;
-      if (closed || !backend.equals("gpu") || !graphicsFailure || !operation) throw ex;
-      fallbackReason = String.valueOf(ex.getMessage());
-      connection.close();
-      capabilities = createSession(resourceRoot, "cpu", 90000, 0);
-      if (op == RendererService.RENDER || op == RendererService.EXPORT) {
-        if (lastOpen == null) throw new IllegalStateException("照片需要重新打开", ex);
-        Bitmap bitmap = lastOpen.getParcelable("bitmap");
-        if (bitmap != null && bitmap.isRecycled())
-          throw new IllegalStateException("照片预览已切换，请重试", ex);
-        connection.request(lastOpenCode, lastOpen, 120000);
+      if (closed || !graphicsFailure || !operation) throw ex;
+      RendererConnection retryConnection;
+      synchronized (fallbackLock) {
+        if (closed) throw ex;
+        if (connection == active && backend.equals("gpu")) {
+          fallbackReason = String.valueOf(ex.getMessage());
+          active.close();
+          capabilities = createSession(resourceRoot, "cpu", 90000, 0);
+        } else if (!backend.equals("cpu") || connection == null) {
+          throw ex;
+        }
+        retryConnection = connection;
+        if (op == RendererService.RENDER || op == RendererService.EXPORT) {
+          Bundle openArgs = lastOpen;
+          int openCode = lastOpenCode;
+          if (openArgs == null) throw new IllegalStateException("照片需要重新打开", ex);
+          Bitmap bitmap = openArgs.getParcelable("bitmap");
+          if (bitmap != null && bitmap.isRecycled())
+            throw new IllegalStateException("照片预览已切换，请重试", ex);
+          retryConnection.request(openCode, openArgs, 120000);
+        }
       }
-      return connection.request(op, args, deadline);
+      return retryConnection.request(op, args, deadline);
     }
   }
 

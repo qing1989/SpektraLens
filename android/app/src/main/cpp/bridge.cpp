@@ -39,8 +39,10 @@ struct Context {
     std::string preview_params;
     // The last params handed to the engine, so a render can send only what changed. The engine
     // keeps its cached negative for print-layer edits; re-sending every field made every render
-    // look like a film change and dropped that cache.
+    // look like a film change and dropped that cache. Track the app's own keys separately from
+    // the engine's full schema so engine-only defaults do not look like removed app keys.
     std::string applied_params;
+    std::vector<std::string> app_param_keys;
     void clear_preview() {
         spk_result_free(&preview_source);
         preview_source = {};
@@ -106,6 +108,18 @@ bool same_json(const spk::Json &a, const spk::Json &b) {
     }
     return false;
 }
+void remember_app_keys(Context *c, const spk::Json &obj) {
+    c->app_param_keys.clear();
+    if (!obj.is_object()) return;
+    c->app_param_keys.reserve(obj.fields().size());
+    for (const auto &kv : obj.fields()) c->app_param_keys.push_back(kv.first);
+}
+void remember_app_keys(Context *c, const std::string &p) {
+    spk::Json parsed;
+    std::string error;
+    if (spk::Json::parse(p, parsed, error) && parsed.is_object()) remember_app_keys(c, parsed);
+    else c->app_param_keys.clear();
+}
 void remember_engine_params(Context *c) {
     if (!c->session) {
         c->applied_params.clear();
@@ -124,7 +138,8 @@ void set_params(Context *c, const std::string &p) {
     std::string delta = p;
     spk::Json next, previous;
     std::string error;
-    if (spk::Json::parse(p, next, error) && next.is_object() &&
+    bool parsed_next = spk::Json::parse(p, next, error) && next.is_object();
+    if (parsed_next &&
         spk::Json::parse(c->applied_params, previous, error) && previous.is_object()) {
         spk::Json change = spk::Json::object();
         for (const auto &kv : next.fields()) {
@@ -132,17 +147,17 @@ void set_params(Context *c, const std::string &p) {
             if (it == previous.fields().end() || !same_json(it->second, kv.second))
                 change.set(kv.first, kv.second);
         }
-        // A key removed from the app's object cannot be expressed as a delta; send the full set
-        // rather than silently leaving the engine on the old value.
+        // Only treat a key as removed when it was explicitly sent by the app previously;
+        // engine-only schema fields absent from the app payload must not force a full resend.
         bool removed = false;
-        for (const auto &kv : previous.fields())
-            if (!next.has(kv.first)) {
+        for (const auto &key : c->app_param_keys)
+            if (!next.has(key)) {
                 change = next;
                 removed = true;
                 break;
             }
         if (!removed && change.fields().empty()) {
-            c->applied_params = p;
+            remember_app_keys(c, next);
             return;
         }
         delta = change.dump();
@@ -159,6 +174,8 @@ void set_params(Context *c, const std::string &p) {
         } else {
             c->applied_params = p;
         }
+        if (parsed_next) remember_app_keys(c, next);
+        else remember_app_keys(c, p);
     }
     if (reply)
         spk_string_free(reply);
@@ -166,6 +183,9 @@ void set_params(Context *c, const std::string &p) {
 }
 void open_rgb(Context *c, const float *rgb, uint32_t w, uint32_t h, const std::string &p,
               bool linear_prophoto) {
+    // Release any retained mapped preview buffer BEFORE spk_open triggers trim_pool(0) /
+    // pipeline allocation, avoiding live buffer reuse or peak memory doubling.
+    c->clear_preview();
     spk_image image{rgb, w, h, 3};
     char *reply = nullptr;
     auto next = spk_open(c->engine, &image, p.c_str(), &reply);
@@ -177,8 +197,7 @@ void open_rgb(Context *c, const float *rgb, uint32_t w, uint32_t h, const std::s
         spk_session_release(c->session);
     c->session = next;
     remember_engine_params(c);
-    // The cached preview belongs to the previous photo, even when the params match.
-    c->clear_preview();
+    remember_app_keys(c, p);
     c->foliage_gate = mobile::build_foliage_gate(rgb, w, h, linear_prophoto);
 }
 mobile::Image16 bitmap_pixels(JNIEnv *e, jobject bitmap) {
@@ -254,7 +273,8 @@ bool is_monochrome_params(const std::string &p, const spk::Json &edits) {
 mobile::Image16 render_edit(Context *c, const std::string &p, const spk::Json &edits, bool full,
                           spk::Json *timings = nullptr, bool transparent_frame = false,
                           mobile::PreviewAnalysis *analysis = nullptr,
-                          bool cache_preview = false) {
+                          bool cache_preview = false,
+                          bool analysis_only = false) {
     if (full) c->clear_preview();
     const mobile::FoliageGateMap *foliage_gate =
         is_monochrome_params(p, edits) ? nullptr : &c->foliage_gate;
@@ -262,13 +282,14 @@ mobile::Image16 render_edit(Context *c, const std::string &p, const spk::Json &e
         auto start = Clock::now();
         auto out = mobile::apply_edits(source.rgba16, source.width, source.height,
                                        source.row_stride_px, edits, transparent_frame,
-                                       foliage_gate, c->resources, analysis);
+                                       foliage_gate, c->resources, analysis, analysis_only);
         if (timings) timings->set("edits_ms", spk::Json(elapsed_ms(start)));
         return out;
     };
     if (!full && cache_preview && c->preview_source.rgba16 && c->preview_params == p)
         return edit(c->preview_source);
 
+    if (cache_preview && !full) c->clear_preview();
     auto start = Clock::now();
     set_params(c, p);
     if (timings) timings->set("set_params_ms", spk::Json(elapsed_ms(start)));
@@ -467,10 +488,13 @@ Java_app_spektrafilm_NativeEngine_renderAnalyzed(JNIEnv *e, jclass, jlong p, jst
                                               jstring edits, jintArray data,
                                               jboolean return_bitmap) {
     try {
+        if (!data || e->GetArrayLength(data) < jsize(mobile::PreviewAnalysis::data_size))
+            throw std::runtime_error("Preview analysis buffer is too small");
         const auto options = json(utf(e, edits));
         mobile::PreviewAnalysis analysis;
         auto im = render_edit(ctx(p), utf(e, params), options, false, nullptr,
-                              options.at("edge_preserve_alpha").as_bool(), &analysis, true);
+                              options.at("edge_preserve_alpha").as_bool(), &analysis, true,
+                              !return_bitmap);
         e->SetIntArrayRegion(data, 0, jsize(analysis.data.size()), analysis.data.data());
         if (!return_bitmap || e->ExceptionCheck()) return nullptr;
         return bitmap(e, im.rgba.data(), im.width, im.height, im.width, im.has_alpha);
@@ -532,6 +556,7 @@ extern "C" JNIEXPORT void JNICALL Java_app_spektrafilm_NativeEngine_closeImage(J
             c->session = nullptr;
         }
         c->applied_params.clear();
+        c->app_param_keys.clear();
         c->raw_preview = {};
         c->raw_path.clear();
         c->raw_preview_edge = 0;

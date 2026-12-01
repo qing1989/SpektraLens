@@ -273,6 +273,9 @@ public final class MainActivity extends Activity {
   /** Silent restarts of a dead compatibility renderer, reset by the next finished preview. */
   private int cpuRecoveryCount;
   private long cpuRecoveryAt;
+  /** GPU process deaths within one minute; 2 deaths fall back to CPU for this session only. */
+  private int gpuCrashCount;
+  private long gpuCrashAt;
   /** One-shot backend for the next boot without rewriting the user's saved engine mode. */
   private String pendingBootMode;
   private String engineBootStage = "连接计算进程";
@@ -490,8 +493,14 @@ public final class MainActivity extends Activity {
     thumbnailIo.execute(filmDiskCache::sweepPending);
     edgeDiskCache = new ThumbnailDiskCache(new File(getCacheDir(), "edge-thumbs-v1"),
         32L * 1024 * 1024);
+    thumbnailIo.execute(edgeDiskCache::sweepPending);
     updates = new UpdateController(this);
     prefs = getSharedPreferences("darkroom", MODE_PRIVATE);
+    if ("cpu".equals(prefs.getString("engine_mode", "auto"))
+        && !prefs.getBoolean("engine_mode_explicit", false)) {
+      prefs.edit().putString("engine_mode", "auto").apply();
+      android.util.Log.i("SpektraLensAndroid", "Renderer mode reset to auto (was a stale fallback)");
+    }
     histogramOpen = prefs.getBoolean(HISTOGRAM_OPEN_PREF, false);
     AppStyle.loadTheme(this);
     syncStyleAliases();
@@ -711,7 +720,7 @@ public final class MainActivity extends Activity {
   }
 
   private void restartRenderer() {
-    restartRenderer("cpu");
+    restartRenderer("cpu", false);
   }
 
   private void restartRenderer(String mode) {
@@ -726,9 +735,24 @@ public final class MainActivity extends Activity {
     if (pending != null) main.removeCallbacks(pending);
     SpectralRenderer old = renderer;
     if (old != null) old.close();
-    if (persistMode) prefs.edit().putString("engine_mode", mode).apply();
-    else pendingBootMode = mode;
+    if (persistMode) {
+      prefs.edit().putString("engine_mode", mode).putBoolean("engine_mode_explicit", true).apply();
+    } else {
+      pendingBootMode = mode;
+    }
     initializeRenderer();
+  }
+
+  private void recoverGpuRenderer() {
+    long now = SystemClock.elapsedRealtime();
+    if (now - gpuCrashAt > 60_000) gpuCrashCount = 0;
+    ++gpuCrashCount;
+    gpuCrashAt = now;
+    if (gpuCrashCount >= 2) {
+      restartRenderer("cpu", false);
+    } else {
+      restartRenderer(prefs.getString("engine_mode", "auto"), false);
+    }
   }
 
   /**
@@ -1272,6 +1296,7 @@ public final class MainActivity extends Activity {
         toolsColumn.setLayoutParams(new LinearLayout.LayoutParams(-1, -2));
       }
       positionHistogram();
+      syncHistogramVisibility();
       updatePanelHeight();
       refreshEditorStrip(false);
       updatePhotoStageHeight();
@@ -1295,8 +1320,16 @@ public final class MainActivity extends Activity {
     if (panel.getChildCount() == 0) return;
     View content = panelBody != null ? panelBody : panel.getChildAt(0);
     LinearLayout.LayoutParams layout = (LinearLayout.LayoutParams) content.getLayoutParams();
-    // 外层负责裁切收放，内部 ScrollView 保持完整高度，避免视口逐帧变小导致滚动跳动。
-    layout.height = animating ? dp(panelHeight()) : 0;
+    int histogramH =
+        histogramPanel != null
+                && histogramPanel.getParent() == panel
+                && histogramPanel.getVisibility() == View.VISIBLE
+            ? (histogramPanel.getHeight() > 0
+                ? histogramPanel.getHeight()
+                : dp(panelHeight() < 320 ? 48 : 62))
+            : 0;
+    // 外层负责裁切收放，内部 ScrollView 保持完整高度（扣除可见直方图高度），避免视口跳动。
+    layout.height = animating ? Math.max(0, dp(panelHeight()) - histogramH) : 0;
     layout.weight = animating ? 0 : 1;
     content.setLayoutParams(layout);
   }
@@ -2463,8 +2496,11 @@ public final class MainActivity extends Activity {
     if (!isAdjustTool() || exporting || activeImport != null) return;
     histogramOpen = !histogramOpen;
     prefs.edit().putBoolean(HISTOGRAM_OPEN_PREF, histogramOpen).apply();
-    if (histogramOpen && panelCollapsed) togglePanelVisibility();
-    else syncHistogramVisibility();
+    if (histogramOpen && panelCollapsed) {
+      togglePanelVisibility();
+      return;
+    }
+    syncHistogramVisibility();
     updateEditorLayout();
   }
 
@@ -2474,6 +2510,13 @@ public final class MainActivity extends Activity {
     boolean visible = inAdjust && histogramOpen && !panelCollapsed;
     histogramVisible = visible && editorScreen.getVisibility() == View.VISIBLE;
     histogramPanel.setVisibility(visible ? View.VISIBLE : View.GONE);
+    if (editor != null) {
+      int topPad = dp(visible ? 10 : 16);
+      if (editor.getPaddingTop() != topPad) {
+        editor.setPadding(
+            editor.getPaddingLeft(), topPad, editor.getPaddingRight(), editor.getPaddingBottom());
+      }
+    }
     if (histogramButton != null) {
       histogramButton.setVisibility(inAdjust ? View.VISIBLE : View.GONE);
       histogramButton.setSelected(inAdjust && histogramOpen);
@@ -2579,7 +2622,14 @@ public final class MainActivity extends Activity {
   /** Flips only presentation state; selectedTab retains the last tool and secondary tab. */
   private void togglePanelVisibility() {
     panelCollapsed = !panelCollapsed;
-    syncHistogramVisibility();
+    if (!panelCollapsed) {
+      positionHistogram();
+      syncHistogramVisibility();
+    } else {
+      // Keep the histogram visible during the collapse animation; updateEditorLayout() hides it
+      // once the panel is closed, while immediately stopping background histogram stats.
+      histogramVisible = false;
+    }
     // 不重建参数内容：保留面板滚动位置、二级页签、画廊 View 和已完成的缩略图。
     buildToolNavigation();
     animatePanel();
@@ -2741,7 +2791,6 @@ public final class MainActivity extends Activity {
     filmScrollRef = null;
     filmGridRef = null;
     filmGridScrollRef = null;
-    filmGridRef = null;
     thumbTargets.clear();
     edgeSlots.clear();
     frameCurrentStyleView = null;
@@ -4463,7 +4512,8 @@ public final class MainActivity extends Activity {
       Bitmaps.release(edgeBaseBitmap);
       edgeBaseBitmap = null;
       for (EdgeSlot slot : new java.util.ArrayList<>(edgeSlots)) slot.sample.clearSample();
-      for (Bitmap cached : edgeThumbs.values()) Bitmaps.release(cached);
+      // Never manually recycle bitmaps previously drawn by FrameSampleView (RenderThread may still
+      // read the last DisplayList frame).
       edgeThumbs.clear();
       edgeThumbPrints.clear();
       edgeFailed.clear();
@@ -4478,6 +4528,8 @@ public final class MainActivity extends Activity {
     }
   }
 
+  private boolean edgeHydrating;
+
   private void pumpEdgeThumbs() {
     if (destroyed || !ready || renderer == null || edgeSlots.isEmpty()) return;
     String photo = currentEdgePhotoKey();
@@ -4486,8 +4538,9 @@ public final class MainActivity extends Activity {
     syncEdgeCaches(photo, print, basePrint);
     if (edgeThumbs.isEmpty() && !print.equals(edgeHydratedPrint)) {
       edgeHydratedPrint = print;
-      hydrateEdgeSamplesFromDisk(print);
+      if (hydrateEdgeSamplesFromDisk(print)) return;
     }
+    if (edgeHydrating) return;
 
     java.util.ArrayList<String> missing = new java.util.ArrayList<>();
     for (EdgeSlot slot : new java.util.ArrayList<>(edgeSlots)) {
@@ -4545,37 +4598,69 @@ public final class MainActivity extends Activity {
   }
 
   /**
-   * The first frame after opening the border page can attach last session's exact sample files
-   * before layout, so a cold entry does not start from eleven gray placeholders.
+   * Loads cached border sample PNGs off the UI thread so opening the border tab never blocks on
+   * multi-file disk decoding, then attaches hits and lets {@link #pumpEdgeThumbs()} render misses.
    */
-  private void hydrateEdgeSamplesFromDisk(String print) {
-    if (edgeDiskCache == null || sourceFile == null) return;
+  private boolean hydrateEdgeSamplesFromDisk(String print) {
+    if (edgeDiskCache == null || sourceFile == null || thumbnailIo.isShutdown()) return false;
+    final File file = sourceFile;
+    final String renderParams;
+    final String baseEdits;
     try {
-      String renderParams = params();
-      String baseEdits = editParams(settings, sourceMetadata);
-      String photoKey = ThumbnailDiskCache.key(sourceFile.getAbsolutePath());
-      int baseEdge = Math.min(340, Math.max(240, dp(116)));
-      for (EdgeSlot slot : new java.util.ArrayList<>(edgeSlots)) {
-        String id = slot.style.id;
-        if (edgeThumbs.containsKey(id)) continue;
-        String key =
-            edgeDiskKey(photoKey, sourceFile, renderParams, baseEdits, id, baseEdge);
-        if (key == null) continue;
-        File entry = edgeDiskCache.get(key);
-        if (entry == null) continue;
-        BitmapFactory.Options bounds = new BitmapFactory.Options();
-        bounds.inJustDecodeBounds = true;
-        BitmapFactory.decodeFile(entry.getAbsolutePath(), bounds);
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0
-            || Math.max(bounds.outWidth, bounds.outHeight) > 640) continue;
-        Bitmap bitmap = BitmapFactory.decodeFile(entry.getAbsolutePath());
-        if (bitmap == null) continue;
-        edgeThumbs.put(id, bitmap);
-        edgeThumbPrints.put(id, print);
-      }
+      renderParams = params();
+      baseEdits = editParams(settings, sourceMetadata);
     } catch (Throwable ignored) {
-      // A missing or unreadable cache only costs one render; never block opening the page.
+      return false;
     }
+    final String photoKey = ThumbnailDiskCache.key(file.getAbsolutePath());
+    final int baseEdge = Math.min(340, Math.max(240, dp(116)));
+    final java.util.ArrayList<String> ids = new java.util.ArrayList<>();
+    final java.util.ArrayList<String> keys = new java.util.ArrayList<>();
+    for (EdgeSlot slot : new java.util.ArrayList<>(edgeSlots)) {
+      String id = slot.style.id;
+      if (edgeThumbs.containsKey(id)) continue;
+      String key = edgeDiskKey(photoKey, file, renderParams, baseEdits, id, baseEdge);
+      if (key == null) continue;
+      ids.add(id);
+      keys.add(key);
+    }
+    if (ids.isEmpty()) return false;
+    edgeHydrating = true;
+    thumbnailIo.execute(
+        () -> {
+          final java.util.LinkedHashMap<String, Bitmap> hits = new java.util.LinkedHashMap<>();
+          for (int i = 0; i < ids.size(); i++) {
+            if (destroyed || !print.equals(edgePrint)) break;
+            String key = keys.get(i);
+            File entry = edgeDiskCache.get(key);
+            if (entry == null) continue;
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeFile(entry.getAbsolutePath(), bounds);
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0
+                || Math.max(bounds.outWidth, bounds.outHeight) > 640) {
+              edgeDiskCache.remove(key);
+              continue;
+            }
+            Bitmap bitmap = BitmapFactory.decodeFile(entry.getAbsolutePath());
+            if (bitmap != null) hits.put(ids.get(i), bitmap);
+            else edgeDiskCache.remove(key);
+          }
+          ui(
+              () -> {
+                edgeHydrating = false;
+                if (destroyed || !print.equals(edgePrint)) {
+                  for (Bitmap b : hits.values()) Bitmaps.release(b);
+                  return;
+                }
+                for (Map.Entry<String, Bitmap> e : hits.entrySet()) {
+                  edgeThumbs.put(e.getKey(), e.getValue());
+                  edgeThumbPrints.put(e.getKey(), print);
+                }
+                pumpEdgeThumbs();
+              });
+        });
+    return true;
   }
 
   private Bitmap scaleEdgeBase(Bitmap src, int maxEdge) {
@@ -4660,9 +4745,15 @@ public final class MainActivity extends Activity {
           Bitmap localBase = seedBase;
           boolean baseNewlyBuilt = false;
           boolean touchedEngine = false;
+          final java.util.ArrayList<String> failedIds = new java.util.ArrayList<>();
+          int currentIndex = 0;
           try {
-            for (String id : ids) {
-              if (destroyed || !print.equals(edgePrint) || mainPreviewPending()) break;
+            for (; currentIndex < ids.size(); currentIndex++) {
+              String id = ids.get(currentIndex);
+              if (destroyed
+                  || activeRenderer != renderer
+                  || !print.equals(edgePrint)
+                  || mainPreviewPending()) break;
               String diskKey = edgeDiskKey(photoKey, file, renderParams, baseEdits, id, baseEdge);
               Bitmap made = null;
               if (diskKey != null && edgeDiskCache != null) {
@@ -4684,12 +4775,18 @@ public final class MainActivity extends Activity {
                   openedSource = null;
                   thumbSource = null;
                   touchedEngine = true;
-                  if (raw && file != null)
+                  if (raw && file != null) {
                     activeRenderer.openRaw(file.getAbsolutePath(), openParams(renderParams), 800);
-                  else if (file != null)
+                  } else if (input != null && !input.isRecycled()) {
+                    // Reuse the already-oriented in-memory raster preview instead of re-decoding
+                    // the full original file from disk.
+                    activeRenderer.open(input, openParams(renderParams));
+                  } else if (file != null) {
                     activeRenderer.openFile(
                         file.getAbsolutePath(), openParams(renderParams), Math.max(800, baseEdge * 3));
-                  else activeRenderer.open(input, openParams(renderParams));
+                  } else {
+                    throw new IllegalStateException("Border sample source unavailable");
+                  }
                   JSONObject noBorderEdits = new JSONObject(baseEdits);
                   noBorderEdits.put("edge_style", "none");
                   noBorderEdits.put("date_enabled", false);
@@ -4710,7 +4807,10 @@ public final class MainActivity extends Activity {
                   }
                   borderMs += android.os.SystemClock.elapsedRealtime() - t1;
                   ++rendered;
-                  if (diskKey != null && made != null && edgeDiskCache != null) {
+                  if (diskKey != null
+                      && made != null
+                      && edgeDiskCache != null
+                      && (photoKey == null || !removedGalleryPhotos.contains(photoKey))) {
                     Bitmap diskCopy = made.copy(Bitmap.Config.ARGB_8888, false);
                     if (diskCopy != null) {
                       try {
@@ -4727,13 +4827,14 @@ public final class MainActivity extends Activity {
               if (made != null) deliverEdgeThumb(id, made, print);
               else {
                 ++failed;
-                edgeFailed.add(id);
+                failedIds.add(id);
                 android.util.Log.w("EdgeThumb", "no sample for " + id);
               }
             }
             if (localBase != null
                 && (baseNewlyBuilt || "复用主图".equals(seedSource))
                 && !destroyed
+                && activeRenderer == renderer
                 && print.equals(edgePrint)) {
               Bitmap cachedCopy = localBase.copy(Bitmap.Config.ARGB_8888, false);
               if (cachedCopy != null) {
@@ -4751,6 +4852,12 @@ public final class MainActivity extends Activity {
             }
           } catch (Throwable ex) {
             android.util.Log.w("EdgeThumb", "batch failed", ex);
+            if (activeRenderer == renderer && !destroyed) {
+              for (int j = currentIndex; j < ids.size(); j++) {
+                failedIds.add(ids.get(j));
+              }
+              failed += Math.max(0, ids.size() - currentIndex);
+            }
           } finally {
             Bitmaps.release(localBase);
             if (touchedEngine) {
@@ -4792,6 +4899,7 @@ public final class MainActivity extends Activity {
                   + "ms");
           ui(
               () -> {
+                if (print.equals(edgePrint) && !failedIds.isEmpty()) edgeFailed.addAll(failedIds);
                 edgeBusy = false;
                 pumpEdgeThumbs();
                 refillThumbs();
@@ -4846,7 +4954,7 @@ public final class MainActivity extends Activity {
           for (EdgeSlot live : edgeSlots) {
             if (live.style.id.equals(id)) live.sample.setSampleBitmap(bitmap, firstReveal);
           }
-          if (previous != null && previous != bitmap) Bitmaps.release(previous);
+          // Never synchronously recycle previous: RenderThread may still read its DisplayList.
         });
   }
 
@@ -4863,7 +4971,6 @@ public final class MainActivity extends Activity {
       JSONObject cleaned = new JSONObject(baseEdits);
       cleaned.put("edge_style", styleId);
       cleaned.put("date_enabled", false);
-      cleaned.remove("edge_frame_number");
       cleaned.remove("edge_caption");
       cleaned.remove("date_text");
       cleaned.remove("date_corner");
@@ -4874,16 +4981,17 @@ public final class MainActivity extends Activity {
     } catch (JSONException ex) {
       return null;
     }
-    return ThumbnailDiskCache.key(
-        "edge-v3",
-        photoKey,
-        file.getAbsolutePath(),
-        Long.toString(file.length()),
-        Long.toString(file.lastModified()),
-        galleryBackendKey(),
-        Integer.toString(postEdge),
-        renderParams,
-        edits);
+    return photoKey
+        + "-"
+        + ThumbnailDiskCache.key(
+            "edge-v4",
+            file.getAbsolutePath(),
+            Long.toString(file.length()),
+            Long.toString(file.lastModified()),
+            galleryBackendKey(),
+            Integer.toString(postEdge),
+            renderParams,
+            edits);
   }
 
   private String currentEdgePhotoKey() {
@@ -5708,6 +5816,9 @@ public final class MainActivity extends Activity {
       else j.remove("silver_highlight_edr");
       if (recipe.optInt(LIGHT_LEAK_AMOUNT) > 0)
         j.put("light_leak_monochrome", monochrome);
+      if (usesFixedLightLeak(recipe)) {
+        j.put(LIGHT_LEAK_PLACEMENT, lightLeakPlacement(recipe));
+      }
       j.put("film_label", stock == null ? "" : shortName(stock.name));
       j.put("card_date", new SimpleDateFormat("yyyy.MM.dd", Locale.US).format(new Date()));
       JSONObject source = metadata == null ? new JSONObject() : metadata;
@@ -5940,44 +6051,70 @@ public final class MainActivity extends Activity {
   }
 
   /**
-   * Attaches this session's exact neutral thumbnails before the first frame, so re-entering the
-   * gallery or restarting with the same photo does not repaint the cards one render at a time.
+   * Queues cached neutral thumbnails on {@code thumbnailIo} so opening the film tab never blocks
+   * the UI thread with synchronous multi-file PNG decoding, and routes hits through
+   * {@link #cacheFilmThumb} so the LRU memory budget stays enforced.
    */
   private void hydrateFilmSamplesFromDisk(List<String> stocks, int limit) {
-    if (filmDiskCache == null || sourceFile == null || stocks.isEmpty()) return;
-    int decoded = 0;
+    if (filmDiskCache == null || sourceFile == null || stocks.isEmpty() || thumbnailIo.isShutdown())
+      return;
+    final int generation = thumbGeneration;
+    final String fingerprint = thumbPrint;
+    final String backendKey = galleryBackendKey();
+    int queued = 0;
     for (String stock : stocks) {
-      if (decoded >= limit) break;
+      if (queued >= limit) break;
       if (filmThumbs.containsKey(stock) || thumbFailed.contains(stock)) continue;
       String[] neutral = filmThumbParams(stock);
       if (neutral == null) continue;
       String diskKey = filmThumbDiskKey(neutral[0]);
       if (diskKey == null) continue;
       thumbStockDiskKeys.put(stock, diskKey);
-      if (thumbDiskChecked.contains(diskKey)) continue;
-      File entry = filmDiskCache.get(diskKey);
-      if (entry == null) {
-        thumbDiskChecked.add(diskKey);
-        continue;
-      }
-      BitmapFactory.Options bounds = new BitmapFactory.Options();
-      bounds.inJustDecodeBounds = true;
-      BitmapFactory.decodeFile(entry.getAbsolutePath(), bounds);
-      if (bounds.outWidth <= 0 || bounds.outHeight <= 0
-          || Math.max(bounds.outWidth, bounds.outHeight) > 512) {
-        filmDiskCache.remove(diskKey);
-        thumbDiskChecked.add(diskKey);
-        continue;
-      }
-      Bitmap bitmap = BitmapFactory.decodeFile(entry.getAbsolutePath());
-      if (bitmap == null) {
-        filmDiskCache.remove(diskKey);
-        thumbDiskChecked.add(diskKey);
-        continue;
-      }
-      filmThumbs.put(stock, bitmap);
-      thumbDiskChecked.add(diskKey);
-      ++decoded;
+      if (thumbDiskChecked.contains(diskKey) || thumbDiskPending.containsKey(diskKey)) continue;
+      thumbDiskPending.put(diskKey, generation);
+      ++queued;
+      thumbnailIo.execute(
+          () -> {
+            Bitmap saved = null;
+            File entry = filmDiskCache.get(diskKey);
+            if (entry != null) {
+              BitmapFactory.Options bounds = new BitmapFactory.Options();
+              bounds.inJustDecodeBounds = true;
+              BitmapFactory.decodeFile(entry.getAbsolutePath(), bounds);
+              if (bounds.outWidth > 0
+                  && bounds.outHeight > 0
+                  && Math.max(bounds.outWidth, bounds.outHeight) <= 512) {
+                saved = BitmapFactory.decodeFile(entry.getAbsolutePath());
+              }
+              if (saved == null) filmDiskCache.remove(diskKey);
+            }
+            Bitmap hit = saved;
+            thumbnailDeliveries.post(
+                main,
+                hit,
+                () -> {
+                  if (Integer.valueOf(generation).equals(thumbDiskPending.get(diskKey)))
+                    thumbDiskPending.remove(diskKey);
+                  boolean current =
+                      !destroyed
+                          && generation == thumbGeneration
+                          && fingerprint.equals(thumbFingerprint())
+                          && backendKey.equals(galleryBackendKey());
+                  if (current) {
+                    thumbDiskChecked.add(diskKey);
+                    if (hit != null) {
+                      ++thumbDiskHits;
+                      cacheFilmThumb(stock, hit);
+                      ImageView live = thumbTargets.get(stock);
+                      if (live != null && stock.equals(live.getTag())) live.setImageBitmap(hit);
+                    }
+                  } else Bitmaps.release(hit);
+                  if (!destroyed) {
+                    refillThumbs();
+                    warmGalleryThumbs();
+                  }
+                });
+          });
     }
   }
 
@@ -6426,7 +6563,7 @@ public final class MainActivity extends Activity {
                       ui(
                           () -> {
                             if (ticket != revision) return;
-                            if (current.backend().equals("gpu")) restartRenderer();
+                            if (current.backend().equals("gpu")) recoverGpuRenderer();
                             else if (!recoverCompatibilityRenderer()) {
                               ready = false;
                               homeImages.setRenderer(null);
@@ -7866,6 +8003,8 @@ public final class MainActivity extends Activity {
       diagnostic +=
           "\n当前模式："
               + current.backend()
+              + "\n已保存偏好："
+              + prefs.getString("engine_mode", "auto")
               + "\n回退原因："
               + current.fallbackReason()
               + "\n计算设备："
@@ -8652,6 +8791,7 @@ public final class MainActivity extends Activity {
       thumbnailIo.execute(
           () -> {
             filmDiskCache.removePhoto(photoKey);
+            if (edgeDiskCache != null) edgeDiskCache.removePhoto(photoKey);
             sourceCopy.delete();
             thumbCopy.delete();
           });
@@ -9440,10 +9580,13 @@ public final class MainActivity extends Activity {
                 });
           } catch (Throwable ex) {
             if (loaded != null) Bitmaps.release(loaded.bitmap);
-            if (loadTicket == frameLoadTicket) {
-              editorSourceLoading = false;
-              report("照片读取失败", ex);
-            }
+            ui(
+                () -> {
+                  if (loadTicket == frameLoadTicket) {
+                    editorSourceLoading = false;
+                    report("照片读取失败", ex);
+                  }
+                });
           }
         });
   }
@@ -10139,6 +10282,14 @@ public final class MainActivity extends Activity {
     if (destroyed) return;
     thumbPrint = "";
     syncThumbCache();
+    edgePrint = "";
+    edgeBasePrint = "";
+    edgeHydratedPrint = "";
+    Bitmaps.release(edgeBaseBitmap);
+    edgeBaseBitmap = null;
+    edgeThumbs.clear();
+    edgeThumbPrints.clear();
+    edgeFailed.clear();
     if (homeImages != null) homeImages.clearMemoryCache();
   }
 
@@ -10321,7 +10472,6 @@ public final class MainActivity extends Activity {
     Bitmaps.release(edgeBaseBitmap);
     edgeBaseBitmap = null;
     edgeBasePrint = "";
-    for (Bitmap cached : edgeThumbs.values()) Bitmaps.release(cached);
     edgeThumbs.clear();
     edgeThumbPrints.clear();
     if (photo != null) photo.cancelPendingSingleTap();

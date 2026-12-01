@@ -655,7 +655,7 @@ diff --git a/engine/src/gpu/vulkan_gpu.cpp b/engine/src/gpu/vulkan_gpu.cpp
 +    }
  
      BufferRef alloc(size_t bytes, std::string& error) override { return allocate(bytes, false, error); }
-+    BufferRef alloc_host_visible(size_t bytes, std::string& error) override { return allocate(bytes, false, error, true); }
++    BufferRef alloc_host_visible(size_t bytes, std::string& error) override { return allocate(bytes, true, error, true); }
      BufferRef alloc_zeroed(size_t bytes, std::string& error) override {
          if (bytes % 4) { error = "Vulkan zero-fill size must be 4-byte aligned"; return {}; }
          BufferRef out = alloc(bytes, error);
@@ -819,7 +819,7 @@ diff --git a/engine/src/gpu/vulkan_gpu.cpp b/engine/src/gpu/vulkan_gpu.cpp
          }
  
          std::lock_guard<std::mutex> lock(dispatch_mutex_);
-@@ -571,38 +817,175 @@
+@@ -571,38 +817,181 @@
          }
          vkUpdateDescriptorSets(device_, uint32_t(writes.size()), writes.data(), 0, nullptr);
  
@@ -974,6 +974,7 @@ diff --git a/engine/src/gpu/vulkan_gpu.cpp b/engine/src/gpu/vulkan_gpu.cpp
 +        // and two at 64 MP, and it removes the readback pass as well.
 +        if (buffer->mapped) {
 +            if (!mapped_range(*buffer, buffer->bytes, false, error)) return nullptr;
++            retain(buffer);
 +            {
 +                std::lock_guard<std::mutex> lock(retained_mutex_);
 +                retained_[untag(buffer->mapped)] = BufferRef(this, buffer);
@@ -995,10 +996,15 @@ diff --git a/engine/src/gpu/vulkan_gpu.cpp b/engine/src/gpu/vulkan_gpu.cpp
      }
 -    void release_texture(void* pixels) override { std::free(pixels); }
 +    void release_texture(void* pixels) override {
++        BufferRef held;
 +        {
 +            std::lock_guard<std::mutex> lock(retained_mutex_);
 +            auto it = retained_.find(untag(pixels));
-+            if (it != retained_.end()) { retained_.erase(it); return; }   // mapped: drop the hold
++            if (it != retained_.end()) {
++                held = std::move(it->second);
++                retained_.erase(it);
++                return;
++            }   // mapped: drop the hold outside retained_mutex_
 +        }
 +        std::free(pixels);
 +    }
@@ -1137,7 +1143,8 @@ diff --git a/engine/src/gpu/vulkan_gpu.cpp b/engine/src/gpu/vulkan_gpu.cpp
 +        if (!persistent && !host_storage) {   // a pooled device-local block cannot serve a mapped request
              Buffer* best = nullptr;
              for (Buffer* b : buffers_)
-                 if (!b->persistent && b->refs == 0 && b->bytes >= bytes &&
+-                if (!b->persistent && b->refs == 0 && b->bytes >= bytes &&
++                if (!b->persistent && !b->mapped && b->refs == 0 && b->bytes >= bytes &&
                      (!best || b->bytes < best->bytes)) best = b;
              if (best) {
                  best->refs = 1;

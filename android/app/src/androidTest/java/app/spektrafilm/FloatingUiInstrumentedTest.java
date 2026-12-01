@@ -113,9 +113,9 @@ public final class FloatingUiInstrumentedTest
           try {
             View root = (View) value("editorScreen");
             assertNull("Preview action bar no longer contains the photo picker", findText(root, "照片"));
-            View fit = findDescription(root, "适应画面");
-            assertNotNull(fit);
-            assertEquals("Crop-like action stays hidden until crop is supported", View.GONE, fit.getVisibility());
+            View crop = findDescription(root, "裁切");
+            assertNotNull(crop);
+            assertEquals("Crop action is visible in the preview action bar", View.VISIBLE, crop.getVisibility());
             assertNotNull(findDescription(root, "对比原图"));
             View title = root.findViewWithTag("editor.meter.label");
             View options = root.findViewWithTag("editor.meter.options");

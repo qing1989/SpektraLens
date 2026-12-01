@@ -2,8 +2,8 @@
 
 **把一间光谱胶片实验室装进口袋。**
 
-[![版本](https://img.shields.io/badge/version-0.6.3-f0523d?style=flat-square)](CHANGELOG.md)
-[![下载](https://img.shields.io/badge/download-APK%20v0.6.3-2ea44f?style=flat-square&logo=android&logoColor=white)](https://github.com/qing1989/SpektraLens/releases/latest)
+[![版本](https://img.shields.io/badge/version-0.6.4-f0523d?style=flat-square)](CHANGELOG.md)
+[![下载](https://img.shields.io/badge/download-APK%20v0.6.4-2ea44f?style=flat-square&logo=android&logoColor=white)](https://github.com/qing1989/SpektraLens/releases/latest)
 [![平台](https://img.shields.io/badge/Android-10%2B-3ddc84?style=flat-square&logo=android&logoColor=white)](#兼容性)
 [![渲染](https://img.shields.io/badge/Vulkan-GPU%20%2B%20CPU%20%E5%9B%9E%E9%80%80-4a90d9?style=flat-square)](#工作原理)
 [![离线](https://img.shields.io/badge/100%25-%E6%9C%AC%E5%9C%B0%E6%98%BE%E5%BD%B1-8a8a8a?style=flat-square)](#为什么不是滤镜)
@@ -108,7 +108,7 @@ RAW 解码、光谱显影、相纸印相、裁切调色、颗粒与光晕合成�
 - 全屏裁切与拉直：支持自由构图、原图及 `1:1`、`3:2`、`4:5`、`16:9` 等常用比例，支持 90° 旋转、水平 / 垂直翻转与精细角度拉直
 - 基础调色：曝光、对比度、亮度、阴影 / 高光、黑白场、饱和度、色温与色调；全宽精密游标滑块双击恢复单项默认值，支持 30 步会话撤销 / 重做
 - 进阶调色：全新曲线面板支持 RGB / 亮度 / 红 / 绿 / 蓝 5 通道平铺一键切换、精密圆角网格画布与阴影 / 中间调 / 高光三滑杆双向实时联动（同时保留点击加点、拖动调整与长按删点）；配合四区色彩平衡、HSL 八色分色与暗角，支持一键旁路对比原始显影结果
-- 调整面板内置 RGB 直方图：固定在参数滚动区上方，可随时开合并记住上次状态；统计当前预览的画幅像素，包含调色、裁切与漏光，不把片框、齿孔和日期算进去
+- 调整面板内置无框光学直方图：固定在参数滚动区上方，支持轻点切换 RGB / 明度并记住展开与模式状态；带 5 曝光区刻度线与死黑 / 高光溢出微点，统计画幅像素（含调色、裁切与漏光，不含片框、齿孔与日期），收起时停止统计，开关不引起预览跳动
 - 编辑页支持开启 5 列最近照片快速切图条（切换自动保存当前参数与显影小图并保留视角）；单击大图快速收起 / 展开面板，单指长按预览原图
 
 **质感、边框与漏光**
@@ -161,11 +161,11 @@ flowchart LR
 | RAW | LibRaw 0.22.2（固定源码随仓库） |
 | CPU 回退 | SwiftShader（双 ABI 预编译 + 完整源码 ZIP） |
 | 构建 | Gradle 8.11.1 / AGP 8.9.2 / NDK 27.2.12479018 / CMake 3.22.1 |
-| 体积 | APK 约 23.4 MB |
+| 体积 | APK 约 23.5 MB |
 
 ## 下载安装
 
-从 [Releases](https://github.com/qing1989/SpektraLens/releases/latest) 下载最新 `SpektraLens-v0.6.3.apk`（约 23.4 MB）：
+从 [Releases](https://github.com/qing1989/SpektraLens/releases/latest) 下载最新 `SpektraLens-v0.6.4.apk`（约 23.5 MB）：
 
 - 要求 Android 10+、arm64 设备；允许「安装未知来源应用」后直接安装
 - 装好之后可以直接在应用内更新：「设置 → 关于 SpektraLens → 检查更新」，不必再访问网页

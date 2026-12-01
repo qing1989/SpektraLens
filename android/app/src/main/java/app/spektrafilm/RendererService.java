@@ -129,6 +129,9 @@ public class RendererService extends Service {
                     break;
                   case CLOSE_IMAGE:
                     NativeEngine.closeImage(engine);
+                    Bitmaps.release(rasterPreview);
+                    rasterPreview = null;
+                    rasterPreviewKey = null;
                     break;
                   case EDIT_BITMAP:
                     result.putParcelable(
@@ -159,7 +162,7 @@ public class RendererService extends Service {
       throws java.io.IOException {
     File source = new File(path);
     String cacheKey =
-        targetLongEdge > 0
+        targetLongEdge > 0 && targetLongEdge <= 1024
             ? source.getAbsolutePath()
                 + ":"
                 + source.length()

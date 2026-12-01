@@ -203,6 +203,40 @@ void apply_foliage_guard_pixel(float c[3], float w_src, float h_src) {
 }
 uint16_t quant(float x) { return uint16_t(std::lround(sat(x) * 65535.f)); }
 
+// Full-size exports run these pixel loops over 24-50 MP on the CPU, and every row of those
+// loops is independent. Keep previews and thumbnails on the calling thread so a slider drag
+// never pays for a pool, and cap the workers so a phone does not fan out to every little core.
+template <typename Fn>
+static void for_each_row(uint32_t rows, uint32_t width, Fn fn) {
+    const unsigned cores = std::thread::hardware_concurrency();
+    const uint32_t workers = std::min<uint32_t>(8, cores ? cores : 1);
+    if (uint64_t(rows) * width < 2000000ull || workers <= 1 || rows < 64) {
+        for (uint32_t y = 0; y < rows; ++y) fn(y);
+        return;
+    }
+    const uint32_t count = std::min(workers, rows);
+    std::atomic<uint32_t> next{0};
+    auto work = [&] {
+        for (;;) {
+            const uint32_t y = next.fetch_add(1, std::memory_order_relaxed);
+            if (y >= rows) return;
+            fn(y);
+        }
+    };
+    std::vector<std::thread> pool;
+    pool.reserve(count - 1);
+    for (uint32_t i = 1; i < count; ++i) {
+        try {
+            pool.emplace_back(work);
+        } catch (const std::system_error &) {
+            // Out of threads under memory pressure: the calling thread finishes the rows.
+            break;
+        }
+    }
+    work();
+    for (auto &thread : pool) thread.join();
+}
+
 // Scan-side light added to the developed image. Legacy recipes keep their
 // seeded strength-and-shape render; the fixed presets use a placement slot so
 // "换一个" always changes the picture without a strength slider.
@@ -295,7 +329,9 @@ struct LightLeak {
         const int xEnd = filmBorder ? outW : left + int(width);
         const int yBegin = filmBorder ? 0 : top;
         const int yEnd = filmBorder ? outH : top + int(height);
-        for (int y = yBegin; y < yEnd; ++y)
+        if (xEnd <= xBegin || yEnd <= yBegin) return;
+        for_each_row(uint32_t(yEnd - yBegin), uint32_t(xEnd - xBegin), [&](uint32_t row) {
+            const int y = yBegin + int(row);
             for (int x = xBegin; x < xEnd; ++x) {
                 const float veil = sideEdge ? veilX[x] * lateralY[y] : veilY[y] * lateralX[x];
                 const float core = sideEdge ? coreX[x] * coreAlongY[y] : coreY[y] * coreAlongX[x];
@@ -317,6 +353,7 @@ struct LightLeak {
                 pixel[1] = blend(pixel[1], monochrome ? 65535 : fogGreen16, mix);
                 pixel[2] = blend(pixel[2], monochrome ? 65535 : fogBlue16, mix);
             }
+        });
     }
 
     static uint16_t blend(uint16_t from, uint16_t to, float mix) {
@@ -401,7 +438,9 @@ struct LightLeak {
         }
 
         constexpr float leaderFeather = .052f;
-        for (int y = yBegin; y < yEnd; ++y) {
+        if (xEnd <= xBegin || yEnd <= yBegin) return;
+        for_each_row(uint32_t(yEnd - yBegin), uint32_t(xEnd - xBegin), [&](uint32_t row) {
+            const int y = yBegin + int(row);
             const float v = (y + .5f) / height;
             // The exposed leader crosses from just one end of the film. Its loading depth and
             // the ragged edge of the burn carry the variation instead of a hidden phase shift.
@@ -452,7 +491,7 @@ struct LightLeak {
                 for (int k = 0; k < 3; ++k)
                     pixel[k] = uint16_t(std::lround(pixel[k] * (1 - opacity) + 65535.f * tint[k]));
             }
-        }
+        });
     }
 
     void applyFirstRoll(Image16 &out, int left, int top, int width, int height,
@@ -1126,45 +1165,10 @@ static void analyze_photo(PreviewAnalysis &analysis, const Image16 &image,
     }
 }
 
-// Full-size exports spend seconds per pass over 20-50 MP; the per-pixel grade and resample
-// loops are independent per row. Keep previews and thumbnails on the calling thread so a
-// slider drag never pays for a pool, and cap the workers so a phone does not fan out to
-// every little core for a single image.
-template <typename Fn>
-static void for_each_row(uint32_t rows, uint32_t width, Fn fn) {
-    const unsigned cores = std::thread::hardware_concurrency();
-    const uint32_t workers = std::min<uint32_t>(8, cores ? cores : 1);
-    if (uint64_t(rows) * width < 2000000ull || workers <= 1 || rows < 64) {
-        for (uint32_t y = 0; y < rows; ++y) fn(y);
-        return;
-    }
-    const uint32_t count = std::min(workers, rows);
-    std::atomic<uint32_t> next{0};
-    auto work = [&] {
-        for (;;) {
-            const uint32_t y = next.fetch_add(1, std::memory_order_relaxed);
-            if (y >= rows) return;
-            fn(y);
-        }
-    };
-    std::vector<std::thread> pool;
-    pool.reserve(count - 1);
-    for (uint32_t i = 1; i < count; ++i) {
-        try {
-            pool.emplace_back(work);
-        } catch (const std::system_error &) {
-            // Out of threads under memory pressure: the calling thread finishes the rows.
-            break;
-        }
-    }
-    work();
-    for (auto &thread : pool) thread.join();
-}
-
 Image16 apply_edits(const uint16_t *pixels, uint32_t w, uint32_t h, uint32_t stride,
                     const spk::Json &edits, bool transparent_frame,
                     const FoliageGateMap *foliage_gate, const std::string &resources,
-                    PreviewAnalysis *analysis) {
+                    PreviewAnalysis *analysis, bool analysis_only) {
     if (!w || !h || !pixels)
         throw std::runtime_error("No rendered pixels");
     Geometry geo(edits, w, h);
@@ -1232,11 +1236,11 @@ Image16 apply_edits(const uint16_t *pixels, uint32_t w, uint32_t h, uint32_t str
     const bool id_geo = identity_geometry(geo);
     if (id_geo && !silver_edr && !guard && grade.identity()) {
         const size_t row_values = size_t(w) * 4;
-        for (uint32_t y = 0; y < h; ++y) {
+        for_each_row(h, w, [&](uint32_t y) {
             auto *dst = &out.rgba[(size_t(y + f.top) * out.width + f.left) * 4];
             std::memcpy(dst, pixels + size_t(y) * stride * 4, row_values * sizeof(uint16_t));
             for (size_t i = 3; i < row_values; i += 4) dst[i] = 65535;
-        }
+        });
     } else if (id_geo) {
         constexpr float inv65535 = 1.f / 65535.f;
         const float inv_w = 1.f / float(w), inv_h = 1.f / float(h);
@@ -1304,13 +1308,20 @@ Image16 apply_edits(const uint16_t *pixels, uint32_t w, uint32_t h, uint32_t str
             }
         });
     }
+    // When the caller only wants histogram statistics (opening the histogram panel), apply the
+    // light leak strictly inside the photo frame in-place, analyze, and skip all border/date work.
+    if (analysis && analysis_only) {
+        if (leak.active()) leak.apply(out, f.left, f.top, geo.out_w, geo.out_h, false);
+        analyze_photo(*analysis, out, f.left, f.top, geo.out_w, geo.out_h);
+        return {};
+    }
     // Physical film gates alter the very edge of the photo. Analyze before painting them,
     // applying the same light leak to the undecorated copy when both effects are active.
     const bool film_edge = f.film != FilmBorder::None;
     if (analysis && film_edge) {
         if (leak.active()) {
             auto bare = out;
-            leak.apply(bare, f.left, f.top, geo.out_w, geo.out_h, f.acetate());
+            leak.apply(bare, f.left, f.top, geo.out_w, geo.out_h, false);
             analyze_photo(*analysis, bare, f.left, f.top, geo.out_w, geo.out_h);
         } else {
             analyze_photo(*analysis, out, f.left, f.top, geo.out_w, geo.out_h);

@@ -51,7 +51,8 @@ Image16 apply_edits(const uint16_t *rgba, uint32_t width, uint32_t height, uint3
                     const spk::Json &edits, bool transparent_frame = false,
                     const FoliageGateMap *foliage_gate = nullptr,
                     const std::string &resources = "",
-                    PreviewAnalysis *analysis = nullptr);
+                    PreviewAnalysis *analysis = nullptr,
+                    bool analysis_only = false);
 spk::Json output_dimensions(uint32_t width, uint32_t height, const spk::Json &edits);
 void write_image(const Image16 &, const std::string &path, const std::string &format,
                  const std::string &resources, const spk::Json &edits);

@@ -222,9 +222,13 @@ public final class EditorInteractionInstrumentedTest
           int first = settings().getInt("light_leak_placement");
           assertTrue(shuffle.performClick());
           assertTrue(first != settings().getInt("light_leak_placement"));
-          assertEquals(1, history("undoStack").size());
+          assertEquals(2, history("undoStack").size());
           historyStep(false);
           assertEquals(first, settings().getInt("light_leak_placement"));
+          // historyStep rebuilds the panel; re-query live controls before clicking them.
+          off = tagged("editor.light_leak.off");
+          leader = tagged("editor.light_leak.first_roll");
+          shuffle = tagged("editor.light_leak.shuffle");
           assertTrue(leader.performClick());
           assertEquals("leader_burn", settings().getString("light_leak_mode"));
           assertEquals(100, settings().getInt("light_leak_amount"));
