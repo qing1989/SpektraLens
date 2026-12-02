@@ -2,6 +2,9 @@
 // Copyright (c) 2026 SpektraLens contributors. See NOTICE for upstream attribution.
 package app.spektrafilm;
 
+import android.animation.Animator;
+import android.animation.AnimatorListenerAdapter;
+import android.animation.ValueAnimator;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.graphics.BlendMode;
@@ -12,14 +15,16 @@ import android.graphics.Path;
 import android.graphics.Shader;
 import android.view.HapticFeedbackConstants;
 import android.view.View;
+import android.view.ViewGroup;
 import android.widget.LinearLayout;
+import java.util.function.Consumer;
 
 /**
  * Frameless full-bleed optical histogram band for the editor adjustment panel.
  *
  * <p>Uses optical additive blending on dark surfaces (multiply on light), 5-zone exposure guides,
- * silent shadow/highlight clipping micro-indicators, and tap-to-toggle RGB/Luma display without
- * redundant title or axis text.
+ * smooth 140ms waveform interpolation, 180ms RGB/Luma crossfade, animated clipping micro-indicators,
+ * and smooth height expand/collapse without redundant title or axis text.
  */
 final class HistogramPanel extends LinearLayout {
   private static final String PREF_NAME = "darkroom";
@@ -30,15 +35,18 @@ final class HistogramPanel extends LinearLayout {
   private PreviewAnalysis frame;
   private boolean lumaMode;
   private boolean compact;
+  private ValueAnimator expandAnim;
 
   HistogramPanel(Context context) {
     super(context);
     setOrientation(VERTICAL);
+    setClipChildren(true);
+    setClipToPadding(false);
     SharedPreferences prefs =
         context.getApplicationContext().getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
     lumaMode = prefs.getBoolean(PREF_LUMA_MODE, false);
 
-    scope = new Scope(context);
+    scope = new Scope(context, lumaMode ? 1f : 0f);
     addView(scope, new LayoutParams(-1, dp(50)));
     applySpacing();
 
@@ -53,7 +61,7 @@ final class HistogramPanel extends LinearLayout {
             performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
           }
           syncAccessibility();
-          scope.invalidate();
+          scope.animateMode(lumaMode);
         });
     syncAccessibility();
   }
@@ -65,6 +73,95 @@ final class HistogramPanel extends LinearLayout {
     scope.getLayoutParams().height = dp(compact ? 40 : 50);
     applySpacing();
     scope.requestLayout();
+  }
+
+  int targetHeightPx() {
+    return dp(compact ? 48 : 62);
+  }
+
+  /** Sets visibility immediately (used on tab changes / initial build to avoid flicker). */
+  void setExpandedImmediate(boolean visible) {
+    cancelExpandAnim();
+    ViewGroup.LayoutParams lp = getLayoutParams();
+    if (lp != null && lp.height != ViewGroup.LayoutParams.WRAP_CONTENT) {
+      lp.height = ViewGroup.LayoutParams.WRAP_CONTENT;
+      setLayoutParams(lp);
+    }
+    setAlpha(1f);
+    setVisibility(visible ? VISIBLE : GONE);
+  }
+
+  /** Smoothly expands or collapses the histogram band when the user toggles the toolbar icon. */
+  void setExpandedAnimated(boolean visible, Consumer<Float> progressCallback) {
+    cancelExpandAnim();
+    if (!AppMotion.enabled() || !isAttachedToWindow()) {
+      setExpandedImmediate(visible);
+      if (progressCallback != null) progressCallback.accept(visible ? 1f : 0f);
+      return;
+    }
+    final int fullH = targetHeightPx();
+    final int startH = getVisibility() == VISIBLE ? Math.max(0, getHeight()) : 0;
+    final int endH = visible ? fullH : 0;
+    final float startAlpha = getVisibility() == VISIBLE ? getAlpha() : 0f;
+    final float endAlpha = visible ? 1f : 0f;
+    if (visible && getVisibility() != VISIBLE) {
+      setVisibility(VISIBLE);
+      setAlpha(0f);
+    }
+    ViewGroup.LayoutParams lp = getLayoutParams();
+    if (lp != null) {
+      lp.height = startH;
+      setLayoutParams(lp);
+    }
+    ValueAnimator anim = ValueAnimator.ofFloat(0f, 1f);
+    anim.setDuration(AppMotion.HISTO_TOGGLE_MS);
+    anim.setInterpolator(visible ? AppMotion.PRECISION_OUT : AppMotion.ACCELERATE_OUT);
+    anim.addUpdateListener(
+        a -> {
+          float t = (float) a.getAnimatedValue();
+          ViewGroup.LayoutParams cur = getLayoutParams();
+          if (cur != null) {
+            cur.height = Math.round(startH + (endH - startH) * t);
+            setLayoutParams(cur);
+          }
+          setAlpha(startAlpha + (endAlpha - startAlpha) * t);
+          if (progressCallback != null) {
+            progressCallback.accept(visible ? t : (1f - t));
+          }
+        });
+    anim.addListener(
+        new AnimatorListenerAdapter() {
+          private boolean canceled;
+
+          @Override
+          public void onAnimationCancel(Animator animation) {
+            canceled = true;
+          }
+
+          @Override
+          public void onAnimationEnd(Animator animation) {
+            if (expandAnim == animation) expandAnim = null;
+            if (canceled) return;
+            setExpandedImmediate(visible);
+            if (progressCallback != null) progressCallback.accept(visible ? 1f : 0f);
+          }
+        });
+    expandAnim = anim;
+    anim.start();
+  }
+
+  private void cancelExpandAnim() {
+    if (expandAnim != null) {
+      expandAnim.cancel();
+      expandAnim = null;
+    }
+  }
+
+  @Override
+  protected void onDetachedFromWindow() {
+    cancelExpandAnim();
+    scope.cancelAnimations();
+    super.onDetachedFromWindow();
   }
 
   private void applySpacing() {
@@ -94,13 +191,32 @@ final class HistogramPanel extends LinearLayout {
     private final Paint featherPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint railPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint dotPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint layerPaint = new Paint();
     private final Path fillPath = new Path();
     private final Path strokePath = new Path();
 
-    private final float[][] rgbLevels = new float[3][PreviewAnalysis.BIN_COUNT];
-    private final float[] lumaLevels = new float[PreviewAnalysis.BIN_COUNT];
+    private final float[][] rgbFrom = new float[3][PreviewAnalysis.BIN_COUNT];
+    private final float[][] rgbTo = new float[3][PreviewAnalysis.BIN_COUNT];
+    private final float[][] rgbDraw = new float[3][PreviewAnalysis.BIN_COUNT];
+    private final float[] lumaFrom = new float[PreviewAnalysis.BIN_COUNT];
+    private final float[] lumaTo = new float[PreviewAnalysis.BIN_COUNT];
+    private final float[] lumaDraw = new float[PreviewAnalysis.BIN_COUNT];
+    private boolean hasDrawnWave;
+
     private boolean shadowClipped;
     private boolean highlightClipped;
+    private float shadowClipProgress;
+    private float highlightClipProgress;
+    private float shadowHaloPulse;
+    private float highlightHaloPulse;
+    private float modeMix; // 0 = RGB, 1 = Luma
+
+    private ValueAnimator waveAnim;
+    private ValueAnimator modeAnim;
+    private ValueAnimator shadowClipAnim;
+    private ValueAnimator highlightClipAnim;
+    private ValueAnimator shadowPulseAnim;
+    private ValueAnimator highlightPulseAnim;
 
     private int cachedW = -1;
     private int cachedH = -1;
@@ -110,8 +226,9 @@ final class HistogramPanel extends LinearLayout {
     private LinearGradient rightFeatherShader;
     private LinearGradient lumaFillShader;
 
-    Scope(Context context) {
+    Scope(Context context, float initialModeMix) {
       super(context);
+      this.modeMix = initialModeMix;
       strokePaint.setStyle(Paint.Style.STROKE);
       strokePaint.setStrokeCap(Paint.Cap.ROUND);
       strokePaint.setStrokeJoin(Paint.Join.ROUND);
@@ -121,10 +238,114 @@ final class HistogramPanel extends LinearLayout {
       featherPaint.setBlendMode(BlendMode.DST_OUT);
     }
 
+    void cancelAnimations() {
+      if (waveAnim != null) {
+        waveAnim.cancel();
+        waveAnim = null;
+      }
+      if (modeAnim != null) {
+        modeAnim.cancel();
+        modeAnim = null;
+      }
+      if (shadowClipAnim != null) {
+        shadowClipAnim.cancel();
+        shadowClipAnim = null;
+      }
+      if (highlightClipAnim != null) {
+        highlightClipAnim.cancel();
+        highlightClipAnim = null;
+      }
+      if (shadowPulseAnim != null) {
+        shadowPulseAnim.cancel();
+        shadowPulseAnim = null;
+      }
+      if (highlightPulseAnim != null) {
+        highlightPulseAnim.cancel();
+        highlightPulseAnim = null;
+      }
+    }
+
+    void animateMode(boolean toLuma) {
+      if (modeAnim != null) {
+        modeAnim.cancel();
+        modeAnim = null;
+      }
+      float target = toLuma ? 1f : 0f;
+      if (!AppMotion.enabled() || !isAttachedToWindow()) {
+        modeMix = target;
+        invalidate();
+        return;
+      }
+      modeAnim = ValueAnimator.ofFloat(modeMix, target);
+      modeAnim.setDuration(AppMotion.HISTO_MODE_MS);
+      modeAnim.setInterpolator(AppMotion.PRECISION_OUT);
+      modeAnim.addUpdateListener(
+          a -> {
+            modeMix = (float) a.getAnimatedValue();
+            postInvalidateOnAnimation();
+          });
+      modeAnim.start();
+    }
+
+    private void updateClipIndicator(boolean isHighlight, boolean nextClipped) {
+      boolean prev = isHighlight ? highlightClipped : shadowClipped;
+      if (isHighlight) highlightClipped = nextClipped;
+      else shadowClipped = nextClipped;
+      if (prev == nextClipped) return;
+
+      float target = nextClipped ? 1f : 0f;
+      if (!AppMotion.enabled() || !isAttachedToWindow()) {
+        if (isHighlight) {
+          highlightClipProgress = target;
+          highlightHaloPulse = 0f;
+        } else {
+          shadowClipProgress = target;
+          shadowHaloPulse = 0f;
+        }
+        return;
+      }
+      ValueAnimator existing = isHighlight ? highlightClipAnim : shadowClipAnim;
+      if (existing != null) existing.cancel();
+      float start = isHighlight ? highlightClipProgress : shadowClipProgress;
+      ValueAnimator anim = ValueAnimator.ofFloat(start, target);
+      anim.setDuration(AppMotion.HISTO_CLIP_MS);
+      anim.setInterpolator(AppMotion.PRECISION_OUT);
+      anim.addUpdateListener(
+          a -> {
+            float v = (float) a.getAnimatedValue();
+            if (isHighlight) highlightClipProgress = v;
+            else shadowClipProgress = v;
+            postInvalidateOnAnimation();
+          });
+      if (isHighlight) highlightClipAnim = anim;
+      else shadowClipAnim = anim;
+      anim.start();
+
+      if (nextClipped) {
+        ValueAnimator prevPulse = isHighlight ? highlightPulseAnim : shadowPulseAnim;
+        if (prevPulse != null) prevPulse.cancel();
+        ValueAnimator pulse = ValueAnimator.ofFloat(0f, 1f, 0f);
+        pulse.setDuration(280L);
+        pulse.setInterpolator(AppMotion.PRECISION_OUT);
+        pulse.addUpdateListener(
+            a -> {
+              float v = (float) a.getAnimatedValue();
+              if (isHighlight) highlightHaloPulse = v;
+              else shadowHaloPulse = v;
+              postInvalidateOnAnimation();
+            });
+        if (isHighlight) highlightPulseAnim = pulse;
+        else shadowPulseAnim = pulse;
+        pulse.start();
+      }
+    }
+
     void update() {
-      shadowClipped = false;
-      highlightClipped = false;
-      if (frame != null && frame.bins != null && frame.bins.length >= PreviewAnalysis.DATA_LENGTH) {
+      boolean nextShadowClip = false;
+      boolean nextHighlightClip = false;
+      if (frame != null
+          && frame.bins != null
+          && frame.bins.length >= PreviewAnalysis.DATA_LENGTH) {
         final int offset = PreviewAnalysis.BIN_OFFSET;
         final int n = PreviewAnalysis.BIN_COUNT;
         final int last = n - 1;
@@ -146,7 +367,8 @@ final class HistogramPanel extends LinearLayout {
         // Compute weighted RGB composite luminance distribution (Rec.709 weights).
         float[] smoothLuma = new float[n];
         for (int i = 0; i <= last; i++) {
-          smoothLuma[i] = 0.2126f * smooth[0][i] + 0.7152f * smooth[1][i] + 0.0722f * smooth[2][i];
+          smoothLuma[i] =
+              0.2126f * smooth[0][i] + 0.7152f * smooth[1][i] + 0.0722f * smooth[2][i];
         }
 
         // Normalize ignoring extreme clipping spikes (0..2 & 253..255) so body tone stays readable.
@@ -155,7 +377,7 @@ final class HistogramPanel extends LinearLayout {
         if (rgbPeak <= 0f) rgbPeak = 1f;
         for (int c = 0; c < 3; c++) {
           for (int i = 0; i <= last; i++) {
-            rgbLevels[c][i] = Math.min(1f, (float) Math.sqrt(smooth[c][i] / rgbPeak));
+            rgbTo[c][i] = Math.min(1f, (float) Math.sqrt(smooth[c][i] / rgbPeak));
           }
         }
 
@@ -163,7 +385,7 @@ final class HistogramPanel extends LinearLayout {
         if (lumaPeak < 1f) lumaPeak = findPeak1D(smoothLuma, 0, last);
         if (lumaPeak <= 0f) lumaPeak = 1f;
         for (int i = 0; i <= last; i++) {
-          lumaLevels[i] = Math.min(1f, (float) Math.sqrt(smoothLuma[i] / lumaPeak));
+          lumaTo[i] = Math.min(1f, (float) Math.sqrt(smoothLuma[i] / lumaPeak));
         }
 
         // Clipping micro-indicators:
@@ -185,10 +407,49 @@ final class HistogramPanel extends LinearLayout {
           int bHigh = frame.bins[offset + 2 * n + last - 1] + frame.bins[offset + 2 * n + last];
           int maxHigh = Math.max(rHigh, Math.max(gHigh, bHigh));
 
-          shadowClipped = (minLow / (float) total) > CLIP_THRESHOLD;
-          highlightClipped = (maxHigh / (float) total) > CLIP_THRESHOLD;
+          nextShadowClip = (minLow / (float) total) > CLIP_THRESHOLD;
+          nextHighlightClip = (maxHigh / (float) total) > CLIP_THRESHOLD;
         }
+
+        if (!hasDrawnWave || !AppMotion.enabled() || !isAttachedToWindow()) {
+          if (waveAnim != null) {
+            waveAnim.cancel();
+            waveAnim = null;
+          }
+          for (int c = 0; c < 3; c++) System.arraycopy(rgbTo[c], 0, rgbDraw[c], 0, n);
+          System.arraycopy(lumaTo, 0, lumaDraw, 0, n);
+          hasDrawnWave = true;
+        } else {
+          for (int c = 0; c < 3; c++) System.arraycopy(rgbDraw[c], 0, rgbFrom[c], 0, n);
+          System.arraycopy(lumaDraw, 0, lumaFrom, 0, n);
+          if (waveAnim != null) {
+            waveAnim.cancel();
+            waveAnim = null;
+          }
+          ValueAnimator anim = ValueAnimator.ofFloat(0f, 1f);
+          anim.setDuration(AppMotion.HISTO_WAVE_MS);
+          anim.setInterpolator(AppMotion.PRECISION_OUT);
+          anim.addUpdateListener(
+              a -> {
+                float t = (float) a.getAnimatedValue();
+                for (int c = 0; c < 3; c++) {
+                  float[] from = rgbFrom[c], to = rgbTo[c], dst = rgbDraw[c];
+                  for (int i = 0; i < n; i++) dst[i] = from[i] + (to[i] - from[i]) * t;
+                }
+                for (int i = 0; i < n; i++) {
+                  lumaDraw[i] = lumaFrom[i] + (lumaTo[i] - lumaFrom[i]) * t;
+                }
+                postInvalidateOnAnimation();
+              });
+          waveAnim = anim;
+          anim.start();
+        }
+      } else {
+        hasDrawnWave = false;
       }
+
+      updateClipIndicator(false, nextShadowClip);
+      updateClipIndicator(true, nextHighlightClip);
       invalidate();
     }
 
@@ -263,6 +524,80 @@ final class HistogramPanel extends LinearLayout {
       fillPath.close();
     }
 
+    private void applyEdgeFeather(Canvas canvas, int w, float baseline) {
+      float featherW = Math.min(dpf(14f), w * 0.12f);
+      featherPaint.setShader(leftFeatherShader);
+      canvas.drawRect(0f, 0f, featherW, baseline, featherPaint);
+      featherPaint.setShader(rightFeatherShader);
+      canvas.drawRect(w - featherW, 0f, w, baseline, featherPaint);
+      featherPaint.setShader(null);
+    }
+
+    private void drawRgbWave(
+        Canvas canvas, int w, int h, float baseline, float amplitude, boolean light, float weight) {
+      layerPaint.setAlpha(Math.round(255 * weight));
+      int layer = canvas.saveLayer(0f, 0f, w, h, layerPaint);
+      if (!light) {
+        int[] fills = {0x85e84a3e, 0x7542c66a, 0x854086f6};
+        int[] strokes = {0xbfff766c, 0xb874e090, 0xc76ea8ff};
+        paint.setStyle(Paint.Style.FILL);
+        paint.setShader(null);
+        paint.setBlendMode(BlendMode.PLUS);
+        strokePaint.setBlendMode(BlendMode.PLUS);
+        strokePaint.setStrokeWidth(Math.max(1f, dpf(0.85f)));
+        for (int c = 0; c < 3; c++) {
+          buildPaths(rgbDraw[c], w, baseline, amplitude);
+          paint.setColor(fills[c]);
+          canvas.drawPath(fillPath, paint);
+          strokePaint.setColor(strokes[c]);
+          canvas.drawPath(strokePath, strokePaint);
+        }
+        paint.setBlendMode(null);
+        strokePaint.setBlendMode(null);
+      } else {
+        int[] fills = {0x57e0483a, 0x522aa256, 0x572e76e4};
+        int[] strokes = {0xb8d9483b, 0xb82d8f4e, 0xb82b6fd6};
+        paint.setStyle(Paint.Style.FILL);
+        paint.setShader(null);
+        paint.setBlendMode(BlendMode.MULTIPLY);
+        for (int c = 0; c < 3; c++) {
+          buildPaths(rgbDraw[c], w, baseline, amplitude);
+          paint.setColor(fills[c]);
+          canvas.drawPath(fillPath, paint);
+        }
+        paint.setBlendMode(null);
+        strokePaint.setBlendMode(null);
+        strokePaint.setStrokeWidth(Math.max(1f, dpf(0.9f)));
+        for (int c = 0; c < 3; c++) {
+          buildPaths(rgbDraw[c], w, baseline, amplitude);
+          strokePaint.setColor(strokes[c]);
+          canvas.drawPath(strokePath, strokePaint);
+        }
+      }
+      applyEdgeFeather(canvas, w, baseline);
+      canvas.restoreToCount(layer);
+    }
+
+    private void drawLumaWave(
+        Canvas canvas, int w, int h, float baseline, float amplitude, boolean light, float weight) {
+      layerPaint.setAlpha(Math.round(255 * weight));
+      int layer = canvas.saveLayer(0f, 0f, w, h, layerPaint);
+      buildPaths(lumaDraw, w, baseline, amplitude);
+      paint.setStyle(Paint.Style.FILL);
+      paint.setBlendMode(null);
+      paint.setShader(lumaFillShader);
+      canvas.drawPath(fillPath, paint);
+      paint.setShader(null);
+
+      strokePaint.setBlendMode(null);
+      strokePaint.setStrokeWidth(Math.max(1f, dpf(1.1f)));
+      strokePaint.setColor(light ? 0xb8111116 : 0xd9f8f8fc);
+      canvas.drawPath(strokePath, strokePaint);
+
+      applyEdgeFeather(canvas, w, baseline);
+      canvas.restoreToCount(layer);
+    }
+
     @Override
     protected void onDraw(Canvas canvas) {
       int w = getWidth();
@@ -287,72 +622,15 @@ final class HistogramPanel extends LinearLayout {
         canvas.drawLine(x, topPad * 0.7f, x, baseline, strokePaint);
       }
 
-      // 2. Optical waveform in an isolated transparent layer so PLUS/MULTIPLY & edge feathering
-      //    never bleed into the panel surface color.
-      if (frame != null) {
-        int layer = canvas.saveLayer(0f, 0f, w, h, null);
-        if (lumaMode) {
-          buildPaths(lumaLevels, w, baseline, amplitude);
-          paint.setStyle(Paint.Style.FILL);
-          paint.setBlendMode(null);
-          paint.setShader(lumaFillShader);
-          canvas.drawPath(fillPath, paint);
-          paint.setShader(null);
-
-          strokePaint.setBlendMode(null);
-          strokePaint.setStrokeWidth(Math.max(1f, dpf(1.1f)));
-          strokePaint.setColor(light ? 0xb8111116 : 0xd9f8f8fc);
-          canvas.drawPath(strokePath, strokePaint);
-        } else if (!light) {
-          // Darkroom Black: true optical additive blending (R+G=Yellow, G+B=Cyan, R+G+B=White).
-          int[] fills = {0x85e84a3e, 0x7542c66a, 0x854086f6};
-          int[] strokes = {0xbfff766c, 0xb874e090, 0xc76ea8ff};
-          paint.setStyle(Paint.Style.FILL);
-          paint.setShader(null);
-          paint.setBlendMode(BlendMode.PLUS);
-          strokePaint.setBlendMode(BlendMode.PLUS);
-          strokePaint.setStrokeWidth(Math.max(1f, dpf(0.85f)));
-          for (int c = 0; c < 3; c++) {
-            buildPaths(rgbLevels[c], w, baseline, amplitude);
-            paint.setColor(fills[c]);
-            canvas.drawPath(fillPath, paint);
-            strokePaint.setColor(strokes[c]);
-            canvas.drawPath(strokePath, strokePaint);
-          }
-          paint.setBlendMode(null);
-          strokePaint.setBlendMode(null);
-        } else {
-          // Studio Silver: W3C BlendMode.MULTIPLY preserves color on transparent dst (unlike
-          // PorterDuff.Mode.MULTIPLY which maps to MODULATE and zeroes out alpha=0 pixels).
-          int[] fills = {0x57e0483a, 0x522aa256, 0x572e76e4};
-          int[] strokes = {0xb8d9483b, 0xb82d8f4e, 0xb82b6fd6};
-          paint.setStyle(Paint.Style.FILL);
-          paint.setShader(null);
-          paint.setBlendMode(BlendMode.MULTIPLY);
-          for (int c = 0; c < 3; c++) {
-            buildPaths(rgbLevels[c], w, baseline, amplitude);
-            paint.setColor(fills[c]);
-            canvas.drawPath(fillPath, paint);
-          }
-          paint.setBlendMode(null);
-          strokePaint.setBlendMode(null);
-          strokePaint.setStrokeWidth(Math.max(1f, dpf(0.9f)));
-          for (int c = 0; c < 3; c++) {
-            buildPaths(rgbLevels[c], w, baseline, amplitude);
-            strokePaint.setColor(strokes[c]);
-            canvas.drawPath(strokePath, strokePaint);
-          }
+      // 2. Optical waveform(s) in isolated transparent layers with smooth RGB <-> Luma crossfade.
+      if (frame != null && hasDrawnWave) {
+        float rgbWeight = 1f - modeMix;
+        if (rgbWeight > 0.005f) {
+          drawRgbWave(canvas, w, h, baseline, amplitude, light, rgbWeight);
         }
-
-        // Gentle left/right feathering so the frameless wave melts cleanly into panel margins.
-        float featherW = Math.min(dpf(14f), w * 0.12f);
-        featherPaint.setShader(leftFeatherShader);
-        canvas.drawRect(0f, 0f, featherW, baseline, featherPaint);
-        featherPaint.setShader(rightFeatherShader);
-        canvas.drawRect(w - featherW, 0f, w, baseline, featherPaint);
-        featherPaint.setShader(null);
-
-        canvas.restoreToCount(layer);
+        if (modeMix > 0.005f) {
+          drawLumaWave(canvas, w, h, baseline, amplitude, light, modeMix);
+        }
       }
 
       // 3. Precision 1dp tonal hairline along the baseline.
@@ -360,23 +638,28 @@ final class HistogramPanel extends LinearLayout {
       canvas.drawRect(0f, baseline, w, h, railPaint);
       railPaint.setShader(null);
 
-      // 4. Silent clipping micro-dots (only drawn when shadow or highlight actually clips).
+      // 4. Silent clipping micro-dots with smooth scale/fade entrance + single halo pulse.
       float dotR = dpf(2.4f);
       float dotY = dpf(6f);
-      if (shadowClipped) {
+      if (shadowClipProgress > 0.01f) {
         int col = light ? 0xff1c1c22 : 0xffe4e4ec;
-        drawClipDot(canvas, dpf(5f), dotY, dotR, col);
+        drawClipDot(canvas, dpf(5f), dotY, dotR, col, shadowClipProgress, shadowHaloPulse);
       }
-      if (highlightClipped) {
-        drawClipDot(canvas, w - dpf(5f), dotY, dotR, AppStyle.GOLD);
+      if (highlightClipProgress > 0.01f) {
+        drawClipDot(
+            canvas, w - dpf(5f), dotY, dotR, AppStyle.GOLD, highlightClipProgress, highlightHaloPulse);
       }
     }
 
-    private void drawClipDot(Canvas canvas, float cx, float cy, float radius, int color) {
-      dotPaint.setColor(AppStyle.withAlpha(color, AppStyle.isLight() ? 0.24f : 0.36f));
-      canvas.drawCircle(cx, cy, radius * 2.0f, dotPaint);
-      dotPaint.setColor(color);
-      canvas.drawCircle(cx, cy, radius, dotPaint);
+    private void drawClipDot(
+        Canvas canvas, float cx, float cy, float radius, int color, float progress, float pulse) {
+      float r = radius * (0.45f + 0.55f * progress);
+      float haloR = radius * (2.0f + 1.1f * pulse);
+      float haloAlpha = (AppStyle.isLight() ? 0.24f : 0.36f) * progress * (1f + 0.25f * pulse);
+      dotPaint.setColor(AppStyle.withAlpha(color, Math.min(1f, haloAlpha)));
+      canvas.drawCircle(cx, cy, haloR, dotPaint);
+      dotPaint.setColor(AppStyle.withAlpha(color, progress));
+      canvas.drawCircle(cx, cy, r, dotPaint);
     }
   }
 }

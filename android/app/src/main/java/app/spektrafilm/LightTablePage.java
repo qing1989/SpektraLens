@@ -1675,6 +1675,7 @@ final class LightTablePage extends LinearLayout {
         cell.setAlpha(already ? .55f : 1f);
         cell.setContentDescription(PhotoLabels.title(source.name) + (already ? "，已添加" : ""));
         if (!already) {
+          AppMotion.attachCardPress(cell, 0.97f);
           cell.setOnClickListener(
               v -> {
                 boolean picked;
@@ -1764,13 +1765,38 @@ final class LightTablePage extends LinearLayout {
 
   private void showAddPhotosDialog() {
     if (addSheet != null && addSheet.isShowing()) return;
-    Dialog dialog = new Dialog(activity);
+    final FloatingSheetHost[] hostRef = new FloatingSheetHost[1];
+    class AddPhotosDialog extends Dialog {
+      AddPhotosDialog() {
+        super(activity);
+      }
+
+      @Override
+      public void dismiss() {
+        if (hostRef[0] != null && isShowing() && !hostRef[0].isDismissing()) {
+          hostRef[0].dismissAnimated();
+          return;
+        }
+        super.dismiss();
+      }
+
+      @Override
+      public void cancel() {
+        dismiss();
+      }
+
+      void finishDismissNow() {
+        super.dismiss();
+      }
+    }
+    AddPhotosDialog dialog = new AddPhotosDialog();
     dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+    dialog.setCanceledOnTouchOutside(true);
     LinearLayout sheet = new LinearLayout(activity);
     sheet.setOrientation(VERTICAL);
     sheet.setBackground(AppStyle.shape(activity, AppStyle.SURFACE, AppStyle.R_LARGE, true));
     sheet.setClipToOutline(true);
-    sheet.setPadding(dp(20), dp(16), dp(20), dp(14));
+    sheet.setPadding(dp(20), dp(22), dp(20), dp(14));
 
     LinearLayout title = new LinearLayout(activity);
     title.setGravity(Gravity.CENTER_VERTICAL);
@@ -1881,6 +1907,7 @@ final class LightTablePage extends LinearLayout {
         cell.setAlpha(already ? .55f : 1f);
         cell.setContentDescription(PhotoLabels.title(source.name) + (already ? "，已添加" : ""));
         if (!already) {
+          AppMotion.attachCardPress(cell, 0.97f);
           cell.setOnClickListener(
               v -> {
                 boolean picked;
@@ -1938,37 +1965,43 @@ final class LightTablePage extends LinearLayout {
     actions.addView(confirm, confirmParams);
     sheet.addView(actions, new LayoutParams(-1, -2));
 
-    dialog.setContentView(sheet);
-    Window window = dialog.getWindow();
-    if (window != null) {
-      window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-      window.setWindowAnimations(0);
-      window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
-      window.setDimAmount(AppStyle.DIM_AMOUNT);
-      window.setGravity(Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-      WindowManager.LayoutParams lp = window.getAttributes();
-      lp.y = dp(FoldableUi.FLOATING_SHEET_MARGIN_DP);
-      window.setAttributes(lp);
-    }
+    FloatingSheetHost sheetHost =
+        FloatingSheetHost.wrap(dialog, sheet, true, dialog::finishDismissNow);
+    hostRef[0] = sheetHost;
+    dialog.setContentView(sheetHost);
+    final Runnable applyAddLayout =
+        () -> {
+          if (!dialog.isShowing()) return;
+          int liveW = FoldableUi.visibleWindowWidthPx(activity);
+          if (liveW <= 0) liveW = activity.getResources().getDisplayMetrics().widthPixels;
+          int sheetW = FoldableUi.floatingSheetWidthPx(activity, liveW, -1);
+          int height =
+              Math.min(
+                  (int) (activity.getResources().getDisplayMetrics().heightPixels * .72f), dp(640));
+          sheetHost.setCardSize(sheetW, height);
+        };
+    final View hostDecor = activity.getWindow().getDecorView();
+    final View.OnLayoutChangeListener addResizeListener =
+        (v, l, t, r, b, ol, ot, or, ob) -> {
+          if (dialog.isShowing() && (r - l != or - ol || b - t != ob - ot)) {
+            applyAddLayout.run();
+          }
+        };
     addSheet = dialog;
     dialog.setOnDismissListener(
         d -> {
+          sheetHost.cancelAnimations();
+          hostDecor.removeOnLayoutChangeListener(addResizeListener);
           if (addSheet == dialog) {
             addSheet = null;
             addConfirm = null;
           }
         });
     dialog.show();
-    FoldableUi.stabilizeSheetWindow(window, sheet);
-    if (window != null) {
-      int liveW = FoldableUi.visibleWindowWidthPx(activity);
-      if (liveW <= 0) liveW = activity.getResources().getDisplayMetrics().widthPixels;
-      int sheetW = FoldableUi.floatingSheetWidthPx(activity, liveW, -1);
-      int height =
-          Math.min(
-              (int) (activity.getResources().getDisplayMetrics().heightPixels * .72f), dp(640));
-      window.setLayout(sheetW, height);
-    }
+    sheetHost.configureWindow(dialog.getWindow());
+    applyAddLayout.run();
+    sheetHost.animateEnter();
+    hostDecor.addOnLayoutChangeListener(addResizeListener);
     Haptics.install(dialog.getWindow());
     updateAddAction(chosen);
     // Enqueue thumbnail decoding strictly after dialog.show() so callbacks never drop on detach.
@@ -2024,8 +2057,36 @@ final class LightTablePage extends LinearLayout {
 
   private void showExportSheet() {
     if (exportSheet != null && exportSheet.isShowing()) return;
-    final Dialog dialog = new Dialog(activity);
+    final FloatingSheetHost[] hostRef = new FloatingSheetHost[1];
+    final boolean[] exporting = {false};
+    class ExportPosterDialog extends Dialog {
+      ExportPosterDialog() {
+        super(activity);
+      }
+
+      @Override
+      public void dismiss() {
+        if (exporting[0]) return;
+        if (hostRef[0] != null && isShowing() && !hostRef[0].isDismissing()) {
+          hostRef[0].dismissAnimated();
+          return;
+        }
+        super.dismiss();
+      }
+
+      @Override
+      public void cancel() {
+        if (exporting[0]) return;
+        dismiss();
+      }
+
+      void finishDismissNow() {
+        super.dismiss();
+      }
+    }
+    final ExportPosterDialog dialog = new ExportPosterDialog();
     dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+    dialog.setCanceledOnTouchOutside(true);
 
     final PosterTheme[] themeState = {
       "dark".equals(prefs.getString(PREF_EXPORT_THEME, "light"))
@@ -2035,7 +2096,6 @@ final class LightTablePage extends LinearLayout {
     final boolean[] footerState = {prefs.getBoolean(PREF_EXPORT_FOOTER, true)};
     final boolean exportLandscape = landscapeMode;
     final Bitmap[] previewHolder = new Bitmap[1];
-    final boolean[] exporting = {false};
     final int screenW = activity.getResources().getDisplayMetrics().widthPixels;
     final int exportWidthDp = FoldableUi.windowWidthDp(activity);
     final int exportMaxDp = FoldableLayout.lightTableExportSheetMaxDp(exportWidthDp);
@@ -2045,7 +2105,7 @@ final class LightTablePage extends LinearLayout {
     sheet.setOrientation(VERTICAL);
     sheet.setBackground(AppStyle.shape(activity, AppStyle.SURFACE, AppStyle.R_LARGE, true));
     sheet.setClipToOutline(true);
-    sheet.setPadding(dp(20), dp(18), dp(20), dp(14));
+    sheet.setPadding(dp(20), dp(22), dp(20), dp(14));
 
     LinearLayout headerRow = new LinearLayout(activity);
     headerRow.setOrientation(HORIZONTAL);
@@ -2264,6 +2324,7 @@ final class LightTablePage extends LinearLayout {
           exporting[0] = true;
           dialog.setCancelable(false);
           dialog.setCanceledOnTouchOutside(false);
+          if (hostRef[0] != null) hostRef[0].setDismissible(false);
           saveBtn.setEnabled(false);
           saveBtn.setText("正在导出…");
           cancel.setEnabled(false);
@@ -2276,25 +2337,19 @@ final class LightTablePage extends LinearLayout {
               footerState[0],
               snapshotPieces(),
               () -> {
+                exporting[0] = false;
+                if (hostRef[0] != null) hostRef[0].setDismissible(true);
                 if (dialog.isShowing()) dialog.dismiss();
               });
         });
 
-    dialog.setContentView(sheet);
-    Window window = dialog.getWindow();
-    if (window != null) {
-      window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-      window.setWindowAnimations(0);
-      window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
-      window.setDimAmount(AppStyle.DIM_AMOUNT);
-      window.setGravity(Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-      WindowManager.LayoutParams lp = window.getAttributes();
-      lp.y = dp(FoldableUi.FLOATING_SHEET_MARGIN_DP);
-      window.setAttributes(lp);
-    }
+    FloatingSheetHost sheetHost =
+        FloatingSheetHost.wrap(dialog, sheet, true, dialog::finishDismissNow);
+    hostRef[0] = sheetHost;
+    dialog.setContentView(sheetHost);
     final Runnable applyExportLayout =
         () -> {
-          if (!dialog.isShowing() || window == null) return;
+          if (!dialog.isShowing()) return;
           int liveW = FoldableUi.visibleWindowWidthPx(activity);
           if (liveW <= 0) liveW = activity.getResources().getDisplayMetrics().widthPixels;
           int liveH = activity.getResources().getDisplayMetrics().heightPixels;
@@ -2302,11 +2357,11 @@ final class LightTablePage extends LinearLayout {
           int maxDp = FoldableLayout.lightTableExportSheetMaxDp(widthDp);
           int sheetW = FoldableUi.floatingSheetWidthPx(activity, liveW, maxDp);
           int maxHeight = Math.round(liveH * .85f);
-          window.setLayout(sheetW, ViewGroup.LayoutParams.WRAP_CONTENT);
+          sheetHost.setCardSize(sheetW, ViewGroup.LayoutParams.WRAP_CONTENT);
           sheet.post(
               () -> {
                 if (dialog.isShowing() && sheet.getHeight() > maxHeight) {
-                  window.setLayout(sheetW, maxHeight);
+                  sheetHost.setCardSize(sheetW, maxHeight);
                 }
               });
         };
@@ -2321,6 +2376,7 @@ final class LightTablePage extends LinearLayout {
     refreshExportPreview = refreshPreview;
     dialog.setOnDismissListener(
         d -> {
+          sheetHost.cancelAnimations();
           hostDecor.removeOnLayoutChangeListener(exportResizeListener);
           exportPreviewGen.incrementAndGet();
           previewImage.setImageDrawable(null);
@@ -2334,9 +2390,10 @@ final class LightTablePage extends LinearLayout {
           }
         });
     dialog.show();
-    FoldableUi.stabilizeSheetWindow(window, sheet);
-    hostDecor.addOnLayoutChangeListener(exportResizeListener);
+    sheetHost.configureWindow(dialog.getWindow());
     applyExportLayout.run();
+    sheetHost.animateEnter();
+    hostDecor.addOnLayoutChangeListener(exportResizeListener);
     Haptics.install(dialog.getWindow());
     refreshPreview.run();
   }

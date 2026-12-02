@@ -295,7 +295,8 @@ public final class MainActivity extends Activity {
   private FrameLayout screens;
   private AboutPage aboutPage;
   private SponsorPage sponsorPage;
-  private LinearLayout homeScreen, editorScreen, panel, tabRow, filmCards, historyList;
+  private LinearLayout homeScreen, editorScreen, panel, filmCards, historyList;
+  private SlidingTabBar tabRow;
   private FrameLayout homeStage, homeHeroBox, homeNavPill, editorMetaRow;
   private FrameLayout homeEmptyImportHost, homePopulatedImportHost;
   private LinearLayout homeContent, homeTopActions, homeEmptyWelcome, homePopulatedSection;
@@ -337,6 +338,13 @@ public final class MainActivity extends Activity {
   private PreviewAnalysis previewAnalysis;
   private ValueAnimator panelAnimator;
   private String filmCategory = "全部";
+  private int prevFilmCategoryIndex = -1;
+  private int prevCurveChannelIndex = -1;
+  private int prevFilmModeIndex = -1;
+  private int prevGradeSectionIndex = -1;
+  private String pulseFilmId;
+  private boolean animateCurveChannelSwap;
+  private boolean hasShownEditor;
   private final ArrayList<Frame> library = new ArrayList<>();
   private final LinkedHashSet<String> batchSelection = new LinkedHashSet<>();
   private String activeId = "demo";
@@ -1197,10 +1205,7 @@ public final class MainActivity extends Activity {
     // 显影状态与操作行整体上移，收紧照片下方的空白；面板位置保持不变。
     metaLayout.bottomMargin = dp(12);
     previewColumn.addView(meta, metaLayout);
-    tabRow = horizontal();
-    tabRow.setPadding(dp(4), dp(4), dp(4), dp(4));
-    tabRow.setBackground(AppStyle.shape(this, AppStyle.EDITOR_TABS_BG, 14f, true));
-    tabRow.setClipToOutline(true);
+    tabRow = new SlidingTabBar(this, SlidingTabBar.Variant.DOCK);
     panel = vertical();
     AppStyle.surface(panel, AppStyle.SURFACE, AppStyle.R_PANEL, true);
     panel.setElevation(0);
@@ -1440,16 +1445,7 @@ public final class MainActivity extends Activity {
   }
 
   private void animateSelectedTool() {
-    if (!editorScreen.isShown() || !ValueAnimator.areAnimatorsEnabled()) return;
-    for (int i = 0; i < tabRow.getChildCount(); i++) {
-      View tab = tabRow.getChildAt(i);
-      if (!tab.isSelected()) continue;
-      tab.setAlpha(.7f);
-      tab.setScaleX(.96f);
-      tab.setScaleY(.96f);
-      tab.animate().alpha(1f).scaleX(1f).scaleY(1f)
-          .setDuration(TOOL_MOTION_MS).setInterpolator(EDITOR_EASING).start();
-    }
+    // Tool dock transitions smoothly via SlidingTabBar's sliding capsule indicator.
   }
 
   /**
@@ -2133,6 +2129,9 @@ public final class MainActivity extends Activity {
     if (savedEdit && !saveRecentEdit(edited)) return;
     clearEditorBaseline();
     if (homeScreen != null) {
+      boolean fromEditor =
+          hasShownEditor && editorScreen != null && editorScreen.getVisibility() == View.VISIBLE;
+      cancelScreenTransitions();
       updateEditorLayout();
       homeThumbPaused = false;
       homeScreen.setVisibility(View.VISIBLE);
@@ -2149,6 +2148,7 @@ public final class MainActivity extends Activity {
       }
       homeImages.loadVisible();
       queueMissingHomeThumbnails();
+      if (fromEditor) animateReturnToHome();
     }
   }
 
@@ -2326,14 +2326,39 @@ public final class MainActivity extends Activity {
 
   private void showExitConfirm() {
     if (editorExitDialog != null) return;
-    Dialog dialog = new Dialog(this);
+    final FloatingSheetHost[] hostRef = new FloatingSheetHost[1];
+    class ExitConfirmDialog extends Dialog {
+      ExitConfirmDialog() {
+        super(MainActivity.this);
+      }
+
+      @Override
+      public void dismiss() {
+        if (hostRef[0] != null && isShowing() && !hostRef[0].isDismissing()) {
+          hostRef[0].dismissAnimated();
+          return;
+        }
+        super.dismiss();
+      }
+
+      @Override
+      public void cancel() {
+        dismiss();
+      }
+
+      void finishDismissNow() {
+        super.dismiss();
+      }
+    }
+    ExitConfirmDialog dialog = new ExitConfirmDialog();
     dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
     Haptics.install(dialog.getWindow());
     dialog.setCanceledOnTouchOutside(true);
 
     LinearLayout card = vertical();
     AppStyle.surface(card, AppStyle.SURFACE, AppStyle.R_LARGE, true);
-    card.setPadding(dp(20), dp(20), dp(20), dp(16));
+    card.setClipToOutline(true);
+    card.setPadding(dp(20), dp(24), dp(20), dp(16));
     boolean inLibrary = findFrame(editorBaselineId) != null;
     TextView title =
         text(inLibrary ? "保留这次编辑？" : "要放弃当前修改吗？", AppStyle.TYPE_HEADING, AppStyle.INK);
@@ -2381,30 +2406,15 @@ public final class MainActivity extends Activity {
     actions.addAction(discard, discard, 84);
     card.addView(actions, new LinearLayout.LayoutParams(-1, -2));
 
-    FrameLayout inset = new FrameLayout(this);
-    inset.setPadding(dp(12), dp(12), dp(12), dp(10));
-    inset.addView(card, new FrameLayout.LayoutParams(-1, -2));
-    dialog.setContentView(inset);
-    Window window = dialog.getWindow();
-    window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-    window.setGravity(Gravity.BOTTOM);
-    window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
-    WindowManager.LayoutParams attributes = window.getAttributes();
-    attributes.dimAmount = AppStyle.DIM_AMOUNT;
-    attributes.y = dp(10);
-    attributes.alpha = 1f;
-    window.setAttributes(attributes);
-    window.setWindowAnimations(0);
+    FloatingSheetHost sheetHost =
+        FloatingSheetHost.wrap(dialog, card, true, dialog::finishDismissNow);
+    hostRef[0] = sheetHost;
+    dialog.setContentView(sheetHost);
     Runnable resizeExitDialog =
         () -> {
           if (!dialog.isShowing()) return;
           int maxDp = FoldableLayout.exitConfirmMaxDp(FoldableUi.windowWidthDp(this));
-          // Add 24dp for inset left/right padding so the visible card matches 460/480dp.
-          int windowMaxDp = maxDp > 0 ? maxDp + 24 : maxDp;
-          int avail = FoldableUi.visibleWindowWidthPx(this);
-          if (avail <= 0) avail = getResources().getDisplayMetrics().widthPixels;
-          int width = FoldableUi.constrainedWidthPx(this, avail, windowMaxDp, 0);
-          window.setLayout(width, WindowManager.LayoutParams.WRAP_CONTENT);
+          sheetHost.applyDefaultSize(this, maxDp);
         };
     View hostDecor = getWindow().getDecorView();
     View.OnLayoutChangeListener exitResize =
@@ -2413,14 +2423,16 @@ public final class MainActivity extends Activity {
         };
     dialog.setOnDismissListener(
         d -> {
+          sheetHost.cancelAnimations();
           hostDecor.removeOnLayoutChangeListener(exitResize);
           if (editorExitDialog == dialog) editorExitDialog = null;
         });
     editorExitDialog = dialog;
     dialog.show();
-    FoldableUi.stabilizeSheetWindow(window, card);
-    hostDecor.addOnLayoutChangeListener(exitResize);
+    sheetHost.configureWindow(dialog.getWindow());
     resizeExitDialog.run();
+    sheetHost.animateEnter();
+    hostDecor.addOnLayoutChangeListener(exitResize);
   }
 
   private void discardEditorSession() {
@@ -2467,14 +2479,107 @@ public final class MainActivity extends Activity {
   }
 
   private void showEditor() {
+    showEditor(false);
+  }
+
+  private void showEditor(boolean animateEnter) {
     closeAbout();
+    boolean fromHome =
+        animateEnter && homeScreen != null && homeScreen.getVisibility() == View.VISIBLE;
+    cancelScreenTransitions();
     homeThumbPaused = true;
     homeScreen.setVisibility(View.GONE);
     editorScreen.setVisibility(View.VISIBLE);
+    hasShownEditor = true;
     syncHistogramVisibility();
     refreshEditorStrip(true);
     homeImages.loadVisible();
+    if (fromHome) animateEnterEditor();
     main.postDelayed(this::warmGalleryThumbs, 900);
+  }
+
+  private void cancelScreenTransitions() {
+    View[] views = {homeScreen, homeNav, editorScreen, header, editorMetaRow, photoStage, toolsColumn};
+    for (View v : views) {
+      if (v == null) continue;
+      v.animate().cancel();
+      v.setAlpha(1f);
+      v.setScaleX(1f);
+      v.setScaleY(1f);
+      v.setTranslationY(0f);
+    }
+  }
+
+  private void animateEnterEditor() {
+    if (!AppMotion.enabled() || editorScreen == null || !editorScreen.isAttachedToWindow()) return;
+    if (photoStage != null) {
+      photoStage.setAlpha(0f);
+      photoStage.setScaleX(0.96f);
+      photoStage.setScaleY(0.96f);
+      photoStage
+          .animate()
+          .alpha(1f)
+          .scaleX(1f)
+          .scaleY(1f)
+          .setDuration(AppMotion.SCREEN_ENTER_MS)
+          .setInterpolator(AppMotion.PRECISION_OUT)
+          .start();
+    }
+    if (header != null) {
+      header.setAlpha(0f);
+      header.setTranslationY(-dp(8));
+      header
+          .animate()
+          .alpha(1f)
+          .translationY(0f)
+          .setDuration(180L)
+          .setInterpolator(AppMotion.PRECISION_OUT)
+          .start();
+    }
+    if (editorMetaRow != null) {
+      editorMetaRow.setAlpha(0f);
+      editorMetaRow
+          .animate()
+          .alpha(1f)
+          .setDuration(180L)
+          .setInterpolator(AppMotion.PRECISION_OUT)
+          .start();
+    }
+    if (toolsColumn != null) {
+      toolsColumn.setAlpha(0f);
+      toolsColumn.setTranslationY(dp(20));
+      toolsColumn
+          .animate()
+          .alpha(1f)
+          .translationY(0f)
+          .setDuration(AppMotion.SCREEN_ENTER_MS)
+          .setInterpolator(AppMotion.PRECISION_OUT)
+          .start();
+    }
+  }
+
+  private void animateReturnToHome() {
+    if (!AppMotion.enabled() || homeScreen == null || !homeScreen.isAttachedToWindow()) return;
+    homeScreen.setAlpha(0.65f);
+    homeScreen.setScaleX(1.018f);
+    homeScreen.setScaleY(1.018f);
+    homeScreen
+        .animate()
+        .alpha(1f)
+        .scaleX(1f)
+        .scaleY(1f)
+        .setDuration(AppMotion.SCREEN_EXIT_MS)
+        .setInterpolator(AppMotion.PRECISION_OUT)
+        .start();
+    if (homeNav != null && homeNav.getVisibility() == View.VISIBLE) {
+      homeNav.setTranslationY(dp(12));
+      homeNav
+          .animate()
+          .translationY(0f)
+          .setDuration(AppMotion.SCREEN_EXIT_MS)
+          .setInterpolator(AppMotion.PRECISION_OUT)
+          .start();
+    }
   }
 
   private void updateComparison() {
@@ -2500,27 +2605,47 @@ public final class MainActivity extends Activity {
       togglePanelVisibility();
       return;
     }
-    syncHistogramVisibility();
-    updateEditorLayout();
+    syncHistogramVisibility(true);
   }
 
   private void syncHistogramVisibility() {
+    syncHistogramVisibility(false);
+  }
+
+  private void syncHistogramVisibility(boolean animateToggle) {
     if (histogramPanel == null) return;
     boolean inAdjust = isAdjustTool();
     boolean visible = inAdjust && histogramOpen && !panelCollapsed;
     histogramVisible = visible && editorScreen.getVisibility() == View.VISIBLE;
-    histogramPanel.setVisibility(visible ? View.VISIBLE : View.GONE);
-    if (editor != null) {
-      int topPad = dp(visible ? 10 : 16);
-      if (editor.getPaddingTop() != topPad) {
-        editor.setPadding(
-            editor.getPaddingLeft(), topPad, editor.getPaddingRight(), editor.getPaddingBottom());
-      }
-    }
     if (histogramButton != null) {
       histogramButton.setVisibility(inAdjust ? View.VISIBLE : View.GONE);
       histogramButton.setSelected(inAdjust && histogramOpen);
       histogramButton.setContentDescription(histogramOpen ? "收起直方图" : "直方图");
+    }
+    if (animateToggle) {
+      histogramPanel.setExpandedAnimated(
+          visible,
+          p -> {
+            if (editor != null) {
+              int topPad = Math.round(dp(16) - dp(6) * p);
+              if (editor.getPaddingTop() != topPad) {
+                editor.setPadding(
+                    editor.getPaddingLeft(),
+                    topPad,
+                    editor.getPaddingRight(),
+                    editor.getPaddingBottom());
+              }
+            }
+          });
+    } else {
+      histogramPanel.setExpandedImmediate(visible);
+      if (editor != null) {
+        int topPad = dp(visible ? 10 : 16);
+        if (editor.getPaddingTop() != topPad) {
+          editor.setPadding(
+              editor.getPaddingLeft(), topPad, editor.getPaddingRight(), editor.getPaddingBottom());
+        }
+      }
     }
     requestHistogramAnalysis();
   }
@@ -2599,6 +2724,7 @@ public final class MainActivity extends Activity {
 
   private void selectEditorTool(int tool) {
     if (exporting || activeImport != null) return;
+    cancelScreenTransitions();
     photo.cancelPendingSingleTap();
     finishPendingSliderTaps();
     if (isCurrentTool(tool)) {
@@ -2621,6 +2747,7 @@ public final class MainActivity extends Activity {
 
   /** Flips only presentation state; selectedTab retains the last tool and secondary tab. */
   private void togglePanelVisibility() {
+    cancelScreenTransitions();
     panelCollapsed = !panelCollapsed;
     if (!panelCollapsed) {
       positionHistogram();
@@ -2638,42 +2765,27 @@ public final class MainActivity extends Activity {
 
   private void buildToolNavigation() {
     finishToolAnimations();
-    controls.removeIf(v -> descendant(v, tabRow));
-    tabRow.removeAllViews();
     String[] labels = {"胶片", "调整", "边框", "质感"};
     int[] tools = {0, 2, 4, 5};
-    for (int i = 0; i < labels.length; i++) {
-      final int tool = tools[i];
-      boolean current = isCurrentTool(tool);
-      boolean selected = current;
-      TextView tab =
-          button(
-              labels[i],
-              selected ? GOLD : MUTED,
-              selected ? AppStyle.SELECTED : BG);
-      tab.setTextSize(AppStyle.TYPE_TITLE);
-      tab.setPadding(0, 0, 0, 0);
-      tab.setMinHeight(0);
-      tab.setSelected(selected);
-      AppStyle.setTypeface(
-          tab, selected ? AppStyle.FONT_BOLD : AppStyle.FONT_REGULAR);
-      tab.setContentDescription(
-          labels[i] + (current && !panelCollapsed ? "，收起参数面板" : "，展开参数面板"));
-      if (selected) {
-        GradientDrawable tabBg = AppStyle.selectedShape(this, 10f);
-        tab.setBackground(
-            new android.graphics.drawable.InsetDrawable(
-                new android.graphics.drawable.RippleDrawable(
-                    ColorStateList.valueOf(AppStyle.RIPPLE),
-                    tabBg,
-                    AppStyle.shape(this, Color.WHITE, 10f, false)),
-                0,
-                dp(1),
-                0,
-                dp(1)));
+    int currentIdx = 0;
+    for (int i = 0; i < tools.length; i++) {
+      if (isCurrentTool(tools[i])) {
+        currentIdx = i;
+        break;
       }
-      tab.setOnClickListener(v -> selectEditorTool(tool));
-      tabRow.addView(tab, new LinearLayout.LayoutParams(0, -1, 1));
+    }
+    if (tabRow.getTabCount() != labels.length) {
+      controls.removeIf(v -> descendant(v, tabRow));
+      tabRow.setItems(labels, currentIdx, idx -> selectEditorTool(tools[idx]));
+      for (int i = 0; i < tabRow.getTabCount(); i++) controls.add(tabRow.getTabView(i));
+    }
+    boolean animate = editorScreen != null && editorScreen.isShown();
+    tabRow.setIndicatorVisible(true, animate);
+    tabRow.select(currentIdx, animate);
+    for (int i = 0; i < labels.length; i++) {
+      boolean current = isCurrentTool(tools[i]);
+      tabRow.setItemContentDescription(
+          i, labels[i] + (current && !panelCollapsed ? "，收起参数面板" : "，展开参数面板"));
     }
   }
 
@@ -2841,50 +2953,21 @@ public final class MainActivity extends Activity {
     syncHistogramVisibility();
     if (!preserveTransition) updateEditorLayout();
     if (selectedTab <= 1) {
-      LinearLayout modes = horizontal();
-      modes.setPadding(dp(3), dp(3), dp(3), dp(3));
-      modes.setBackground(AppStyle.shape(this, AppStyle.CONTROL, 11f, false));
-      for (int i = 0; i < 2; i++) {
-        final int mode = i;
-        boolean on = selectedTab == i;
-        TextView tab =
-            button(
-                i == 0 ? "胶片型号" : "相纸与印相",
-                on ? AppStyle.INK : MUTED,
-                on ? AppStyle.SELECTED : BG);
-        tab.setTextSize(AppStyle.TYPE_LABEL);
-        tab.setPadding(0, 0, 0, 0);
-        tab.setMinHeight(0);
-        tab.setSelected(on);
-        if (on) {
-          tab.setBackground(
-              new android.graphics.drawable.RippleDrawable(
-                  ColorStateList.valueOf(AppStyle.RIPPLE),
-                  AppStyle.selectedShape(this, AppStyle.R_SMALL),
-                  AppStyle.shape(this, Color.WHITE, AppStyle.R_SMALL, false)));
-          int dotSize = dp(5);
-          GradientDrawable dot = new GradientDrawable();
-          dot.setShape(GradientDrawable.OVAL);
-          dot.setColor(GOLD);
-          dot.setBounds(0, 0, dotSize, dotSize);
-          android.text.SpannableStringBuilder label =
-              new android.text.SpannableStringBuilder("  " + tab.getText());
-          label.setSpan(
-              new android.text.style.ImageSpan(
-                  dot, android.text.style.DynamicDrawableSpan.ALIGN_CENTER),
-              0,
-              1,
-              android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-          tab.setText(label);
-        }
-        AppStyle.setTypeface(
-            tab, on ? AppStyle.FONT_SEMIBOLD : AppStyle.FONT_MEDIUM);
-        tab.setOnClickListener(
-            v -> {
-              selectedTab = mode;
-              buildPanel();
-            });
-        modes.addView(tab, new LinearLayout.LayoutParams(0, -1, 1));
+      SlidingTabBar modes =
+          new SlidingTabBar(this, SlidingTabBar.Variant.SEGMENT).setShowActiveDot(true);
+      modes.setItems(
+          new String[] {"胶片型号", "相纸与印相"},
+          selectedTab,
+          mode -> {
+            if (selectedTab == mode) return;
+            prevFilmModeIndex = selectedTab;
+            selectedTab = mode;
+            buildPanel();
+          });
+      for (int i = 0; i < modes.getTabCount(); i++) controls.add(modes.getTabView(i));
+      if (prevFilmModeIndex >= 0 && prevFilmModeIndex != selectedTab) {
+        modes.animateFrom(prevFilmModeIndex, selectedTab);
+        prevFilmModeIndex = -1;
       }
       add(editor, modes, -1, 38);
       gap(editor, 12);
@@ -2894,57 +2977,39 @@ public final class MainActivity extends Activity {
       categoryScroll.setTag("editor.film.categories");
       AppStyle.hideScrollBars(categoryScroll);
       categoryScroll.setClipToPadding(false);
-      LinearLayout categoryRow = horizontal();
-      categoryRow.setPadding(0, 0, dp(4), 0);
       String[] categories = {"全部", "收藏", "彩色负片", "电影胶片", "反转片", "黑白"};
-      TextView selectedChip = null;
+      int selectedCatIndex = 0;
       for (int i = 0; i < categories.length; i++) {
-        String category = categories[i];
-        boolean picked = category.equals(filmCategory);
-        TextView chip =
-            button(
-                category,
-                picked ? GOLD : MUTED,
-                picked ? AppStyle.ACCENT_SOFT : Color.TRANSPARENT);
-        chip.setTextSize(AppStyle.TYPE_MICRO);
-        chip.setPadding(dp(11), dp(6), dp(11), dp(6));
-        chip.setMinWidth(0);
-        chip.setMinHeight(dp(30));
-        chip.setSingleLine(true);
-        chip.setMaxLines(1);
-        chip.setEllipsize(null);
-        chip.setSelected(picked);
-        GradientDrawable chipBg =
-            AppStyle.shape(
-                this,
-                picked ? AppStyle.ACCENT_SOFT : Color.TRANSPARENT,
-                AppStyle.R_SMALL,
-                false);
-        if (picked) chipBg.setStroke(Math.max(1, dp(.85f)), GOLD);
-        chip.setBackground(
-            new android.graphics.drawable.RippleDrawable(
-                ColorStateList.valueOf(AppStyle.RIPPLE),
-                chipBg,
-                AppStyle.shape(this, Color.WHITE, AppStyle.R_SMALL, false)));
-        AppStyle.setTypeface(
-            chip, picked ? AppStyle.FONT_SEMIBOLD : AppStyle.FONT_MEDIUM);
-        chip.setOnClickListener(
-            v -> {
-              clearFavoriteMenu();
-              filmCategory = category;
-              pendingFilmScrollX = categoryScrollX.getOrDefault(category, 0);
-              buildPanel();
-            });
-        LinearLayout.LayoutParams chipLayout = new LinearLayout.LayoutParams(-2, -2);
-        if (i < categories.length - 1) chipLayout.rightMargin = dp(6);
-        categoryRow.addView(chip, chipLayout);
-        if (picked) selectedChip = chip;
+        if (categories[i].equals(filmCategory)) {
+          selectedCatIndex = i;
+          break;
+        }
+      }
+      final int currentCatIndex = selectedCatIndex;
+      SlidingTabBar categoryRow = new SlidingTabBar(this, SlidingTabBar.Variant.SCROLL_PILLS);
+      categoryRow.setItems(
+          categories,
+          currentCatIndex,
+          idx -> {
+            String category = categories[idx];
+            if (category.equals(filmCategory)) return;
+            clearFavoriteMenu();
+            prevFilmCategoryIndex = currentCatIndex;
+            filmCategory = category;
+            pendingFilmScrollX = categoryScrollX.getOrDefault(category, 0);
+            buildPanel();
+          });
+      if (prevFilmCategoryIndex >= 0 && prevFilmCategoryIndex != currentCatIndex) {
+        categoryRow.animateFrom(prevFilmCategoryIndex, currentCatIndex);
+        prevFilmCategoryIndex = -1;
+      } else {
+        prevFilmCategoryIndex = -1;
       }
       categoryScroll.addView(categoryRow, new FrameLayout.LayoutParams(-2, -2));
       categoryScroll.setOnScrollChangeListener((v, x, y, oldX, oldY) -> filmCategoryBarScrollX = x);
       add(editor, categoryScroll, -1, -2);
       gap(editor, 12);
-      final TextView keepSelectedChip = selectedChip;
+      final TextView keepSelectedChip = categoryRow.getTabView(currentCatIndex);
       categoryScroll.post(
           () -> {
             int viewport = categoryScroll.getWidth();
@@ -3083,10 +3148,16 @@ public final class MainActivity extends Activity {
                 "胶片 " + stock.name
                     + (selected ? "，已选" : "")
                     + (isFavoriteFilm(stock.id) ? "，已收藏" : ""));
+            AppMotion.attachCardPress(card, 0.965f);
+            if (selected && stock.id.equals(pulseFilmId)) {
+              pulseFilmId = null;
+              AppMotion.pulseCardSelected(frame);
+            }
             card.setOnClickListener(
                 v -> {
                   clearFavoriteMenu();
                   String keepCategory = filmCategory;
+                  pulseFilmId = stock.id;
                   set("film_stock", stock.id);
                   filmCategory = keepCategory;
                   scheduleRender();
@@ -3181,6 +3252,11 @@ public final class MainActivity extends Activity {
               "胶片 " + stock.name
                   + (selected ? "，已选" : "")
                   + (isFavoriteFilm(stock.id) ? "，已收藏" : ""));
+          AppMotion.attachCardPress(card, 0.965f);
+          if (selected && stock.id.equals(pulseFilmId)) {
+            pulseFilmId = null;
+            AppMotion.pulseCardSelected(frame);
+          }
           card.setOnClickListener(
               v -> {
                 clearFavoriteMenu();
@@ -3208,6 +3284,7 @@ public final class MainActivity extends Activity {
                 else if (index == last && index < total - 1) target = base + step;
 
                 String keepCategory = filmCategory;
+                pulseFilmId = stock.id;
                 set("film_stock", stock.id);
                 filmCategory = keepCategory;
                 categoryScrollX.put(keepCategory, target);
@@ -3300,6 +3377,7 @@ public final class MainActivity extends Activity {
       material.addView(names, new LinearLayout.LayoutParams(0, -2, 1));
       if (paperCount > 1) {
         material.setOnClickListener(v -> chooseStock(v, false));
+        AppMotion.attachCardPress(material, 0.975f);
         controls.add(material);
       }
       add(editor, material, -1, 78);
@@ -3654,108 +3732,120 @@ public final class MainActivity extends Activity {
   }
 
   private void buildGradePanel() {
-    LinearLayout groups = horizontal();
     String[] sections = {"基础", "曲线", "颜色分级", "颜色混合", "暗角"};
+    String[] labels = {"基础", "曲线", "颜色分级", "HSL", "暗角"};
+    int currentIdx = 0;
     for (int i = 0; i < sections.length; i++) {
-      String name = sections[i];
-      boolean picked = gradeSection.equals(name);
-      TextView tab =
-          button(
-              name.equals("颜色混合") ? "HSL" : name,
-              picked ? GOLD : MUTED,
-              picked ? AppStyle.ACCENT_SOFT : BG);
-      tab.setTextSize(AppStyle.TYPE_MICRO);
-      tab.setPadding(0, 0, 0, 0);
-      tab.setMinHeight(0);
-      tab.setSelected(picked);
-      if (picked) {
-        GradientDrawable gbg = AppStyle.shape(this, AppStyle.ACCENT_SOFT, AppStyle.R_SMALL, false);
-        gbg.setStroke(Math.max(1, dp(.85f)), GOLD);
-        tab.setBackground(
-            new android.graphics.drawable.RippleDrawable(
-                ColorStateList.valueOf(AppStyle.RIPPLE),
-                gbg,
-                AppStyle.shape(this, Color.WHITE, AppStyle.R_SMALL, false)));
+      if (gradeSection.equals(sections[i])) {
+        currentIdx = i;
+        break;
       }
-      AppStyle.setTypeface(
-          tab, picked ? AppStyle.FONT_SEMIBOLD : AppStyle.FONT_MEDIUM);
-      tab.setOnClickListener(
-          v -> {
-            gradeSection = name;
-            buildPanel();
-          });
-      LinearLayout.LayoutParams tabParams = new LinearLayout.LayoutParams(0, dp(30), 1);
-      if (i > 0) tabParams.leftMargin = dp(4);
-      groups.addView(tab, tabParams);
+    }
+    final int activeIdx = currentIdx;
+    SlidingTabBar groups = new SlidingTabBar(this, SlidingTabBar.Variant.ACCENT_PILLS);
+    groups.setItems(
+        labels,
+        activeIdx,
+        idx -> {
+          if (gradeSection.equals(sections[idx])) return;
+          prevGradeSectionIndex = activeIdx;
+          gradeSection = sections[idx];
+          buildPanel();
+        });
+    for (int i = 0; i < groups.getTabCount(); i++) controls.add(groups.getTabView(i));
+    int slideDir = 0;
+    if (prevGradeSectionIndex >= 0 && prevGradeSectionIndex != activeIdx) {
+      groups.animateFrom(prevGradeSectionIndex, activeIdx);
+      slideDir = activeIdx > prevGradeSectionIndex ? 1 : -1;
+      prevGradeSectionIndex = -1;
     }
     add(editor, groups, -1, 30);
     gap(editor, gradeSection.equals("曲线") ? 12 : 16);
-    if (gradeSection.equals("基础")) {
-      slider("grade_temperature", "色温", -100, 100, 1, "");
-      slider("grade_tint", "色调", -100, 100, 1, "");
-      slider("grade_exposure", "曝光", -5, 5, .05, " EV");
-      slider("grade_contrast", "对比度", -50, 50, 1, "");
-      slider("grade_brightness", "亮度", -50, 50, 1, "");
-      slider("grade_shadows", "阴影", -100, 100, 1, "");
-      slider("grade_highlights", "高光", -100, 100, 1, "");
-      slider("grade_black", "黑点", 0, 50, 1, " %");
-      slider("grade_white", "白点", 0, 50, 1, " %");
-      slider("grade_saturation", "饱和度", -100, 100, 1, "");
-    } else if (gradeSection.equals("曲线")) {
-      buildCurveSection();
-    } else if (gradeSection.equals("颜色分级")) {
-      String[] ids = {"master", "shadows", "midtones", "highlights"},
-          names = {"全局", "阴影", "中间调", "高光"};
-      int selected = Math.max(0, Arrays.asList(ids).indexOf(balanceZone));
-      TextView zone = button("区域   " + names[selected] + "", INK, AppStyle.CONTROL);
-      add(editor, zone, -1, 38);
-      zone.setOnClickListener(
-          v ->
-              PickerDialogs.choose(
-                  this,
-                  v,
-                  "颜色分级区域",
-                  names,
-                  selected,
-                  PickerDialogs.Style.PLAIN,
-                  PickerDialogs.LegacyList.OPTIONS,
-                  n -> {
-                    balanceZone = ids[n];
-                    buildPanel();
-                  }));
-      gap(editor, 14);
-      String key = "balance_" + balanceZone;
-      slider(key + "_hue", "色相", 0, 360, 1, " °");
-      slider(key + "_saturation", "饱和度", 0, 100, 1, "");
-      slider(key + "_luminance", "明亮度", -100, 100, 1, "");
-    } else if (gradeSection.equals("颜色混合")) {
-      String[] ids = {"red", "orange", "yellow", "green", "cyan", "blue", "purple", "magenta"},
-          names = {"红", "橙", "黄", "绿", "青", "蓝", "紫", "洋红"};
-      int selected = Math.max(0, Arrays.asList(ids).indexOf(hslBand));
-      TextView band = button("色彩   " + names[selected] + "", INK, AppStyle.CONTROL);
-      add(editor, band, -1, 38);
-      band.setOnClickListener(
-          v ->
-              PickerDialogs.choose(
-                  this,
-                  v,
-                  "颜色混合（HSL）",
-                  names,
-                  selected,
-                  PickerDialogs.Style.HSL,
-                  PickerDialogs.LegacyList.OPTIONS,
-                  n -> {
-                    hslBand = ids[n];
-                    buildPanel();
-                  }));
-      gap(editor, 14);
-      String key = "hsl_" + hslBand;
-      slider(key + "_hue", "色相", -100, 100, 1, "");
-      slider(key + "_saturation", "饱和度", -100, 100, 1, "");
-      slider(key + "_luminance", "明亮度", -100, 100, 1, "");
-    } else {
-      slider("grade_vignette", "暗角", -100, 100, 1, "");
-      slider("grade_vignette_midpoint", "暗角范围", 0, 100, 1, "");
+    LinearLayout gradeContent = vertical();
+    editor.addView(gradeContent, new LinearLayout.LayoutParams(-1, -2));
+    LinearLayout savedEditor = editor;
+    editor = gradeContent;
+    try {
+      if (gradeSection.equals("基础")) {
+        slider("grade_temperature", "色温", -100, 100, 1, "");
+        slider("grade_tint", "色调", -100, 100, 1, "");
+        slider("grade_exposure", "曝光", -5, 5, .05, " EV");
+        slider("grade_contrast", "对比度", -50, 50, 1, "");
+        slider("grade_brightness", "亮度", -50, 50, 1, "");
+        slider("grade_shadows", "阴影", -100, 100, 1, "");
+        slider("grade_highlights", "高光", -100, 100, 1, "");
+        slider("grade_black", "黑点", 0, 50, 1, " %");
+        slider("grade_white", "白点", 0, 50, 1, " %");
+        slider("grade_saturation", "饱和度", -100, 100, 1, "");
+      } else if (gradeSection.equals("曲线")) {
+        buildCurveSection();
+      } else if (gradeSection.equals("颜色分级")) {
+        String[] ids = {"master", "shadows", "midtones", "highlights"},
+            names = {"全局", "阴影", "中间调", "高光"};
+        int selected = Math.max(0, Arrays.asList(ids).indexOf(balanceZone));
+        TextView zone = button("区域   " + names[selected] + "", INK, AppStyle.CONTROL);
+        add(editor, zone, -1, 38);
+        zone.setOnClickListener(
+            v ->
+                PickerDialogs.choose(
+                    this,
+                    v,
+                    "颜色分级区域",
+                    names,
+                    selected,
+                    PickerDialogs.Style.PLAIN,
+                    PickerDialogs.LegacyList.OPTIONS,
+                    n -> {
+                      balanceZone = ids[n];
+                      buildPanel();
+                    }));
+        gap(editor, 14);
+        String key = "balance_" + balanceZone;
+        slider(key + "_hue", "色相", 0, 360, 1, " °");
+        slider(key + "_saturation", "饱和度", 0, 100, 1, "");
+        slider(key + "_luminance", "明亮度", -100, 100, 1, "");
+      } else if (gradeSection.equals("颜色混合")) {
+        String[] ids = {"red", "orange", "yellow", "green", "cyan", "blue", "purple", "magenta"},
+            names = {"红", "橙", "黄", "绿", "青", "蓝", "紫", "洋红"};
+        int selected = Math.max(0, Arrays.asList(ids).indexOf(hslBand));
+        TextView band = button("色彩   " + names[selected] + "", INK, AppStyle.CONTROL);
+        add(editor, band, -1, 38);
+        band.setOnClickListener(
+            v ->
+                PickerDialogs.choose(
+                    this,
+                    v,
+                    "颜色混合（HSL）",
+                    names,
+                    selected,
+                    PickerDialogs.Style.HSL,
+                    PickerDialogs.LegacyList.OPTIONS,
+                    n -> {
+                      hslBand = ids[n];
+                      buildPanel();
+                    }));
+        gap(editor, 14);
+        String key = "hsl_" + hslBand;
+        slider(key + "_hue", "色相", -100, 100, 1, "");
+        slider(key + "_saturation", "饱和度", -100, 100, 1, "");
+        slider(key + "_luminance", "明亮度", -100, 100, 1, "");
+      } else {
+        slider("grade_vignette", "暗角", -100, 100, 1, "");
+        slider("grade_vignette_midpoint", "暗角范围", 0, 100, 1, "");
+      }
+    } finally {
+      editor = savedEditor;
+    }
+    if (slideDir != 0 && AppMotion.enabled()) {
+      gradeContent.setAlpha(0f);
+      gradeContent.setTranslationX(slideDir * dp(8));
+      gradeContent
+          .animate()
+          .alpha(1f)
+          .translationX(0f)
+          .setDuration(AppMotion.CONTENT_SWAP_MS)
+          .setInterpolator(AppMotion.PRECISION_OUT)
+          .start();
     }
   }
 
@@ -3800,60 +3890,43 @@ public final class MainActivity extends Activity {
     String[] labels = {"RGB", "亮度", "红", "绿", "蓝"};
     String[] descriptions = {"RGB 总曲线", "亮度曲线", "红通道曲线", "绿通道曲线", "蓝通道曲线"};
     float[] weights = {1.15f, 1.15f, 0.9f, 0.9f, 0.9f};
+    int selectedIdx = 0;
+    int[] accents = new int[ids.length];
+    int[] badgeDots = new int[ids.length];
+    for (int i = 0; i < ids.length; i++) {
+      if (curveChannel.equals(ids[i])) selectedIdx = i;
+      accents[i] = curveChipAccent(ids[i]);
+      badgeDots[i] = isCurveChannelIdentity(ids[i]) ? 0 : curveChannelColor(ids[i]);
+    }
+    final int currentChannelIdx = selectedIdx;
 
     LinearLayout channelRow = horizontal();
-    LinearLayout chips = horizontal();
-    for (int i = 0; i < ids.length; i++) {
-      final String id = ids[i];
-      boolean picked = curveChannel.equals(id);
-      int accent = curveChipAccent(id);
-      TextView chip = button(labels[i], picked ? accent : MUTED, BG);
-      chip.setTextSize(AppStyle.TYPE_MICRO);
-      chip.setPadding(0, 0, 0, 0);
-      chip.setMinHeight(0);
-      chip.setSelected(picked);
-      chip.setContentDescription(descriptions[i]);
-      chip.setAutoSizeTextTypeUniformWithConfiguration(
-          9, 11, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
-      if (picked) {
-        int softFill =
-            accent == GOLD
-                ? AppStyle.ACCENT_SOFT
-                : AppStyle.withAlpha(accent, AppStyle.isLight() ? 0.11f : 0.16f);
-        GradientDrawable bg = AppStyle.shape(this, softFill, AppStyle.R_SMALL, false);
-        bg.setStroke(Math.max(1, dp(.85f)), accent);
-        chip.setBackground(
-            new android.graphics.drawable.RippleDrawable(
-                ColorStateList.valueOf(AppStyle.RIPPLE),
-                bg,
-                AppStyle.shape(this, Color.WHITE, AppStyle.R_SMALL, false)));
-      } else if (!isCurveChannelIdentity(id)) {
-        int dotSize = dp(4);
-        GradientDrawable dot = new GradientDrawable();
-        dot.setShape(GradientDrawable.OVAL);
-        dot.setColor(curveChannelColor(id));
-        dot.setBounds(0, 0, dotSize, dotSize);
-        android.text.SpannableStringBuilder sb =
-            new android.text.SpannableStringBuilder("  " + labels[i]);
-        sb.setSpan(
-            new android.text.style.ImageSpan(
-                dot, android.text.style.DynamicDrawableSpan.ALIGN_CENTER),
-            0,
-            1,
-            android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        chip.setText(sb);
-      }
-      AppStyle.setTypeface(chip, picked ? AppStyle.FONT_SEMIBOLD : AppStyle.FONT_MEDIUM);
-      chip.setOnClickListener(
-          v -> {
-            if (!curveChannel.equals(id)) {
-              curveChannel = id;
-              buildPanel();
-            }
-          });
-      LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(30), weights[i]);
-      if (i > 0) lp.leftMargin = dp(4);
-      chips.addView(chip, lp);
+    SlidingTabBar chips =
+        new SlidingTabBar(this, SlidingTabBar.Variant.ACCENT_PILLS)
+            .setItemWeights(weights)
+            .setAutoSizeRangeSp(9, 11)
+            .setItemAccents(accents)
+            .setItemBadgeDots(badgeDots);
+    chips.setItems(
+        labels,
+        currentChannelIdx,
+        idx -> {
+          String id = ids[idx];
+          if (!curveChannel.equals(id)) {
+            prevCurveChannelIndex = currentChannelIdx;
+            animateCurveChannelSwap = true;
+            curveChannel = id;
+            buildPanel();
+          }
+        });
+    for (int i = 0; i < descriptions.length; i++) {
+      chips.setItemContentDescription(i, descriptions[i]);
+    }
+    if (prevCurveChannelIndex >= 0 && prevCurveChannelIndex != currentChannelIdx) {
+      chips.animateFrom(prevCurveChannelIndex, currentChannelIdx);
+      prevCurveChannelIndex = -1;
+    } else {
+      prevCurveChannelIndex = -1;
     }
     channelRow.addView(chips, new LinearLayout.LayoutParams(0, dp(30), 1));
 
@@ -3916,6 +3989,18 @@ public final class MainActivity extends Activity {
               scheduleRender();
             });
     add(editor, holder[0], -1, curveChartHeight());
+    if (animateCurveChannelSwap) {
+      animateCurveChannelSwap = false;
+      if (AppMotion.enabled()) {
+        holder[0].setAlpha(0.25f);
+        holder[0]
+            .animate()
+            .alpha(1f)
+            .setDuration(AppMotion.CONTENT_SWAP_MS)
+            .setInterpolator(AppMotion.PRECISION_OUT)
+            .start();
+      }
+    }
     controls.add(holder[0]);
     gap(editor, 14);
 
@@ -3947,6 +4032,7 @@ public final class MainActivity extends Activity {
       bar.setMax(span);
       bar.setDetentProgress(zeroProgress);
       bar.setContentDescription(sliderLabels[i]);
+      attachSliderValueHighlight(bar, valView);
       zoneBars[i] = bar;
       zoneValues[i] = valView;
       controls.add(bar);
@@ -3959,8 +4045,18 @@ public final class MainActivity extends Activity {
           () -> {
             if (exporting || activeImport != null || destroyed) return;
             if (holder[0].readAnchorSlider(anchorX) == 0) return;
-            holder[0].applyAnchorSlider(anchorX, 0);
-            syncSlidersFromCurve.run();
+            holder[0].applyAnchorSlider(anchorX, 0, true);
+            syncing[0] = true;
+            for (int j = 0; j < 3; j++) {
+              if (zoneBars[j] == null || zoneValues[j] == null) continue;
+              int v = holder[0].readAnchorSlider(anchors[j]);
+              zoneBars[j].setProgressAnimated(v - CurveMath.SLIDER_MIN, AppMotion.SLIDER_RESET_MS);
+              String formatted = CurveMath.formatSliderValue(v);
+              zoneValues[j].setText(formatted);
+              if (Build.VERSION.SDK_INT >= 30) zoneBars[j].setStateDescription(formatted);
+            }
+            syncing[0] = false;
+            refreshReset.run();
             set(key, holder[0].value());
             if (Haptics.enabled) {
               bar.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK);
@@ -4024,9 +4120,18 @@ public final class MainActivity extends Activity {
     clear.setOnClickListener(
         v -> {
           if (exporting || activeImport != null || destroyed || holder[0].isIdentity()) return;
-          holder[0].resetToIdentity();
+          holder[0].resetToIdentity(true);
           set(key, holder[0].value());
-          syncSlidersFromCurve.run();
+          syncing[0] = true;
+          for (int j = 0; j < 3; j++) {
+            if (zoneBars[j] == null || zoneValues[j] == null) continue;
+            zoneBars[j].setProgressAnimated(zeroProgress, AppMotion.SLIDER_RESET_MS);
+            String formatted = CurveMath.formatSliderValue(0);
+            zoneValues[j].setText(formatted);
+            if (Build.VERSION.SDK_INT >= 30) zoneBars[j].setStateDescription(formatted);
+          }
+          syncing[0] = false;
+          refreshReset.run();
           if (Haptics.enabled) {
             clear.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK);
           }
@@ -4490,6 +4595,7 @@ public final class MainActivity extends Activity {
         v -> {
           if (onPick != null) onPick.run();
         });
+    AppMotion.attachCardPress(tile, 0.965f);
     controls.add(tile);
     edgeSlots.add(new EdgeSlot(style, tile, tray, sample, label));
     return tile;
@@ -5416,12 +5522,14 @@ public final class MainActivity extends Activity {
     values.put(key, value);
     value.setText(number(key, settings.optDouble(key, defaultValue), suffix));
     if (Build.VERSION.SDK_INT >= 30) bar.setStateDescription(value.getText());
+    attachSliderValueHighlight(bar, value);
     bar.setOnResetListener(
         () -> {
           if (exporting || activeImport != null || destroyed
               || Math.abs(settings.optDouble(key, defaultValue) - defaultValue) < .00001) return;
           set(key, defaultValue);
-          bar.setProgress((int) Math.round((defaultValue - min) / step));
+          bar.setProgressAnimated(
+              (int) Math.round((defaultValue - min) / step), AppMotion.SLIDER_RESET_MS);
           refreshSliderValue(key, defaultValue, suffix, bar, value);
           if (Haptics.enabled) {
             bar.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK);
@@ -5468,6 +5576,44 @@ public final class MainActivity extends Activity {
               }
             }
           }
+        });
+  }
+
+  private void attachSliderValueHighlight(AdjustmentSeekBar bar, TextView value) {
+    final ValueAnimator[] valueHighlight = new ValueAnimator[1];
+    final float[] valueActive = new float[] {0f};
+    final android.animation.ArgbEvaluator valueColorEval = new android.animation.ArgbEvaluator();
+    bar.setOnActiveChangeListener(
+        active -> {
+          if (valueHighlight[0] != null) {
+            valueHighlight[0].cancel();
+            valueHighlight[0] = null;
+          }
+          float target = active ? 1f : 0f;
+          value.setPivotX(value.getWidth());
+          value.setPivotY(value.getHeight() * 0.5f);
+          if (!AppMotion.enabled()) {
+            valueActive[0] = target;
+            value.setTextColor(active ? GOLD : AppStyle.VALUE);
+            float s = 1f + 0.08f * target;
+            value.setScaleX(s);
+            value.setScaleY(s);
+            return;
+          }
+          ValueAnimator anim = ValueAnimator.ofFloat(valueActive[0], target);
+          anim.setDuration(AppMotion.SLIDER_ACTIVE_MS);
+          anim.setInterpolator(AppMotion.PRECISION_OUT);
+          anim.addUpdateListener(
+              a -> {
+                float t = (float) a.getAnimatedValue();
+                valueActive[0] = t;
+                value.setTextColor((int) valueColorEval.evaluate(t, AppStyle.VALUE, GOLD));
+                float s = 1f + 0.08f * t;
+                value.setScaleX(s);
+                value.setScaleY(s);
+              });
+          valueHighlight[0] = anim;
+          anim.start();
         });
   }
 
@@ -7687,7 +7833,7 @@ public final class MainActivity extends Activity {
     ++editRevision;
     ++frameLoadTicket;
     if (pending != null) main.removeCallbacks(pending);
-    showEditor();
+    showEditor(true);
     for (View v : controls) v.setEnabled(false);
     exportButton.setText("取消导入");
     exportButton.setEnabled(true);
@@ -8586,6 +8732,7 @@ public final class MainActivity extends Activity {
               else if (batchPasteMode) toggleBatchSelection(frame);
               else editFrameFromHome(frame);
             });
+        AppMotion.attachCardPress(photoBox, card, 0.975f);
         photoBox.setOnLongClickListener(
             v -> {
               if (selectionActive()) return true;
@@ -9479,7 +9626,7 @@ public final class MainActivity extends Activity {
         buildPanel();
         editorNeedsSync = false;
       }
-      showEditor();
+      showEditor(true);
       if (initialSettings != null) {
         try {
           settings = new JSONObject(initialSettings);
@@ -9509,7 +9656,14 @@ public final class MainActivity extends Activity {
     int loadTicket = ++frameLoadTicket;
     editorSourceLoading = true;
     LoadedPhoto prepared = takeImportedEditorPreview(frame);
-    showEditor();
+    if (photo != null) {
+      Bitmap entryPlaceholder =
+          homeImages != null ? homeImages.cachedBitmapFor(frame.id, new File(frame.path)) : null;
+      photo.images(entryPlaceholder, null);
+      setPreviewAnalysis(null);
+      if (!preserveView) photo.resetZoom();
+    }
+    showEditor(true);
     if (editorStrip != null) editorStrip.setActive(frame.id, true);
     setStatus("读取照片与编辑记录…", true);
     exportButton.setEnabled(false);
@@ -9700,19 +9854,14 @@ public final class MainActivity extends Activity {
             });
     cropPage = page;
     screens.addView(page, new FrameLayout.LayoutParams(-1, -1));
-    page.setAlpha(0f);
-    page.animate().alpha(1f).setDuration(150).start();
+    page.animateEnter();
   }
 
   private void closeCropPage() {
     CropPage page = cropPage;
     if (page == null) return;
     cropPage = null;
-    page.animate()
-        .alpha(0f)
-        .setDuration(120)
-        .withEndAction(() -> screens.removeView(page))
-        .start();
+    page.animateExit(() -> screens.removeView(page));
   }
 
   /** 只有本次进入编辑页产生过改动时才显示重置；出现时轻微淡入，避免硬切。 */

@@ -47,6 +47,7 @@ final class GallerySheet extends Dialog {
   private boolean closed, loading, albumPanelOpen, fullScan, rawOnly;
   private String albumId = "", loadError = "";
   private LinearLayout root;
+  private FloatingSheetHost sheetHost;
   private GridView grid;
   private ListView albumList;
   private FrameLayout photosPanel, albumPanel;
@@ -384,30 +385,19 @@ final class GallerySheet extends Dialog {
     confirmParams.leftMargin = dp(12);
     footer.addView(confirmButton, confirmParams);
     root.addView(footer);
-    setContentView(root);
+    sheetHost = FloatingSheetHost.wrap(this, root, false, super::dismiss);
+    sheetHost.setDragEnabled(false);
+    setContentView(sheetHost);
   }
 
   public void show() {
     Window window = getWindow();
-    // Keep the window itself opaque as well as the root. Some OPPO window managers
-    // composite a transparent dialog background even when the content View is opaque.
-    window.setBackgroundDrawable(
-        AppStyle.shape(getContext(), AppStyle.SURFACE, AppStyle.R_LARGE, true));
-    window.setGravity(Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-    window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
-    WindowManager.LayoutParams attributes = window.getAttributes();
-    attributes.dimAmount = AppStyle.DIM_AMOUNT;
-    attributes.y = dp(FoldableUi.FLOATING_SHEET_MARGIN_DP);
-    attributes.alpha = 1f;
-    window.setAttributes(attributes);
-    // Some OEMs still apply their dialog alpha transition even when a custom
-    // windowEnterAnimation is supplied. Disable the window animation and slide only the
-    // opaque content, so no frame can show the Activity through the sheet.
-    window.setWindowAnimations(0);
+    if (window != null) window.setWindowAnimations(0);
+    super.show();
+    sheetHost.configureWindow(getWindow());
     resize();
     root.setAlpha(1f);
-    root.setTranslationY(0);
-    super.show();
+    sheetHost.animateEnter();
     // Reassert alpha after attach and during the first frames. OPPO can write its own
     // transition alpha after the dialog is already added.
     enforceOpaque.run();
@@ -427,17 +417,9 @@ final class GallerySheet extends Dialog {
 
   @Override
   public void dismiss() {
-    if (!closed) {
-      Window window = getWindow();
-      window.setWindowAnimations(0);
-      WindowManager.LayoutParams attributes = window.getAttributes();
-      attributes.alpha = 1f;
-      window.setAttributes(attributes);
-      if (root != null) {
-        root.animate().cancel();
-        root.setAlpha(1f);
-        root.setTranslationY(0);
-      }
+    if (!closed && sheetHost != null) {
+      sheetHost.dismissAnimated();
+      return;
     }
     super.dismiss();
   }
@@ -462,7 +444,7 @@ final class GallerySheet extends Dialog {
       updateGridContentDescription(cols);
     }
     int expandedHeight = Math.max(dp(250), Math.round(available * .84f));
-    getWindow().setLayout(sheetWidth, expandedHeight);
+    if (sheetHost != null) sheetHost.setCardSize(sheetWidth, expandedHeight);
   }
 
   private void updateGridContentDescription(int cols) {
@@ -915,6 +897,7 @@ final class GallerySheet extends Dialog {
     for (CancellationSignal signal : thumbnailSignals) signal.cancel();
     thumbnailSignals.clear();
     albumArrow.animate().cancel();
+    if (sheetHost != null) sheetHost.cancelAnimations();
     if (root != null) root.animate().cancel();
     activity.getWindow().getDecorView().removeOnLayoutChangeListener(windowSizeChanged);
     metadata.shutdownNow();

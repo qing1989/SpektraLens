@@ -17,7 +17,6 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowManager;
-import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.animation.LinearInterpolator;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -51,10 +50,12 @@ final class ExportSheet extends Dialog {
   private final View.OnLayoutChangeListener windowChanged =
       (view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
         if (!closed && (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop))
-          resize();
+          resize(false);
       };
   private LinearLayout root, header, qualityPanel, idleFooter, progressFooter;
   private LinearLayout content;
+  private FloatingSheetHost sheetHost;
+  private SlidingTabBar formatBar, qualityBar;
   private TextView dimensionsText;
   private TextView lossless, description, size, sizeNote, share, cancelButton, progressLabel;
   private TextView progressMeta;
@@ -117,7 +118,7 @@ final class ExportSheet extends Dialog {
 
   private void build(String dimensions) {
     root = column();
-    root.setPadding(dp(18), dp(16), dp(18), dp(18));
+    root.setPadding(dp(18), dp(20), dp(18), dp(18));
     root.setBackground(AppStyle.shape(getContext(), AppStyle.SURFACE, AppStyle.R_LARGE, true));
     root.setClipToOutline(true);
 
@@ -183,44 +184,59 @@ final class ExportSheet extends Dialog {
     content.addView(heading("文件格式"));
     gap(content, 10);
     String[] formats = {"JPEG\n8 位", "PNG\n16 位", "TIFF\n16 位"};
-    LinearLayout formatRail = rail(content);
+    formatBar =
+        new SlidingTabBar(getContext(), SlidingTabBar.Variant.EXPORT_RAIL)
+            .setRadioSemantics(true)
+            .setAdaptiveVertical(true);
+    formatBar.setItems(
+        formats,
+        format,
+        selected -> {
+          if (format == selected) return;
+          boolean wasJpeg = format == ExportOptions.JPEG;
+          format = selected;
+          formatBar.select(selected, true);
+          boolean nowJpeg = format == ExportOptions.JPEG;
+          refresh(wasJpeg != nowJpeg);
+          resize(true);
+        });
     for (int index = 0; index < formats.length; index++) {
-      int selected = index;
-      TextView button =
-          action(formats[index], "export.format." + index, AppStyle.MUTED, Color.TRANSPARENT,
-              () -> {
-                format = selected;
-                refresh();
-                resize();
-              });
-      button.setSingleLine(false);
-      button.setGravity(Gravity.CENTER);
-      button.setContentDescription(formats[index].replace('\n', ' '));
-      formatButtons[index] = button;
-      choice(formatRail, button);
+      formatBar.setItemTag(index, "export.format." + index);
+      formatButtons[index] = formatBar.getTabView(index);
     }
-    adaptiveChoices(formatRail, formatButtons);
+    content.addView(formatBar, new LinearLayout.LayoutParams(-1, -2));
     gap(content, 20);
 
     qualityPanel = column();
     qualityPanel.setTag("export.quality");
     qualityPanel.addView(heading("JPEG 画质"));
     gap(qualityPanel, 10);
-    LinearLayout qualityRail = rail(qualityPanel);
+    String[] qualityLabels = new String[qualities.length];
+    int initialQualityIdx = 1;
     for (int index = 0; index < qualities.length; index++) {
-      int selected = qualities[index];
-      TextView button =
-          action(ExportOptions.qualityLabel(selected), "export.quality." + selected,
-              AppStyle.MUTED, Color.TRANSPARENT,
-              () -> {
-                quality = selected;
-                refresh();
-              });
-      button.setTextSize(AppStyle.TYPE_BODY);
-      qualityButtons[index] = button;
-      choice(qualityRail, button);
+      qualityLabels[index] = ExportOptions.qualityLabel(qualities[index]);
+      if (qualities[index] == quality) initialQualityIdx = index;
     }
-    adaptiveChoices(qualityRail, qualityButtons);
+    qualityBar =
+        new SlidingTabBar(getContext(), SlidingTabBar.Variant.EXPORT_RAIL)
+            .setRadioSemantics(true)
+            .setAdaptiveVertical(true)
+            .setTabTextSizeSp(AppStyle.TYPE_BODY);
+    qualityBar.setItems(
+        qualityLabels,
+        initialQualityIdx,
+        index -> {
+          int selected = qualities[index];
+          if (quality == selected) return;
+          quality = selected;
+          qualityBar.select(index, true);
+          refresh(false);
+        });
+    for (int index = 0; index < qualities.length; index++) {
+      qualityBar.setItemTag(index, "export.quality." + qualities[index]);
+      qualityButtons[index] = qualityBar.getTabView(index);
+    }
+    qualityPanel.addView(qualityBar, new LinearLayout.LayoutParams(-1, -2));
     gap(qualityPanel, 10);
     description = text("", AppStyle.TYPE_BODY, AppStyle.MUTED);
     qualityPanel.addView(description);
@@ -270,16 +286,9 @@ final class ExportSheet extends Dialog {
     idleFooter.addView(share, new LinearLayout.LayoutParams(-1, -2));
     root.addView(idleFooter);
 
-    setContentView(root);
-    refresh();
-  }
-
-  private LinearLayout rail(LinearLayout parent) {
-    LinearLayout rail = new LinearLayout(getContext());
-    rail.setPadding(dp(4), dp(4), dp(4), dp(4));
-    AppStyle.surface(rail, AppStyle.CONTROL, AppStyle.R_MEDIUM, true);
-    parent.addView(rail, new LinearLayout.LayoutParams(-1, -2));
-    return rail;
+    sheetHost = FloatingSheetHost.wrap(this, root, true, super::dismiss);
+    setContentView(sheetHost);
+    refresh(false);
   }
 
   private TextView heading(String value) {
@@ -288,50 +297,37 @@ final class ExportSheet extends Dialog {
     return view;
   }
 
-  private void choice(LinearLayout rail, TextView button) {
-    // These nested segments are rounded rectangles in the mock, unlike the standalone CTAs.
-    AppStyle.action(button, AppStyle.MUTED, Color.TRANSPARENT, AppStyle.R_MEDIUM);
-    button.setAccessibilityDelegate(
-        new View.AccessibilityDelegate() {
-          public void onInitializeAccessibilityNodeInfo(View host, AccessibilityNodeInfo info) {
-            super.onInitializeAccessibilityNodeInfo(host, info);
-            info.setClassName("android.widget.RadioButton");
-            info.setCheckable(true);
-            info.setChecked(host.isSelected());
-          }
-        });
-    rail.addView(button, new LinearLayout.LayoutParams(0, -2, 1));
-  }
-
-  private void adaptiveChoices(LinearLayout rail, TextView[] buttons) {
-    rail.addOnLayoutChangeListener(
-        (view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
-          float widest = 0;
-          for (TextView button : buttons)
-            for (String line : button.getText().toString().split("\n"))
-              widest = Math.max(widest, button.getPaint().measureText(line) + dp(24));
-          int available = right - left - rail.getPaddingLeft() - rail.getPaddingRight();
-          int orientation =
-              widest * buttons.length > available ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL;
-          if (available <= 0 || rail.getOrientation() == orientation) return;
-          rail.setOrientation(orientation);
-          for (TextView button : buttons)
-            button.setLayoutParams(
-                orientation == LinearLayout.HORIZONTAL
-                    ? new LinearLayout.LayoutParams(0, -2, 1)
-                    : new LinearLayout.LayoutParams(-1, -2));
-        });
-  }
-
   private void refresh() {
-    for (int index = 0; index < formatButtons.length; index++)
-      selected(formatButtons[index], index == format);
-    for (int index = 0; index < qualityButtons.length; index++)
-      selected(qualityButtons[index], qualities[index] == quality);
+    refresh(false);
+  }
+
+  private void refresh(boolean animateSwap) {
+    if (formatBar != null) formatBar.select(format, animateSwap);
+    if (qualityBar != null) {
+      for (int index = 0; index < qualities.length; index++) {
+        if (qualities[index] == quality) {
+          qualityBar.select(index, false);
+          break;
+        }
+      }
+    }
     boolean jpeg = format == ExportOptions.JPEG;
     qualityPanel.setVisibility(jpeg ? View.VISIBLE : View.GONE);
     lossless.setVisibility(jpeg ? View.GONE : View.VISIBLE);
     share.setVisibility(jpeg ? View.VISIBLE : View.GONE);
+    if (animateSwap && AppMotion.enabled()) {
+      View incoming = jpeg ? qualityPanel : lossless;
+      incoming.animate().cancel();
+      incoming.setAlpha(0f);
+      incoming.setTranslationY(dp(6));
+      incoming
+          .animate()
+          .alpha(1f)
+          .translationY(0f)
+          .setDuration(AppMotion.CONTENT_SWAP_MS)
+          .setInterpolator(AppMotion.PRECISION_OUT)
+          .start();
+    }
     description.setText(ExportOptions.qualityDescription(quality));
     long[] range = null;
     String note;
@@ -363,47 +359,6 @@ final class ExportSheet extends Dialog {
       return String.format(Locale.CHINA, "约 %.1f %s", (low + high) / 2.0 / unit, suffix);
     return String.format(
         Locale.CHINA, "约 %.1f–%.1f %s", low / (double) unit, high / (double) unit, suffix);
-  }
-
-  private void selected(TextView button, boolean selected) {
-    button.setSelected(selected);
-    if (selected) {
-      android.graphics.drawable.GradientDrawable bg =
-          AppStyle.shape(getContext(), AppStyle.SELECTED, AppStyle.R_SMALL, false);
-      bg.setStroke(Math.max(1, dp(.95f)), AppStyle.GOLD);
-      button.setBackground(
-          new android.graphics.drawable.RippleDrawable(
-              android.content.res.ColorStateList.valueOf(AppStyle.RIPPLE),
-              bg,
-              AppStyle.shape(getContext(), Color.WHITE, AppStyle.R_SMALL, false)));
-      button.setTextColor(AppStyle.INK);
-    } else {
-      AppStyle.action(button, AppStyle.MUTED, Color.TRANSPARENT, AppStyle.R_SMALL);
-    }
-    AppStyle.setTypeface(
-        button, selected ? AppStyle.FONT_SEMIBOLD : AppStyle.FONT_MEDIUM);
-    String raw = button.getText().toString();
-    int newline = raw.indexOf('\n');
-    if (newline > 0) {
-      android.text.SpannableStringBuilder styled = new android.text.SpannableStringBuilder(raw);
-      styled.setSpan(
-          new android.text.style.ForegroundColorSpan(selected ? AppStyle.INK : AppStyle.MUTED),
-          0,
-          newline,
-          android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-      styled.setSpan(
-          new android.text.style.ForegroundColorSpan(selected ? AppStyle.GOLD : AppStyle.MUTED),
-          newline + 1,
-          raw.length(),
-          android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-      styled.setSpan(
-          new android.text.style.RelativeSizeSpan(.82f),
-          newline + 1,
-          raw.length(),
-          android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-      button.setText(styled);
-      button.setFontFeatureSettings("tnum");
-    }
   }
 
   private void submit(boolean sharing) {
@@ -463,21 +418,22 @@ final class ExportSheet extends Dialog {
     exporting = true;
     setCancelable(false);
     setCanceledOnTouchOutside(false);
+    if (sheetHost != null) sheetHost.setDismissible(false);
     cancelButton.setText("请稍候");
     cancelButton.setTextSize(AppStyle.TYPE_LABEL);
     cancelButton.setTextColor(AppStyle.MUTED);
     cancelButton.setOnClickListener(null);
     cancelButton.setClickable(false);
     cancelButton.setFocusable(false);
-    for (TextView button : formatButtons) button.setEnabled(false);
-    for (TextView button : qualityButtons) button.setEnabled(false);
+    if (formatBar != null) formatBar.setTabsEnabled(false);
+    if (qualityBar != null) qualityBar.setTabsEnabled(false);
     content.setAlpha(.45f);
     idleFooter.setVisibility(View.GONE);
     progressFooter.setVisibility(View.VISIBLE);
     progressLabel.setText(sharing ? "正在准备分享…" : "正在导出照片…");
     progressMeta.setText(activeSpecSummary());
     startDotPulse();
-    resize();
+    resize(true);
     progressFraction = 0f;
     progressDrawable.setFraction(0f);
     progressDrawable.setAnimating(true);
@@ -553,12 +509,13 @@ final class ExportSheet extends Dialog {
     cancelButton.setOnClickListener(view -> dismiss());
     cancelButton.setClickable(true);
     cancelButton.setFocusable(true);
-    for (TextView button : formatButtons) button.setEnabled(true);
-    for (TextView button : qualityButtons) button.setEnabled(true);
+    if (formatBar != null) formatBar.setTabsEnabled(true);
+    if (qualityBar != null) qualityBar.setTabsEnabled(true);
+    if (sheetHost != null) sheetHost.setDismissible(true);
     setCancelable(true);
     setCanceledOnTouchOutside(true);
     submitted = false;
-    resize();
+    resize(true);
   }
 
   private void estimate(Bitmap preview, int outputWidth, int outputHeight) {
@@ -700,26 +657,19 @@ final class ExportSheet extends Dialog {
     Window window = getWindow();
     if (window != null) window.setWindowAnimations(0);
     super.show();
-    window = getWindow();
-    window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-    window.setGravity(Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-    window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
-    WindowManager.LayoutParams attributes = window.getAttributes();
-    attributes.dimAmount = AppStyle.DIM_AMOUNT;
-    attributes.y = dp(FoldableUi.FLOATING_SHEET_MARGIN_DP);
-    window.setAttributes(attributes);
-    FoldableUi.stabilizeSheetWindow(window, root);
+    sheetHost.configureWindow(getWindow());
     activity.getWindow().getDecorView().addOnLayoutChangeListener(windowChanged);
-    resize();
+    resize(false);
+    sheetHost.animateEnter();
   }
 
   @Override
   public void dismiss() {
-    FoldableUi.stabilizeSheetWindow(getWindow(), root);
-    super.dismiss();
+    if (sheetHost != null) sheetHost.dismissAnimated();
+    else super.dismiss();
   }
 
-  private void resize() {
+  private void resize(boolean animateHeight) {
     if (!isShowing()) return;
     int width = FoldableUi.visibleWindowWidthPx(activity);
     Rect visible = new Rect();
@@ -750,7 +700,7 @@ final class ExportSheet extends Dialog {
       progressFooter.measure(exactWidth, unspecifiedHeight);
       content.measure(exactWidth, unspecifiedHeight);
       int natural =
-          dp(12)
+          dp(16)
               + header.getMeasuredHeight()
               + dimensionsText.getMeasuredHeight()
               + progressFooter.getMeasuredHeight()
@@ -759,12 +709,16 @@ final class ExportSheet extends Dialog {
               + dp(12);
       windowHeight = Math.max(dp(240), Math.min(maxHeight, natural));
     }
-    getWindow().setLayout(windowWidth, windowHeight);
+    if (animateHeight) sheetHost.animateCardSize(windowWidth, windowHeight);
+    else sheetHost.setCardSize(windowWidth, windowHeight);
   }
 
   @Override
   protected void onStop() {
     closed = true;
+    if (sheetHost != null) sheetHost.cancelAnimations();
+    if (formatBar != null) formatBar.cancelAnimations();
+    if (qualityBar != null) qualityBar.cancelAnimations();
     if (progressAnimator != null) {
       progressAnimator.cancel();
       progressAnimator = null;

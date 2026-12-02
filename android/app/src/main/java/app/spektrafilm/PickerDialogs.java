@@ -2,6 +2,9 @@
 // Copyright (c) 2026 SpektraLens contributors. See NOTICE for upstream attribution.
 package app.spektrafilm;
 
+import android.animation.Animator;
+import android.animation.AnimatorListenerAdapter;
+import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.app.Dialog;
 import android.content.res.ColorStateList;
@@ -57,8 +60,11 @@ final class PickerDialogs {
   private final TextView titleView;
   private final LinearLayout card, content, footer;
   private final ScrollView scroll;
+  private final View scrim;
   private final ModalLayout modal;
   private final int accent = AppStyle.isLight() ? 0xffb52718 : 0xffff7664;
+  private ValueAnimator modalAnim;
+  private boolean modalDismissing;
 
   static Dialog choose(
       Activity activity, View anchor, String title, String[] options, int selected,
@@ -193,7 +199,13 @@ final class PickerDialogs {
 
   private PickerDialogs(Activity activity, View anchor, boolean textInput) {
     this.activity = activity;
-    dialog = new Dialog(activity);
+    dialog =
+        new Dialog(activity) {
+          @Override
+          public void dismiss() {
+            dismissAnimated(() -> super.dismiss());
+          }
+        };
     dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
     dialog.setCanceledOnTouchOutside(true);
 
@@ -233,15 +245,19 @@ final class PickerDialogs {
     footer.setPadding(dp(12), dp(4), dp(12), dp(10));
     card.addView(footer, new LinearLayout.LayoutParams(MATCH, WRAP));
 
-    modal = new ModalLayout(activity, anchor, card, textInput);
+    scrim = new View(activity);
+    scrim.setBackgroundColor(Color.BLACK);
+    scrim.setAlpha(0f);
+    scrim.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+    modal = new ModalLayout(activity, anchor, scrim, card, textInput);
     modal.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
     modal.setOnClickListener(v -> dialog.cancel());
     modal.setFocusableInTouchMode(true);
     dialog.setContentView(modal);
     Window window = dialog.getWindow();
+    window.setWindowAnimations(0);
     window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-    window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
-    window.setDimAmount(AppStyle.DIM_AMOUNT);
+    window.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
     window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
         | (textInput
             ? WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE
@@ -258,8 +274,88 @@ final class PickerDialogs {
     dialog.getWindow().setLayout(MATCH, MATCH);
     dialog.show();
     dialog.getWindow().setLayout(MATCH, MATCH);
+    animateEnter();
     if (initialFocus != null) initialFocus.requestFocus();
     else modal.requestFocus();
+  }
+
+  private void animateEnter() {
+    cancelModalAnim();
+    modalDismissing = false;
+    if (!AppMotion.enabled()) {
+      scrim.setAlpha(AppStyle.DIM_AMOUNT);
+      card.setAlpha(1f);
+      card.setScaleX(1f);
+      card.setScaleY(1f);
+      return;
+    }
+    scrim.setAlpha(0f);
+    card.setAlpha(0f);
+    card.setScaleX(0.96f);
+    card.setScaleY(0.96f);
+    ValueAnimator anim = ValueAnimator.ofFloat(0f, 1f);
+    anim.setDuration(AppMotion.DIALOG_ENTER_MS);
+    anim.setInterpolator(AppMotion.PRECISION_OUT);
+    anim.addUpdateListener(a -> {
+      float t = (float) a.getAnimatedValue();
+      scrim.setAlpha(AppStyle.DIM_AMOUNT * t);
+      card.setAlpha(t);
+      float s = 0.96f + 0.04f * t;
+      card.setScaleX(s);
+      card.setScaleY(s);
+    });
+    anim.addListener(new AnimatorListenerAdapter() {
+      @Override public void onAnimationEnd(Animator animation) {
+        if (modalAnim == animation) modalAnim = null;
+      }
+    });
+    modalAnim = anim;
+    anim.start();
+  }
+
+  private void dismissAnimated(Runnable finishDismiss) {
+    if (modalDismissing) return;
+    modalDismissing = true;
+    cancelModalAnim();
+    if (!AppMotion.enabled()
+        || !modal.isAttachedToWindow()
+        || activity.isFinishing()
+        || activity.isDestroyed()) {
+      finishDismiss.run();
+      return;
+    }
+    final float startScrim = scrim.getAlpha();
+    final float startAlpha = card.getAlpha();
+    final float startScale = card.getScaleX();
+    ValueAnimator anim = ValueAnimator.ofFloat(0f, 1f);
+    anim.setDuration(AppMotion.DIALOG_EXIT_MS);
+    anim.setInterpolator(AppMotion.ACCELERATE_OUT);
+    anim.addUpdateListener(a -> {
+      float t = (float) a.getAnimatedValue();
+      scrim.setAlpha(startScrim * (1f - t));
+      card.setAlpha(startAlpha * (1f - t));
+      float s = startScale + (0.97f - startScale) * t;
+      card.setScaleX(s);
+      card.setScaleY(s);
+    });
+    anim.addListener(new AnimatorListenerAdapter() {
+      private boolean finished;
+      @Override public void onAnimationEnd(Animator animation) {
+        if (finished) return;
+        finished = true;
+        if (modalAnim == animation) modalAnim = null;
+        if (dialog.isShowing()) finishDismiss.run();
+      }
+    });
+    modalAnim = anim;
+    anim.start();
+  }
+
+  private void cancelModalAnim() {
+    if (modalAnim != null) {
+      modalAnim.cancel();
+      modalAnim = null;
+    }
   }
 
   private void setTitle(String title) {
@@ -437,18 +533,20 @@ final class PickerDialogs {
   /** Centers the card in the available app window, or its source pane at a physical hinge. */
   private static final class ModalLayout extends ViewGroup {
     private final Activity activity;
-    private final View anchor, card;
+    private final View anchor, scrim, card;
     private final boolean textInput;
     private final Rect area = new Rect(), hinge = new Rect(), safeInsets = new Rect();
     private final int[] origin = new int[2], other = new int[2];
     private Runnable stopObserving;
 
-    ModalLayout(Activity activity, View anchor, View card, boolean textInput) {
+    ModalLayout(Activity activity, View anchor, View scrim, View card, boolean textInput) {
       super(activity);
       this.activity = activity;
       this.anchor = anchor;
+      this.scrim = scrim;
       this.card = card;
       this.textInput = textInput;
+      addView(scrim);
       addView(card);
       setOnApplyWindowInsetsListener((v, insets) -> {
         if (android.os.Build.VERSION.SDK_INT >= 30) {
@@ -486,6 +584,9 @@ final class PickerDialogs {
 
     @Override protected void onMeasure(int widthSpec, int heightSpec) {
       int width = MeasureSpec.getSize(widthSpec), height = MeasureSpec.getSize(heightSpec);
+      scrim.measure(
+          MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY),
+          MeasureSpec.makeMeasureSpec(height, MeasureSpec.EXACTLY));
       area.set(
           safeInsets.left,
           safeInsets.top,
@@ -531,6 +632,7 @@ final class PickerDialogs {
     }
 
     @Override protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
+      scrim.layout(0, 0, right - left, bottom - top);
       int x = area.left + (area.width() - card.getMeasuredWidth()) / 2;
       int y = area.top + (area.height() - card.getMeasuredHeight()) / 2;
       card.layout(x, y, x + card.getMeasuredWidth(), y + card.getMeasuredHeight());

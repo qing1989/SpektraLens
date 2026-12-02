@@ -62,6 +62,7 @@ final class LibraryActionSheet extends Dialog {
   private final Activity activity;
   private final Listener listener;
   private final SheetLayout root;
+  private final FloatingSheetHost sheetHost;
   private final View.OnLayoutChangeListener windowChanged =
       (view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
         if (isShowing()
@@ -78,32 +79,9 @@ final class LibraryActionSheet extends Dialog {
     setCanceledOnTouchOutside(true);
     root = new SheetLayout(getContext());
     build(new ArrayList<>(items));
-    // Transparent window space keeps all four rounded corners clear of the screen edges.
-    FrameLayout inset =
-        new FrameLayout(getContext()) {
-          private boolean outsideGesture;
-
-          @Override
-          public boolean dispatchTouchEvent(MotionEvent event) {
-            int action = event.getActionMasked();
-            if (action == MotionEvent.ACTION_DOWN)
-              outsideGesture =
-                  event.getX() < root.getLeft()
-                      || event.getX() >= root.getRight()
-                      || event.getY() < root.getTop()
-                      || event.getY() >= root.getBottom();
-            if (!outsideGesture) return super.dispatchTouchEvent(event);
-            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-              outsideGesture = false;
-              if (action == MotionEvent.ACTION_UP) dismiss();
-            }
-            return true;
-          }
-        };
-    inset.setTag("library.actions.inset");
-    inset.setPadding(dp(10), dp(10), dp(10), dp(10));
-    inset.addView(root, new FrameLayout.LayoutParams(-1, -2));
-    setContentView(inset);
+    sheetHost = FloatingSheetHost.wrap(this, root, true, super::dismiss);
+    sheetHost.setTag("library.actions.inset");
+    setContentView(sheetHost);
   }
 
   private int dp(float value) {
@@ -315,20 +293,15 @@ final class LibraryActionSheet extends Dialog {
     Window window = getWindow();
     if (window != null) window.setWindowAnimations(0);
     super.show();
-    window = getWindow();
-    window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-    window.setGravity(Gravity.BOTTOM);
-    window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
-    window.setDimAmount(AppStyle.DIM_AMOUNT);
-    FoldableUi.stabilizeSheetWindow(window, root);
+    sheetHost.configureWindow(getWindow());
     activity.getWindow().getDecorView().addOnLayoutChangeListener(windowChanged);
     resize();
+    sheetHost.animateEnter();
   }
 
   @Override
   public void dismiss() {
-    FoldableUi.stabilizeSheetWindow(getWindow(), root);
-    super.dismiss();
+    sheetHost.dismissAnimated();
   }
 
   private void resize() {
@@ -341,17 +314,16 @@ final class LibraryActionSheet extends Dialog {
       width = getContext().getResources().getDisplayMetrics().widthPixels;
       height = getContext().getResources().getDisplayMetrics().heightPixels - dp(48);
     }
-    root.maxHeight = Math.max(1, height - dp(20));
+    root.maxHeight = Math.max(1, height - dp(24));
     root.requestLayout();
     int maxDp = FoldableLayout.actionSheetMaxDp(FoldableUi.windowWidthDp(activity));
-    // Add the 20dp transparent inset padding so the visible card matches the 480/520dp spec.
-    int windowMaxDp = maxDp > 0 ? maxDp + 20 : maxDp;
-    int sheetWidth = FoldableUi.constrainedWidthPx(getContext(), width, windowMaxDp, 0);
-    getWindow().setLayout(sheetWidth, WindowManager.LayoutParams.WRAP_CONTENT);
+    int sheetWidth = FoldableUi.floatingSheetWidthPx(getContext(), width, maxDp);
+    sheetHost.setCardSize(sheetWidth, ViewGroup.LayoutParams.WRAP_CONTENT);
   }
 
   @Override
   protected void onStop() {
+    sheetHost.cancelAnimations();
     activity.getWindow().getDecorView().removeOnLayoutChangeListener(windowChanged);
     super.onStop();
   }

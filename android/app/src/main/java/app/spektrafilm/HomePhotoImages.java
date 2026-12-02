@@ -79,6 +79,44 @@ final class HomePhotoImages implements AutoCloseable {
     memoryCache.evictAll();
   }
 
+  /**
+   * Returns a live, GC-managed bitmap already shown on Home or cached in memory for {@code frameId}
+   * / {@code original} so editor entry transitions can display the incoming photo immediately
+   * without flashing the previous frame.
+   */
+  Bitmap cachedBitmapFor(String frameId, File original) {
+    if (frameId != null) {
+      for (Item item : items.values()) {
+        if (matches(item, frameId)) {
+          android.graphics.drawable.Drawable d = item.view.getDrawable();
+          if (d instanceof android.graphics.drawable.BitmapDrawable) {
+            Bitmap bmp = ((android.graphics.drawable.BitmapDrawable) d).getBitmap();
+            if (bmp != null && !bmp.isRecycled()) return bmp;
+          }
+        }
+      }
+    }
+    String origPrefix = original != null ? original.getAbsolutePath() + "|" : null;
+    if (origPrefix != null) {
+      for (Item item : items.values()) {
+        if (item.original != null && original.equals(item.original)) {
+          android.graphics.drawable.Drawable d = item.view.getDrawable();
+          if (d instanceof android.graphics.drawable.BitmapDrawable) {
+            Bitmap bmp = ((android.graphics.drawable.BitmapDrawable) d).getBitmap();
+            if (bmp != null && !bmp.isRecycled()) return bmp;
+          }
+        }
+      }
+      for (java.util.Map.Entry<String, Bitmap> e : memoryCache.snapshot().entrySet()) {
+        if (e.getKey().startsWith(origPrefix)) {
+          Bitmap bmp = e.getValue();
+          if (bmp != null && !bmp.isRecycled()) return bmp;
+        }
+      }
+    }
+    return null;
+  }
+
   static File alphaLook(File jpeg) {
     String name = jpeg.getName();
     return new File(jpeg.getParentFile(), name.substring(0, name.length() - 4) + ".png");
