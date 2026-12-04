@@ -529,6 +529,27 @@ const FilmCardSpec &film_card_spec(std::string_view stock_id) {
     return kFilmCardSpecs[0];
 }
 
+std::string card_field(const spk::Json &edits, const char *key, const char *fallback) {
+    std::string value = edits.at(key).as_string();
+    std::string out;
+    out.reserve(std::min<size_t>(value.size(), 40));
+    for (unsigned char ch : value) {
+        if (out.size() >= 40) break;
+        if (ch >= 0x20 && ch <= 0x7e) out.push_back(char(ch));
+    }
+    return out.empty() ? std::string(fallback) : out;
+}
+
+std::string safe_canister_id(std::string_view raw, const char *fallback) {
+    if (raw.empty() || raw.size() > 48) return fallback;
+    for (unsigned char ch : raw) {
+        const bool ok = (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')
+                     || ch == '_' || ch == '-';
+        if (!ok) return fallback;
+    }
+    return std::string(raw);
+}
+
 struct CanisterRgba {
     int width = 0, height = 0;
     std::vector<uint8_t> rgba;
@@ -830,6 +851,15 @@ void finish_film_card(Image16 &image, const FrameLayout &f, const spk::Json &edi
                       const std::string &resources) {
     const std::string stock_id = edits.at("film_stock").as_string();
     const FilmCardSpec &spec = film_card_spec(stock_id);
+    const std::string brand = card_field(edits, "card_brand", spec.brand);
+    const std::string model = card_field(edits, "card_model", spec.model);
+    const std::string full = card_field(edits, "card_full", spec.full);
+    const std::string sub = card_field(edits, "card_sub", spec.sub);
+    const std::string iso = card_field(edits, "card_iso", spec.iso);
+    const std::string type = card_field(edits, "card_type", spec.type);
+    const std::string proc = card_field(edits, "card_proc", spec.proc);
+    const std::string canister_id =
+        safe_canister_id(edits.at("card_canister").as_string(), spec.stock_id);
     const std::string date_str = today_card_date(edits);
     const bool landscape = f.photo_width >= f.photo_height;
     const float s = float(std::min(f.photo_width, f.photo_height));
@@ -838,7 +868,8 @@ void finish_film_card(Image16 &image, const FrameLayout &f, const spk::Json &edi
     std::lock_guard<std::mutex> lock(cache.mutex);
     cache.ensure_font(resources);
     const stbtt_fontinfo *font = cache.font_ready ? &cache.font : nullptr;
-    const CanisterRgba *can = cache.canister(resources, spec.stock_id);
+    const CanisterRgba *can = cache.canister(resources, canister_id);
+    if (!can && canister_id != spec.stock_id) can = cache.canister(resources, spec.stock_id);
 
     constexpr float kUnifiedCanisterRatio = .078f;
 
@@ -861,10 +892,10 @@ void finish_film_card(Image16 &image, const FrameLayout &f, const spk::Json &edi
         const float gap = s * .0155f;
         const float max_left_w = std::max(24.f, float(f.photo_width) * .60f - can_w);
 
-        draw_card_text(image, font, spec.full, tx, cy - gap,
+        draw_card_text(image, font, full, tx, cy - gap,
                        s * (landscape ? .034f : .033f), s * .0016f, ink, true,
                        TextAlign::Left, false, max_left_w);
-        draw_card_text(image, font, spec.sub, tx, cy + gap + s * .002f,
+        draw_card_text(image, font, sub, tx, cy + gap + s * .002f,
                        s * (landscape ? .020f : .019f), s * .0009f, muted, false,
                        TextAlign::Left, false, max_left_w);
 
@@ -911,10 +942,10 @@ void finish_film_card(Image16 &image, const FrameLayout &f, const spk::Json &edi
             // Centered 2-line stock brand + model (auto-shrunk if long)
             const float cx = sx + side_w * .5f;
             const float ny = float(can_y + can_h) + f.photo_height * .050f;
-            draw_card_text(image, font, spec.brand, cx, ny,
+            draw_card_text(image, font, brand, cx, ny,
                            s * .0165f, s * .0022f, muted, false, TextAlign::Center, false,
                            float(side_w));
-            draw_card_text(image, font, spec.model, cx, ny + s * .032f,
+            draw_card_text(image, font, model, cx, ny + s * .032f,
                            s * .030f, s * .0010f, ink, true, TextAlign::Center, false,
                            float(side_w - 4));
 
@@ -922,8 +953,8 @@ void finish_film_card(Image16 &image, const FrameLayout &f, const spk::Json &edi
             draw_line_seg(image, sx, div_y, sx + side_w, div_y, line, 1.f);
 
             // 3-row fixed film spec table (ISO / TYPE / PROC)
-            const std::array<std::pair<const char *, const char *>, 3> rows = {{
-                {"ISO", spec.iso}, {"TYPE", spec.type}, {"PROC", spec.proc}
+            const std::array<std::pair<const char *, std::string_view>, 3> rows = {{
+                {"ISO", iso}, {"TYPE", type}, {"PROC", proc}
             }};
             float ry = float(div_y) + s * .044f;
             const float row_step = s * .048f;
@@ -968,10 +999,10 @@ void finish_film_card(Image16 &image, const FrameLayout &f, const spk::Json &edi
             const float max_left_w = std::max(24.f, float(f.photo_width) * .60f - can_w);
 
             draw_filled_circle(image, tx + dot_r, cy - gap, dot_r, acc, 1.f);
-            draw_card_text(image, font, spec.full, tx + dot_r * 2.f + s * .009f, cy - gap,
+            draw_card_text(image, font, full, tx + dot_r * 2.f + s * .009f, cy - gap,
                            s * .033f, s * .0014f, ink, true, TextAlign::Left, false,
                            max_left_w - dot_r * 2.f - s * .009f);
-            draw_card_text(image, font, spec.sub, tx, cy + gap + s * .002f,
+            draw_card_text(image, font, sub, tx, cy + gap + s * .002f,
                            s * .019f, s * .0009f, muted, false, TextAlign::Left, false,
                            max_left_w);
 

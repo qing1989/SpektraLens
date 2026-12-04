@@ -5,10 +5,15 @@ set(ROOT "${CMAKE_CURRENT_LIST_DIR}/../../../../..")
 set(ENGINE "${ROOT}/.tooling/android-engine-source/engine")
 set(SPEKTRALAB_LIBRAW_SOURCE "${ROOT}/third_party/LibRaw-0.22.2" CACHE PATH "Pinned LibRaw source")
 include("${ENGINE}/cmake/LibRaw.cmake")
+option(SPEKTRA_SEASONAL_PACK "Include holiday seasonal effect film pack" ON)
+set(SEASONAL_SOURCES "")
+if(SPEKTRA_SEASONAL_PACK)
+    set(SEASONAL_SOURCES seasonal_overlay.cpp)
+endif()
 # The reproducible Android overlay preserves the upstream material data/model.
 file(GLOB CORE "${ENGINE}/src/core/*.cpp")
 add_library(spektra SHARED
-    bridge.cpp engine_boot.cpp edit_pipeline.cpp film_border.cpp raw_adapter.cpp output_spaces.cpp ${CORE}
+    bridge.cpp engine_boot.cpp edit_pipeline.cpp film_border.cpp raw_adapter.cpp output_spaces.cpp ${SEASONAL_SOURCES} ${CORE}
     "${ENGINE}/src/io/raw_decoder.cpp"
     "${ENGINE}/src/io/raw_headroom.cpp"
     "${ENGINE}/host/output.cpp"
@@ -32,6 +37,7 @@ target_include_directories(spektra PRIVATE
 target_compile_options(spektra PRIVATE -O2 -fno-fast-math -ffp-contract=off)
 target_link_libraries(spektra PRIVATE spk_libraw android jnigraphics log dl z)
 target_link_options(spektra PRIVATE "-Wl,-z,max-page-size=16384")
+target_compile_definitions(spektra PRIVATE SPEKTRA_SEASONAL_PACK=$<BOOL:${SPEKTRA_SEASONAL_PACK}>)
 if(CMAKE_BUILD_TYPE STREQUAL "Debug")
     target_sources(spektra PRIVATE gpu_checks.cpp)
 endif()

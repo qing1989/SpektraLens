@@ -490,6 +490,21 @@ public final class MainActivity extends Activity {
       antihalation = j.optString("antihalation");
       monochrome = j.optBoolean("monochrome");
     }
+
+    Stock(
+        String id,
+        String name,
+        String type,
+        String target,
+        String antihalation,
+        boolean monochrome) {
+      this.id = id;
+      this.name = name;
+      this.type = type;
+      this.target = target;
+      this.antihalation = antihalation;
+      this.monochrome = monochrome;
+    }
   }
 
   @Override
@@ -812,7 +827,19 @@ public final class MainActivity extends Activity {
   private void defaults() {
     putDefault("film_stock", defaultFilmStock());
     // A null or stale stock id survives has() and would become the literal "null" profile.
-    if (find(films, settings.optString("film_stock")) == null) set("film_stock", defaultFilmStock());
+    String currentFilm = settings.optString("film_stock");
+    if (findFilmStock(currentFilm) == null) {
+      String retiredFilm = SeasonalFilmPack.retiredFallbackStock(currentFilm);
+      if (retiredFilm != null && find(films, retiredFilm) != null) {
+        set("film_stock", retiredFilm);
+        String retiredPrint = SeasonalFilmPack.retiredFallbackPrintStock(currentFilm);
+        if (retiredPrint != null && find(papers, retiredPrint) != null) {
+          set("print_stock", retiredPrint);
+        }
+      } else {
+        set("film_stock", defaultFilmStock());
+      }
+    }
     putDefault("print_stock", "kodak_portra_endura");
     putDefault("exposure_compensation_ev", 0);
     putDefault("print_brightness", 0);
@@ -871,14 +898,18 @@ public final class MainActivity extends Activity {
   private void set(String k, Object v) {
     try {
       if (k.equals("film_stock")) {
-        Stock stock = find(films, String.valueOf(v));
-        filmCategory = category(stock);
+        String stockId = String.valueOf(v);
+        Stock stock = findFilmStock(stockId);
+        filmCategory = categoryForStockId(stockId);
         if (stock != null
-            && !String.valueOf(v).equals(settings.optString(k))
+            && !stockId.equals(settings.optString(k))
             && find(papers, stock.target) != null) settings.put("print_stock", stock.target);
       }
-      if (k.equals("print_stock")
-          && !FilmStockPolicy.canPrint(settings.optString("film_stock"), String.valueOf(v))) return;
+      if (k.equals("print_stock")) {
+        String filmId = resolvedFilmStock(settings);
+        if (SeasonalFilmPack.findById(filmId) != null) return;
+        if (!FilmStockPolicy.canPrint(settings.optString("film_stock"), String.valueOf(v))) return;
+      }
       if ((k.startsWith("grade_") || k.startsWith("curve_") || k.startsWith("balance_")
               || k.startsWith("hsl_"))
           && !k.equals("grade_enabled")
@@ -2448,7 +2479,7 @@ public final class MainActivity extends Activity {
       frame.params = settings.toString();
       frame.edited = editorBaselineEdited;
     }
-    filmCategory = category(find(films, settings.optString("film_stock")));
+    filmCategory = categoryForStockId(settings.optString("film_stock"));
     committed = settings.toString();
     prefs.edit().putString("settings", committed).apply();
     undoStack.clear();
@@ -2977,7 +3008,8 @@ public final class MainActivity extends Activity {
       categoryScroll.setTag("editor.film.categories");
       AppStyle.hideScrollBars(categoryScroll);
       categoryScroll.setClipToPadding(false);
-      String[] categories = {"全部", "收藏", "彩色负片", "电影胶片", "反转片", "黑白"};
+      String[] categories = SeasonalFilmPack.categories();
+      filmCategory = SeasonalFilmPack.sanitizeCategory(filmCategory);
       int selectedCatIndex = 0;
       for (int i = 0; i < categories.length; i++) {
         if (categories[i].equals(filmCategory)) {
@@ -3008,7 +3040,16 @@ public final class MainActivity extends Activity {
       categoryScroll.addView(categoryRow, new FrameLayout.LayoutParams(-2, -2));
       categoryScroll.setOnScrollChangeListener((v, x, y, oldX, oldY) -> filmCategoryBarScrollX = x);
       add(editor, categoryScroll, -1, -2);
-      gap(editor, 12);
+      if (SeasonalFilmPack.CATEGORY.equals(filmCategory)
+          && SeasonalFilmPack.isAvailableForPick()) {
+        gap(editor, 6);
+        TextView seasonalHint = text(SeasonalFilmPack.WINDOW_HINT, AppStyle.TYPE_MICRO, MUTED);
+        seasonalHint.setTag("editor.film.seasonal_hint");
+        add(editor, seasonalHint, -1, -2);
+        gap(editor, 8);
+      } else {
+        gap(editor, 12);
+      }
       final TextView keepSelectedChip = categoryRow.getTabView(currentCatIndex);
       categoryScroll.post(
           () -> {
@@ -3043,10 +3084,22 @@ public final class MainActivity extends Activity {
       final List<String> thumbStocks = new ArrayList<>();
       List<Stock> visibleStocks = new ArrayList<>();
       if (filmCategory.equals("收藏")) {
+        for (SeasonalFilmPack.Entry entry : SeasonalFilmPack.pickableEntries()) {
+          if (isFavoriteFilm(entry.id)) visibleStocks.add(virtualSeasonalStock(entry));
+        }
         for (String group : new String[] {"彩色负片", "电影胶片", "反转片", "黑白"})
           for (Stock stock : films)
             if (group.equals(category(stock)) && isFavoriteFilm(stock.id)) visibleStocks.add(stock);
+      } else if (SeasonalFilmPack.CATEGORY.equals(filmCategory)) {
+        for (SeasonalFilmPack.Entry entry : SeasonalFilmPack.pickableEntries()) {
+          visibleStocks.add(virtualSeasonalStock(entry));
+        }
       } else {
+        if (filmCategory.equals("全部")) {
+          for (SeasonalFilmPack.Entry entry : SeasonalFilmPack.pickableEntries()) {
+            visibleStocks.add(virtualSeasonalStock(entry));
+          }
+        }
         for (Stock stock : films)
           if (filmCategory.equals("全部") || filmCategory.equals(category(stock)))
             visibleStocks.add(stock);
@@ -3341,7 +3394,9 @@ public final class MainActivity extends Activity {
       slider("exposure_compensation_ev", "胶片曝光", -3, 3, .1, " EV");
 
     } else if (selectedTab == 1) {
-      if (positiveFilm()) {
+      SeasonalFilmPack.Entry seasonalPaper =
+          SeasonalFilmPack.findById(resolvedFilmStock(settings));
+      if (seasonalPaper == null && positiveFilm()) {
         panelNote("反转片直接扫描", "当前胶片经过显影后直接扫描，相纸和印相滤色不参与处理。可到「调整」调整扫描结果。");
         return;
       }
@@ -3349,7 +3404,7 @@ public final class MainActivity extends Activity {
       TextView title = text("印相材料", AppStyle.TYPE_BODY, INK);
       AppStyle.setTypeface(title, AppStyle.FONT_BOLD);
       heading.addView(title, new LinearLayout.LayoutParams(0, dp(34), 1));
-      int paperCount = availablePapers().size();
+      int paperCount = seasonalPaper != null ? 1 : availablePapers().size();
       TextView pick = button("全部 " + paperCount + " 款", GOLD, AppStyle.CONTROL);
       pick.setPadding(dp(16), 0, dp(16), 0);
       pick.setMinHeight(0);
@@ -3366,11 +3421,23 @@ public final class MainActivity extends Activity {
       material.setPadding(dp(14), dp(10), dp(14), dp(10));
       material.setBackground(box(AppStyle.CONTROL, AppStyle.R_MEDIUM));
       LinearLayout names = vertical();
-      paperTitle = text(stock == null ? "" : shortName(stock.name), AppStyle.TYPE_TITLE, INK);
+      paperTitle =
+          text(
+              seasonalPaper != null
+                  ? SeasonalFilmPack.PAPER_TITLE
+                  : (stock == null ? "" : shortName(stock.name)),
+              AppStyle.TYPE_TITLE,
+              INK);
       paperTitle.setSingleLine(true);
       paperTitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
       add(names, paperTitle, -1, 30);
-      paperSub = text(stock == null ? "" : maker(stock) + " · 光谱印相材料", AppStyle.TYPE_MICRO, MUTED);
+      paperSub =
+          text(
+              seasonalPaper != null
+                  ? SeasonalFilmPack.PAPER_SUBTITLE
+                  : (stock == null ? "" : maker(stock) + " · 光谱印相材料"),
+              AppStyle.TYPE_MICRO,
+              MUTED);
       paperSub.setSingleLine(true);
       paperSub.setEllipsize(android.text.TextUtils.TruncateAt.END);
       add(names, paperSub, -1, 24);
@@ -3382,7 +3449,13 @@ public final class MainActivity extends Activity {
       }
       add(editor, material, -1, 78);
       gap(editor, 8);
-      TextView linkedPaper = text("相纸与已选择的胶片联动，默认无需选择", AppStyle.TYPE_MICRO, MUTED);
+      TextView linkedPaper =
+          text(
+              seasonalPaper != null
+                  ? SeasonalFilmPack.PAPER_NOTE
+                  : "相纸与已选择的胶片联动，默认无需选择",
+              AppStyle.TYPE_MICRO,
+              MUTED);
       linkedPaper.setMaxLines(2);
       add(editor, linkedPaper, -1, -2);
       gap(editor, 14);
@@ -4842,7 +4915,7 @@ public final class MainActivity extends Activity {
           JSONObject baseEditsJson = null;
           try {
             JSONObject recipe = new JSONObject(recipeSnapshot);
-            renderParams = params(recipe, find(films, recipe.optString("film_stock")), raw);
+            renderParams = params(recipe, findFilmStock(recipe.optString("film_stock")), raw);
             baseEdits = editParams(recipe, metadata);
             baseEditsJson = new JSONObject(baseEdits);
           } catch (Throwable ex) {
@@ -5030,6 +5103,11 @@ public final class MainActivity extends Activity {
       "card_brand",
       "card_model",
       "card_full",
+      "card_sub",
+      "card_iso",
+      "card_type",
+      "card_proc",
+      "card_canister",
       "brand_name",
       "brand_mark",
       "card_date",
@@ -5756,6 +5834,46 @@ public final class MainActivity extends Activity {
     return null;
   }
 
+  private Stock virtualSeasonalStock(SeasonalFilmPack.Entry entry) {
+    Stock base = find(films, entry.baseFilmStock);
+    String type = base == null ? "negative" : base.type;
+    String antihalation = base == null ? "" : base.antihalation;
+    boolean mono = base != null && base.monochrome;
+    return new Stock(entry.id, entry.displayName, type, entry.basePrintStock, antihalation, mono);
+  }
+
+  private Stock findFilmStock(String id) {
+    SeasonalFilmPack.Entry seasonal = SeasonalFilmPack.findById(id);
+    if (seasonal != null) return virtualSeasonalStock(seasonal);
+    return find(films, id);
+  }
+
+  private String filmDisplayName(String id) {
+    SeasonalFilmPack.Entry seasonal = SeasonalFilmPack.findById(id);
+    if (seasonal != null) return seasonal.displayName;
+    Stock stock = find(films, id);
+    if (stock != null) return shortName(stock.name);
+    String retired = SeasonalFilmPack.retiredFallbackStock(id);
+    if (retired != null) {
+      Stock fallback = find(films, retired);
+      if (fallback != null) return shortName(fallback.name);
+    }
+    return "";
+  }
+
+  private String categoryForStockId(String id) {
+    SeasonalFilmPack.Entry seasonal = SeasonalFilmPack.findById(id);
+    if (seasonal != null) {
+      return SeasonalFilmPack.isAvailableForPick() ? SeasonalFilmPack.CATEGORY : "全部";
+    }
+    String retired = SeasonalFilmPack.retiredFallbackStock(id);
+    if (retired != null) {
+      Stock fallback = find(films, retired);
+      if (fallback != null) return category(fallback);
+    }
+    return category(find(films, id));
+  }
+
   private String shortName(String name) {
     return name.replace("Kodak ", "")
         .replace("Fujifilm ", "")
@@ -5773,17 +5891,25 @@ public final class MainActivity extends Activity {
   }
 
   private void updateStockLabels() {
-    Stock f = find(films, settings.optString("film_stock")),
+    String id = resolvedFilmStock(settings);
+    SeasonalFilmPack.Entry seasonal = SeasonalFilmPack.findById(id);
+    Stock f = findFilmStock(id),
         p = find(papers, settings.optString("print_stock"));
     if (f != null && filmTitle != null) {
-      filmTitle.setText(shortName(f.name));
-      filmSub.setText(maker(f) + " · " + category(f));
+      filmTitle.setText(seasonal != null ? seasonal.displayName : shortName(f.name));
+      filmSub.setText(
+          seasonal != null ? SeasonalFilmPack.CATEGORY : maker(f) + " · " + category(f));
     }
     if (p != null && paperTitle != null) {
-      paperTitle.setText(shortName(p.name));
-      paperSub.setText(
-          maker(p)
-              + (p.id.equals("kodak_2383") || p.id.equals("kodak_2393") ? " · 拷贝片" : " · 印相纸"));
+      if (seasonal != null) {
+        paperTitle.setText(SeasonalFilmPack.PAPER_TITLE);
+        paperSub.setText(SeasonalFilmPack.PAPER_SUBTITLE);
+      } else {
+        paperTitle.setText(shortName(p.name));
+        paperSub.setText(
+            maker(p)
+                + (p.id.equals("kodak_2383") || p.id.equals("kodak_2393") ? " · 拷贝片" : " · 印相纸"));
+      }
     }
   }
 
@@ -5815,7 +5941,7 @@ public final class MainActivity extends Activity {
   }
 
   private boolean positiveFilm() {
-    Stock stock = find(films, settings.optString("film_stock"));
+    Stock stock = findFilmStock(settings.optString("film_stock"));
     return stock != null && stock.type.equals("positive");
   }
 
@@ -5832,7 +5958,17 @@ public final class MainActivity extends Activity {
   }
 
   private void normalizePaper() {
-    Stock film = find(films, settings.optString("film_stock"));
+    String filmId = resolvedFilmStock(settings);
+    SeasonalFilmPack.Entry seasonal = SeasonalFilmPack.findById(filmId);
+    if (seasonal != null) {
+      try {
+        settings.put("print_stock", seasonal.basePrintStock);
+      } catch (JSONException ex) {
+        throw new IllegalStateException(ex);
+      }
+      return;
+    }
+    Stock film = find(films, filmId);
     if (film == null) return;
     String paper = settings.optString("print_stock");
     if (find(papers, paper) == null) paper = "";
@@ -5844,7 +5980,7 @@ public final class MainActivity extends Activity {
   }
 
   private String params() {
-    return params(settings, find(films, settings.optString("film_stock")), sourceRaw);
+    return params(settings, findFilmStock(settings.optString("film_stock")), sourceRaw);
   }
 
   private String params(JSONObject recipe, Stock stock) {
@@ -5853,9 +5989,13 @@ public final class MainActivity extends Activity {
 
   private String resolvedFilmStock(JSONObject recipe) {
     String id = recipe == null ? "" : recipe.optString("film_stock");
-    return id == null || id.isEmpty() || id.equals("null") || find(films, id) == null
-        ? defaultFilmStock()
-        : find(films, id).id;
+    if (id == null || id.isEmpty() || id.equals("null")) return defaultFilmStock();
+    if (SeasonalFilmPack.findById(id) != null) return id;
+    Stock regular = find(films, id);
+    if (regular != null) return regular.id;
+    String retired = SeasonalFilmPack.retiredFallbackStock(id);
+    if (retired != null && find(films, retired) != null) return retired;
+    return defaultFilmStock();
   }
 
   private String resolvedPrintStock(JSONObject recipe, Stock film) {
@@ -5873,9 +6013,12 @@ public final class MainActivity extends Activity {
   private String params(JSONObject recipe, Stock stock, boolean raw) {
     try {
       JSONObject j = new JSONObject();
-      String filmStock = resolvedFilmStock(recipe);
-      if (stock == null || !stock.id.equals(filmStock)) stock = find(films, filmStock);
-      boolean positive = stock != null && stock.type.equals("positive");
+      String userFilmId = resolvedFilmStock(recipe);
+      SeasonalFilmPack.Entry seasonal = SeasonalFilmPack.findById(userFilmId);
+      String filmStock = seasonal != null ? seasonal.baseFilmStock : userFilmId;
+      Stock engineStock = find(films, filmStock);
+      if (engineStock == null && stock != null && stock.id.equals(filmStock)) engineStock = stock;
+      boolean positive = engineStock != null && engineStock.type.equals("positive");
       String[] keys = {
         "film_stock",
         "print_stock",
@@ -5897,7 +6040,8 @@ public final class MainActivity extends Activity {
         "scanner_lens_blur",
         "preflash_exposure"
       };
-      String printStock = resolvedPrintStock(recipe, stock);
+      String printStock =
+          seasonal != null ? seasonal.basePrintStock : resolvedPrintStock(recipe, engineStock);
       for (String k : keys) if (recipe.has(k) && !recipe.isNull(k)) j.put(k, recipe.get(k));
       j.put("film_stock", filmStock);
       j.put("print_stock", printStock);
@@ -5907,8 +6051,25 @@ public final class MainActivity extends Activity {
       j.put("output_cctf_encoding", true);
       j.put("preview_long_edge", 1024);
       j.put("scan_film", positive);
-      j.put("grain_active", recipe.optDouble("grain_amount", 1) > 0);
-      j.put("halation_active", recipe.optDouble("halation_amount", 1) > 0);
+      double grainInput = recipe.optDouble("grain_amount", 1);
+      double halationInput = recipe.optDouble("halation_amount", 1);
+      if (seasonal != null) {
+        grainInput = SeasonalFilmPack.applyGrain(seasonal, grainInput);
+        halationInput = SeasonalFilmPack.applyHalation(seasonal, halationInput);
+        j.put("grain_amount", grainInput);
+        j.put("halation_amount", halationInput);
+        j.put(
+            "lens_blur_um",
+            SeasonalFilmPack.applyLensBlur(seasonal, recipe.optDouble("lens_blur_um", 0)));
+        j.put(
+            "density_curve_gamma",
+            SeasonalFilmPack.applyGamma(seasonal, recipe.optDouble("density_curve_gamma", 1)));
+        j.put(
+            "preflash_exposure",
+            SeasonalFilmPack.applyPreflash(seasonal, recipe.optDouble("preflash_exposure", 0)));
+      }
+      j.put("grain_active", grainInput > 0);
+      j.put("halation_active", halationInput > 0);
       j.put("glare_active", !positive && recipe.optDouble("glare_amount", 1) > 0);
       j.put("dir_couplers_active", recipe.optDouble("dir_couplers_amount", 1) > 0);
       j.put("scene_latitude_active", false);
@@ -5918,9 +6079,9 @@ public final class MainActivity extends Activity {
       for (Map.Entry<String, Object> override :
           FilmStockPolicy.renderOverrides(
                   filmStock,
-                  stock == null ? "" : stock.target,
+                  engineStock == null ? "" : engineStock.target,
                   printStock,
-                  recipe.optDouble("grain_amount", 1),
+                  grainInput,
                   recipe.optString("camera_filter"),
                   recipe.optString("paper_grade", FilmStockPolicy.DEFAULT_PAPER_GRADE),
                   recipe.optDouble("print_brightness", 0),
@@ -5953,11 +6114,15 @@ public final class MainActivity extends Activity {
       JSONObject j = new JSONObject(recipe.toString());
       j.remove("edge_preserve_alpha");
       if (preserveFrameAlpha) j.put("edge_preserve_alpha", true);
-      String filmStock = resolvedFilmStock(recipe);
+      String userFilmId = resolvedFilmStock(recipe);
+      SeasonalFilmPack.Entry seasonal = SeasonalFilmPack.findById(userFilmId);
+      String filmStock = seasonal != null ? seasonal.baseFilmStock : userFilmId;
       Stock stock = find(films, filmStock);
       boolean monochrome = FilmStockPolicy.monochrome(filmStock);
       j.put("film_stock", filmStock);
-      j.put("print_stock", resolvedPrintStock(recipe, stock));
+      j.put(
+          "print_stock",
+          seasonal != null ? seasonal.basePrintStock : resolvedPrintStock(recipe, stock));
       if (monochrome) j.put("silver_highlight_edr", true);
       else j.remove("silver_highlight_edr");
       if (recipe.optInt(LIGHT_LEAK_AMOUNT) > 0)
@@ -5965,7 +6130,30 @@ public final class MainActivity extends Activity {
       if (usesFixedLightLeak(recipe)) {
         j.put(LIGHT_LEAK_PLACEMENT, lightLeakPlacement(recipe));
       }
-      j.put("film_label", stock == null ? "" : shortName(stock.name));
+      j.remove("seasonal_thumb_mode");
+      if (seasonal != null) {
+        j.put("seasonal_overlay", seasonal.overlayId);
+        j.put("film_label", seasonal.filmLabel);
+        j.put("card_brand", seasonal.cardBrand);
+        j.put("card_model", seasonal.cardModel);
+        j.put("card_full", seasonal.cardFull);
+        j.put("card_sub", seasonal.cardSub);
+        j.put("card_iso", seasonal.cardIso);
+        j.put("card_type", seasonal.cardType);
+        j.put("card_proc", seasonal.cardProc);
+        j.put("card_canister", seasonal.cardCanister);
+      } else {
+        j.remove("seasonal_overlay");
+        j.remove("card_brand");
+        j.remove("card_model");
+        j.remove("card_full");
+        j.remove("card_sub");
+        j.remove("card_iso");
+        j.remove("card_type");
+        j.remove("card_proc");
+        j.remove("card_canister");
+        j.put("film_label", stock == null ? "" : shortName(stock.name));
+      }
       j.put("card_date", new SimpleDateFormat("yyyy.MM.dd", Locale.US).format(new Date()));
       JSONObject source = metadata == null ? new JSONObject() : metadata;
       j.put("source_make", source.optString("make"));
@@ -6144,14 +6332,17 @@ public final class MainActivity extends Activity {
   /** Neutral recipe shared by the gallery render and its disk hydration. */
   private String[] filmThumbParams(String stock) {
     try {
-      Stock choice = find(films, stock);
+      SeasonalFilmPack.Entry seasonal = SeasonalFilmPack.findById(stock);
+      Stock choice = findFilmStock(stock);
       JSONObject recipe = new JSONObject();
       recipe.put("film_stock", stock);
       recipe.put(
           "print_stock",
-          choice != null && find(papers, choice.target) != null
-              ? choice.target
-              : "kodak_portra_endura");
+          seasonal != null
+              ? seasonal.basePrintStock
+              : (choice != null && find(papers, choice.target) != null
+                  ? choice.target
+                  : "kodak_portra_endura"));
       recipe.put("exposure_compensation_ev", 0);
       recipe.put("print_brightness", 0);
       recipe.put("m_filter_shift", 0);
@@ -6179,14 +6370,18 @@ public final class MainActivity extends Activity {
     }
   }
 
-  private String filmThumbDiskKey(String renderParams) {
+  private String filmThumbDiskKey(String stock, String renderParams) {
     File file = sourceFile;
     if (file == null || renderParams == null) return null;
     String photoKey = ThumbnailDiskCache.key(file.getAbsolutePath());
+    SeasonalFilmPack.Entry seasonal = SeasonalFilmPack.findById(stock);
+    String schema =
+        (sourceRaw ? "neutral-gallery-v5" : "neutral-gallery-v6-raster")
+            + (seasonal != null ? ":seasonal-v1:" + seasonal.id + ":" + seasonal.overlayId : "");
     return photoKey
         + "-"
         + ThumbnailDiskCache.key(
-            sourceRaw ? "neutral-gallery-v5" : "neutral-gallery-v6-raster",
+            schema,
             file.getAbsolutePath(),
             Long.toString(file.length()),
             Long.toString(file.lastModified()),
@@ -6213,7 +6408,7 @@ public final class MainActivity extends Activity {
       if (filmThumbs.containsKey(stock) || thumbFailed.contains(stock)) continue;
       String[] neutral = filmThumbParams(stock);
       if (neutral == null) continue;
-      String diskKey = filmThumbDiskKey(neutral[0]);
+      String diskKey = filmThumbDiskKey(stock, neutral[0]);
       if (diskKey == null) continue;
       thumbStockDiskKeys.put(stock, diskKey);
       if (thumbDiskChecked.contains(diskKey) || thumbDiskPending.containsKey(diskKey)) continue;
@@ -6297,7 +6492,7 @@ public final class MainActivity extends Activity {
     final SpectralRenderer activeRenderer = renderer;
     final String backendKey = galleryBackendKey();
     final String photoKey = file == null ? null : ThumbnailDiskCache.key(file.getAbsolutePath());
-    final String diskKey = filmThumbDiskKey(renderParams);
+    final String diskKey = filmThumbDiskKey(stock, renderParams);
     if (diskKey != null) thumbStockDiskKeys.put(stock, diskKey);
     if (diskKey != null && !thumbDiskChecked.contains(diskKey)) {
       if (!thumbDiskPending.containsKey(diskKey)) {
@@ -6368,8 +6563,19 @@ public final class MainActivity extends Activity {
                   thumbSource = input;
                 }
                 long opened = SystemClock.elapsedRealtime();
-                String thumbEdits = FilmStockPolicy.monochrome(stock)
-                    ? "{\"silver_highlight_edr\":true}" : "{}";
+                SeasonalFilmPack.Entry seasonalThumb = SeasonalFilmPack.findById(stock);
+                String thumbEdits;
+                if (seasonalThumb != null) {
+                  thumbEdits =
+                      "{\"seasonal_overlay\":\""
+                          + seasonalThumb.overlayId
+                          + "\",\"seasonal_thumb_mode\":true}";
+                } else {
+                  thumbEdits =
+                      FilmStockPolicy.monochrome(stock)
+                          ? "{\"silver_highlight_edr\":true}"
+                          : "{}";
+                }
                 made = activeRenderer.render(renderParams, thumbEdits, false, postLongEdge);
                 ++thumbRenderCount;
                 if (made != null && !destroyed && diskKey != null
@@ -6594,8 +6800,7 @@ public final class MainActivity extends Activity {
     previewWorkTicket = ticket;
     exportButton.setEnabled(false);
     exportButton.setText("正在显影…");
-    Stock activeStock = find(films, resolvedFilmStock(settings));
-    String stockTitle = activeStock == null ? "" : shortName(activeStock.name);
+    String stockTitle = filmDisplayName(resolvedFilmStock(settings));
     setStatus(
         stockTitle.isEmpty() ? "照片已读取 · 正在显影" : "照片已读取 · 正在显影 · " + stockTitle, true);
     main.postDelayed(
@@ -6635,6 +6840,8 @@ public final class MainActivity extends Activity {
                   JSONObject comparison = new JSONObject(edits);
                   comparison.remove("edge_preserve_alpha");
                   comparison.remove("silver_highlight_edr");
+                  comparison.remove("seasonal_overlay");
+                  comparison.remove("seasonal_thumb_mode");
                   comparison.put("grade_enabled", false);
                   comparison.put("date_enabled", false);
                   comparison.remove(LIGHT_LEAK_AMOUNT);
@@ -6770,7 +6977,7 @@ public final class MainActivity extends Activity {
             defaults();
             if (!beforeFilm.equals(settings.optString("film_stock"))
                 || !beforePaper.equals(settings.optString("print_stock"))) {
-              filmCategory = category(find(films, settings.optString("film_stock")));
+              filmCategory = categoryForStockId(settings.optString("film_stock"));
               buildPanel();
               scheduleRender();
               return;
@@ -7939,7 +8146,7 @@ public final class MainActivity extends Activity {
               settings = new JSONObject();
             }
             defaults();
-            filmCategory = category(find(films, settings.optString("film_stock")));
+            filmCategory = categoryForStockId(settings.optString("film_stock"));
             if (job.initialSettings == null) {
               selectedTab = 0;
               gradeSection = "基础";
@@ -8202,7 +8409,7 @@ public final class MainActivity extends Activity {
                     settings = new JSONObject();
                   }
                   defaults();
-                  filmCategory = category(find(films, settings.optString("film_stock")));
+                  filmCategory = categoryForStockId(settings.optString("film_stock"));
                   committed = settings.toString();
                   comparing = false;
                   updateComparison();
@@ -8691,8 +8898,8 @@ public final class MainActivity extends Activity {
         names.setPadding(dp(10), dp(8), dp(10), dp(9));
         String stock = frame.edited ? "已保存调整" : "暂未编辑";
         if (frame.edited) {
-          Stock s = find(films, frame.filmStockId());
-          if (s != null) stock = shortName(s.name);
+          String display = filmDisplayName(frame.filmStockId());
+          if (!display.isEmpty()) stock = display;
         }
         TextView look = text(stock, AppStyle.TYPE_LABEL, frame.edited ? GOLD : MUTED);
         AppStyle.setTypeface(look, frame.edited ? AppStyle.FONT_SEMIBOLD : AppStyle.FONT_MEDIUM);
@@ -9161,7 +9368,7 @@ public final class MainActivity extends Activity {
         settings = new JSONObject(params);
         defaults();
         committed = settings.toString();
-        filmCategory = category(find(films, settings.optString("film_stock")));
+        filmCategory = categoryForStockId(settings.optString("film_stock"));
         undoStack.clear();
         redoStack.clear();
         prefs.edit().putString("settings", settings.toString()).apply();
@@ -9233,7 +9440,7 @@ public final class MainActivity extends Activity {
             JSONObject metadata = readPhotoMetadata(new File(path));
             boolean raw = metadata.optBoolean("raw");
             JSONObject recipe = new JSONObject(job.params);
-            Stock stock = find(films, recipe.optString("film_stock"));
+            Stock stock = findFilmStock(recipe.optString("film_stock"));
             JSONObject engineRecipe = new JSONObject(params(recipe, stock, raw));
             engineRecipe.put("preview_long_edge", 1024);
             String engineParams = engineRecipe.toString();
@@ -9500,7 +9707,7 @@ public final class MainActivity extends Activity {
                     settings = new JSONObject();
                   }
                   defaults();
-                  filmCategory = category(find(films, settings.optString("film_stock")));
+                  filmCategory = categoryForStockId(settings.optString("film_stock"));
                   committed = settings.toString();
                   undoStack.clear();
                   redoStack.clear();
@@ -9634,7 +9841,7 @@ public final class MainActivity extends Activity {
           // 外部传入的参数不可解析时用默认值
         }
         defaults();
-        filmCategory = category(find(films, settings.optString("film_stock")));
+        filmCategory = categoryForStockId(settings.optString("film_stock"));
         buildPanel();
         scheduleEditorEntryRender(openedAt);
       } else if (defaultChanged || developed == null) {
@@ -9710,7 +9917,7 @@ public final class MainActivity extends Activity {
                     settings = new JSONObject();
                   }
                   defaults();
-                  filmCategory = category(find(films, settings.optString("film_stock")));
+                  filmCategory = categoryForStockId(settings.optString("film_stock"));
                   prepareUneditedPhoto(frame, initialSettings, preserveView);
                   committed = settings.toString();
                   undoStack.clear();
@@ -9910,7 +10117,7 @@ public final class MainActivity extends Activity {
         && committed.equals(editorStartSettings)) {
       active.edited = editorBaselineEdited;
     }
-    filmCategory = category(find(films, settings.optString("film_stock")));
+    filmCategory = categoryForStockId(settings.optString("film_stock"));
     buildPanel();
     updateStockLabels();
     scheduleRender();
@@ -10359,8 +10566,7 @@ public final class MainActivity extends Activity {
       String filmLabel = "";
       if (frame.edited && frame.params != null && !frame.params.isBlank()) {
         try {
-          Stock s = find(films, new JSONObject(frame.params).optString("film_stock"));
-          if (s != null) filmLabel = shortName(s.name);
+          filmLabel = filmDisplayName(new JSONObject(frame.params).optString("film_stock"));
         } catch (Exception ignored) {
         }
       }

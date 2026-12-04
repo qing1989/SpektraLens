@@ -35,6 +35,17 @@ for stock in product_profiles:
 canisters_src = ROOT / 'android/canisters'
 if canisters_src.is_dir():
     shutil.copytree(canisters_src, destination / 'canisters', dirs_exist_ok=True)
+seasonal_dest = destination / 'seasonal'
+if seasonal_dest.is_dir():
+    shutil.rmtree(seasonal_dest)
+for stale_canister in (destination / 'canisters').glob('seasonal_*.png'):
+    stale_canister.unlink()
+seasonal_overlays_src = ROOT / 'android/seasonal/overlays'
+if seasonal_overlays_src.is_dir():
+    shutil.copytree(seasonal_overlays_src, seasonal_dest, dirs_exist_ok=True)
+seasonal_canisters_src = ROOT / 'android/seasonal/canisters'
+if seasonal_canisters_src.is_dir():
+    shutil.copytree(seasonal_canisters_src, destination / 'canisters', dirs_exist_ok=True)
 (destination / 'vulkan').mkdir(exist_ok=True)
 for source in sorted((ENGINE / 'src/shaders/vulkan').glob('*.comp')):
     subprocess.run([str(glslc), '--target-env=vulkan1.0', '-O0',

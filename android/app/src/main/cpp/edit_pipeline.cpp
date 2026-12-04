@@ -4,6 +4,7 @@
 // this mobile path grades encoded sRGB, using the sRGB mid-grey pivot.
 #include "edit_pipeline.hpp"
 #include "film_border.hpp"
+#include "seasonal_overlay.hpp"
 #include "output.hpp"
 #include "platform.hpp"
 #include <algorithm>
@@ -1175,6 +1176,7 @@ Image16 apply_edits(const uint16_t *pixels, uint32_t w, uint32_t h, uint32_t str
     Grade grade(edits);
     FrameLayout f(geo.out_w, geo.out_h, edits);
     LightLeak leak(edits);
+    SeasonalOverlay seasonal(edits);
     const bool silver_edr = edits.at("silver_highlight_edr").as_bool();
     const bool guard = !silver_edr && foliage_gate && foliage_gate->active();
     if (uint64_t(f.width) * f.height > 300000000ull)
@@ -1182,7 +1184,7 @@ Image16 apply_edits(const uint16_t *pixels, uint32_t w, uint32_t h, uint32_t str
     // Keep this predicate in sync with every visual key consumed below. A new overlay or
     // crop field must make identity() false, otherwise the fast path would silently skip it.
     if (identity_geometry(geo) && !silver_edr && !guard && grade.identity() && f.identity()
-        && !date_active(edits) && !leak.active()) {
+        && !date_active(edits) && !leak.active() && !seasonal.active()) {
         Image16 out;
         out.width = w;
         out.height = h;
@@ -1308,6 +1310,7 @@ Image16 apply_edits(const uint16_t *pixels, uint32_t w, uint32_t h, uint32_t str
             }
         });
     }
+    if (seasonal.active()) seasonal.apply(out, f.left, f.top, geo.out_w, geo.out_h, resources);
     // When the caller only wants histogram statistics (opening the histogram panel), apply the
     // light leak strictly inside the photo frame in-place, analyze, and skip all border/date work.
     if (analysis && analysis_only) {

@@ -24,11 +24,13 @@ with tempfile.TemporaryDirectory(prefix="spektra-export-tests-") as temporary:
     executable = output / "export_quality_test"
     command = [
         os.environ.get("CXX", "c++"), "-std=c++20", "-O2", "-ffunction-sections", "-fdata-sections",
+        "-DSPEKTRA_SEASONAL_PACK=1",
         "-I" + str(native), "-I" + str(engine / "include"), "-I" + str(engine / "src"),
         "-I" + str(engine / "src/core"), "-I" + str(engine / "host"),
         "-I" + str(engine / "third_party/stb"),
         str(root / "android/app/src/test/cpp/export_quality_test.cpp"),
-        str(native / "edit_pipeline.cpp"), str(native / "film_border.cpp"), str(native / "output_spaces.cpp"),
+        str(native / "edit_pipeline.cpp"), str(native / "film_border.cpp"),
+        str(native / "output_spaces.cpp"), str(native / "seasonal_overlay.cpp"),
         str(engine / "src/core/json.cpp"),
         str(engine / "host/output.cpp"), str(engine / "host/platform.cpp"),
         str(engine / "host/stb_impl.cpp"), "-lz",
@@ -38,5 +40,18 @@ with tempfile.TemporaryDirectory(prefix="spektra-export-tests-") as temporary:
     subprocess.run(command, check=True)
     subprocess.run(
         [str(executable), str(root / "android/app/src/main/assets/engine"), str(output / "images")],
+        check=True,
+    )
+    # Verify Level 2 build-time stripping: edit_pipeline compiles with SPEKTRA_SEASONAL_PACK=0
+    # and without seasonal_overlay.cpp.
+    subprocess.run(
+        [
+            os.environ.get("CXX", "c++"), "-std=c++20", "-O2", "-DSPEKTRA_SEASONAL_PACK=0",
+            "-I" + str(native), "-I" + str(engine / "include"), "-I" + str(engine / "src"),
+            "-I" + str(engine / "src/core"), "-I" + str(engine / "host"),
+            "-I" + str(engine / "third_party/stb"),
+            "-c", str(native / "edit_pipeline.cpp"),
+            "-o", str(output / "edit_pipeline_stripped.o"),
+        ],
         check=True,
     )

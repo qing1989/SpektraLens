@@ -693,6 +693,137 @@ void check_film_cards(const std::string &resources) {
     std::cout << "Film cards: white & black cards (landscape/portrait), canister blit, typography, and 25 assets passed\n";
 }
 
+void check_seasonal_overlay(const std::string &resources) {
+    const std::array<const char *, 6> overlays = {
+        "xmas_doodle", "xmas_heartbeat", "xmas_snow",
+        "ny_wish", "ny_fireworks", "ny_filmroll"
+    };
+    for (const char *id : overlays) {
+        for (const char *suffix : {"_p.png", "_l.png"}) {
+            const auto p = std::filesystem::path(resources) / "seasonal" / (std::string(id) + suffix);
+            check(std::filesystem::is_regular_file(p), "Missing seasonal overlay PNG: " + p.string());
+        }
+    }
+    for (const char *cid : {"seasonal_xmas.png", "seasonal_ny.png"}) {
+        const auto p = std::filesystem::path(resources) / "canisters" / cid;
+        check(std::filesystem::is_regular_file(p), "Missing seasonal canister PNG: " + p.string());
+    }
+
+    for (const char *id : overlays) {
+        for (const bool landscape : {false, true}) {
+            const uint32_t w = landscape ? 400 : 300;
+            const uint32_t h = landscape ? 267 : 400;
+            std::vector<uint16_t> dark(size_t(w) * h * 4, 16000);
+            for (size_t i = 3; i < dark.size(); i += 4) dark[i] = 65535;
+            auto edits = spk::Json::object();
+            edits.set("seasonal_overlay", spk::Json(std::string(id)));
+            const auto out = mobile::apply_edits(dark.data(), w, h, w, edits, false, nullptr, resources);
+            check(out.width == w && out.height == h, "Seasonal overlay changed output dimensions");
+            size_t perimeter_changed = 0;
+            for (uint32_t y = 0; y < h; ++y) {
+                for (uint32_t x = 0; x < w; ++x) {
+                    const auto *px = &out.rgba[(size_t(y) * w + x) * 4];
+                    if (px[0] != 16000 || px[1] != 16000 || px[2] != 16000) ++perimeter_changed;
+                }
+            }
+            check(perimeter_changed > 2000, std::string("Seasonal overlay too faint or empty: ") + id);
+            const auto *center = &out.rgba[(size_t(h / 2) * w + w / 2) * 4];
+            check(center[0] == 16000 && center[1] == 16000 && center[2] == 16000,
+                  std::string("Seasonal overlay altered center subject pixel: ") + id);
+
+            // High-key photo stays bounded and lightens smoothly without flat clipping artifacts.
+            std::vector<uint16_t> bright(size_t(w) * h * 4, 58000);
+            for (size_t i = 3; i < bright.size(); i += 4) bright[i] = 65535;
+            const auto out_bright = mobile::apply_edits(
+                bright.data(), w, h, w, edits, false, nullptr, resources);
+            size_t bright_changed = 0;
+            for (size_t i = 0; i < out_bright.rgba.size(); i += 4) {
+                if (out_bright.rgba[i] != 58000 || out_bright.rgba[i + 1] != 58000
+                    || out_bright.rgba[i + 2] != 58000) {
+                    ++bright_changed;
+                }
+            }
+            check(bright_changed > 1000, std::string("Bright scene lost seasonal tint: ") + id);
+            const auto *bright_center = &out_bright.rgba[(size_t(h / 2) * w + w / 2) * 4];
+            check(bright_center[0] == 58000 && bright_center[1] == 58000 && bright_center[2] == 58000,
+                  std::string("Bright center altered: ") + id);
+        }
+
+        // Thumb mode on 300x400 leaves top 50 and bottom 50 letterbox rows strictly untouched.
+        std::vector<uint16_t> tall(size_t(300) * 400 * 4, 16000);
+        for (size_t i = 3; i < tall.size(); i += 4) tall[i] = 65535;
+        auto thumb_edits = spk::Json::object();
+        thumb_edits.set("seasonal_overlay", spk::Json(std::string(id)));
+        thumb_edits.set("seasonal_thumb_mode", spk::Json(true));
+        const auto thumb_out = mobile::apply_edits(
+            tall.data(), 300, 400, 300, thumb_edits, false, nullptr, resources);
+        size_t inside_changed = 0;
+        for (uint32_t y = 0; y < 400; ++y) {
+            for (uint32_t x = 0; x < 300; ++x) {
+                const auto *px = &thumb_out.rgba[(size_t(y) * 300 + x) * 4];
+                const bool changed = px[0] != 16000 || px[1] != 16000 || px[2] != 16000;
+                if (y < 50 || y >= 350) {
+                    check(!changed, std::string("Thumb mode painted outside center square: ") + id);
+                } else if (changed) {
+                    ++inside_changed;
+                }
+            }
+        }
+        check(inside_changed > 1500, std::string("Thumb mode painted too little inside square: ") + id);
+    }
+
+    // Invalid / path-traversal seasonal_overlay must be rejected safely via allowlist.
+    {
+        std::vector<uint16_t> base(size_t(200) * 200 * 4, 24000);
+        for (size_t i = 3; i < base.size(); i += 4) base[i] = 65535;
+        auto bad = spk::Json::object();
+        bad.set("seasonal_overlay", spk::Json(std::string("../evil")));
+        const auto out = mobile::apply_edits(base.data(), 200, 200, 200, bad, false, nullptr, resources);
+        check(out.rgba == base, "Invalid seasonal_overlay altered pixels");
+    }
+
+    // Seasonal film_card_white / film_card_black overrides + seasonal_xmas / seasonal_ny canisters.
+    for (const bool landscape : {false, true}) {
+        const uint32_t w = landscape ? 900 : 600;
+        const uint32_t h = landscape ? 600 : 800;
+        std::vector<uint16_t> src(size_t(w) * h * 4, 28000);
+        for (size_t i = 3; i < src.size(); i += 4) src[i] = 65535;
+        for (const std::string style : {"film_card_white", "film_card_black"}) {
+            const bool is_ny = style == "film_card_black";
+            auto edits = spk::Json::object();
+            edits.set("edge_style", spk::Json(style));
+            edits.set("film_stock", spk::Json(std::string(is_ny ? "kodak_gold_200" : "fujifilm_c200")));
+            edits.set("seasonal_overlay", spk::Json(std::string(is_ny ? "ny_wish" : "xmas_doodle")));
+            edits.set("card_brand", spk::Json(std::string("HOLIDAY")));
+            edits.set("card_model", spk::Json(std::string(is_ny ? "2027 800" : "XMAS 400")));
+            edits.set("card_full", spk::Json(std::string(is_ny ? "HOLIDAY 2027 800" : "HOLIDAY XMAS 400")));
+            edits.set("card_sub", spk::Json(std::string("LIMITED EDITION / 35MM")));
+            edits.set("card_iso", spk::Json(std::string(is_ny ? "800" : "400")));
+            edits.set("card_type", spk::Json(std::string("LIMITED")));
+            edits.set("card_proc", spk::Json(std::string("C-41")));
+            edits.set("card_canister", spk::Json(std::string(is_ny ? "seasonal_ny" : "seasonal_xmas")));
+            edits.set("card_date", spk::Json(std::string("2026.12.25")));
+            const auto out = mobile::apply_edits(src.data(), w, h, w, edits, false, nullptr, resources);
+            const mobile::FrameLayout layout(w, h, edits);
+            const auto *center = &out.rgba[(size_t(layout.top + h / 2) * out.width + layout.left + w / 2) * 4];
+            check(center[0] == 28000 && center[3] == 65535, "Seasonal card altered photo center");
+            const uint16_t bg_r = uint16_t(std::lround((is_ny ? 15.f : 248.f) / 255.f * 65535.f));
+            size_t painted = 0;
+            const int x0 = (is_ny && landscape) ? layout.left + int(w) + 6 : layout.left;
+            const int x1 = (is_ny && landscape) ? int(out.width) - 4 : layout.left + int(w);
+            const int y0 = (is_ny && landscape) ? layout.top : layout.top + int(h) + 4;
+            const int y1 = (is_ny && landscape) ? layout.top + int(h) : int(out.height) - 2;
+            for (int y = y0; y < y1; ++y)
+                for (int x = x0; x < x1; ++x) {
+                    const auto *p = &out.rgba[(size_t(y) * out.width + x) * 4];
+                    if (std::abs(int(p[0]) - int(bg_r)) > 4000) ++painted;
+                }
+            check(painted > 500, "Seasonal card metadata/canister did not render for " + style);
+        }
+    }
+    std::cout << "Seasonal overlay: 6 overlays (portrait/landscape/thumb_mode), allowlist guard, and seasonal film cards passed\n";
+}
+
 void check_fixed_light_leaks() {
     constexpr int width = 180, height = 120;
     constexpr uint16_t gray = 92 * 257;
@@ -868,6 +999,7 @@ int main(int argc, char **argv) {
         check_date_imprint();
         check_foliage_guard();
         check_film_cards(argv[1]);
+        check_seasonal_overlay(argv[1]);
         std::filesystem::path directory(argv[2]);
         std::filesystem::create_directories(directory);
         mobile::Image16 image;
