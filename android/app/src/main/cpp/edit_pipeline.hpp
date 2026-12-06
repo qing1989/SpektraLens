@@ -53,7 +53,40 @@ Image16 apply_edits(const uint16_t *rgba, uint32_t width, uint32_t height, uint3
                     const std::string &resources = "",
                     PreviewAnalysis *analysis = nullptr,
                     bool analysis_only = false);
+struct HdrExportResult {
+    Image16 sdr;
+    uint32_t gain_width = 0, gain_height = 0;
+    std::vector<uint8_t> gain_gray8;
+};
+/**
+ * Single-pass SDR edit plus parallel 1/4-resolution 8-bit grayscale gain map.
+ * `apply_edits` stays byte-identical; HDR avoids allocating a second full-size
+ * 16-bit buffer and avoids recomputing the edit pipeline.
+ */
+HdrExportResult apply_edits_hdr_gainmap(const uint16_t *src_sdr, const uint16_t *src_hdr,
+                                        uint32_t width, uint32_t height, uint32_t stride,
+                                        const spk::Json &edits, double ratio_max,
+                                        bool transparent_frame = false,
+                                        const FoliageGateMap *foliage_gate = nullptr,
+                                        const std::string &resources = "",
+                                        bool synthetic_highlight = false);
+bool is_identity_edits(const spk::Json &edits, const FoliageGateMap *foliage_gate = nullptr);
 spk::Json output_dimensions(uint32_t width, uint32_t height, const spk::Json &edits);
+void write_image_strided(const uint16_t *rgba, uint32_t width, uint32_t height, uint32_t stride,
+                         const std::string &path, const std::string &format,
+                         const std::string &resources, const spk::Json &edits);
+void write_image_strided_fd(const uint16_t *rgba, uint32_t width, uint32_t height, uint32_t stride,
+                            int fd, const std::string &format,
+                            const std::string &resources, const spk::Json &edits,
+                            std::string *out_sha256 = nullptr,
+                            uint64_t *out_bytes = nullptr);
 void write_image(const Image16 &, const std::string &path, const std::string &format,
                  const std::string &resources, const spk::Json &edits);
+/**
+ * Streams packed 8-bit sRGB RGB (`sdr.width * sdr.height * 3`), the raw
+ * grayscale gain map (`gain_width * gain_height`), and the EXIF TIFF payload.
+ */
+void write_hdr_layers(const HdrExportResult &hdr, const std::string &rgb8_path,
+                      const std::string &gain_path, const std::string &exif_path,
+                      const spk::Json &edits);
 } // namespace mobile

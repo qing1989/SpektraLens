@@ -155,6 +155,8 @@ final class GalleryPhotos {
     Cursor cursor = null;
     try {
       cursor = context.getContentResolver().query(collection, PROJECTION, args, cancellation);
+    } catch (android.os.OperationCanceledException canceled) {
+      throw canceled;
     } catch (RuntimeException error) {
       // A provider that rejects the paging arguments still gets one unpaged attempt.
       if (!windowed) throw error;

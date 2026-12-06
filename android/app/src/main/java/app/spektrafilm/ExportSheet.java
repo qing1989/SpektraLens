@@ -20,6 +20,7 @@ import android.view.WindowManager;
 import android.view.animation.LinearInterpolator;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.Switch;
 import android.widget.TextView;
 import java.io.OutputStream;
 import java.util.Locale;
@@ -30,10 +31,20 @@ import java.util.zip.Deflater;
 final class ExportSheet extends Dialog {
   interface Listener {
     boolean export(ExportOptions options);
+
+    /** Persists the user's HDR export preference; called only when the row is enabled. */
+    default void onHdrChanged(boolean enabled) {}
+
+    /** Persists the HDR container choice: false = JPEG, true = Apple-compatible HEIC. */
+    default void onHdrContainerChanged(boolean heic) {}
   }
 
   private final Activity activity;
   private final Listener listener;
+  private final boolean hdrSupported;
+  private final boolean hdrFilmSupported;
+  private boolean hdr;
+  private boolean hdrHeic;
   private final Handler main = new Handler(Looper.getMainLooper());
   private final ExecutorService estimator = Executors.newSingleThreadExecutor();
   private final TextView[] formatButtons = new TextView[3], qualityButtons = new TextView[3];
@@ -52,13 +63,14 @@ final class ExportSheet extends Dialog {
         if (!closed && (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop))
           resize(false);
       };
-  private LinearLayout root, header, qualityPanel, idleFooter, progressFooter;
+  private LinearLayout root, header, qualityPanel, idleFooter, progressFooter, hdrRow, hdrFormatPanel;
   private LinearLayout content;
   private FloatingSheetHost sheetHost;
-  private SlidingTabBar formatBar, qualityBar;
+  private SlidingTabBar formatBar, qualityBar, hdrFormatBar;
   private TextView dimensionsText;
   private TextView lossless, description, size, sizeNote, share, cancelButton, progressLabel;
-  private TextView progressMeta;
+  private TextView progressMeta, hdrNote;
+  private Switch hdrSwitch;
   private View progressBar, progressDot;
   private ImportProgressDrawable progressDrawable;
   private ValueAnimator progressAnimator, dotAnimator;
@@ -68,10 +80,15 @@ final class ExportSheet extends Dialog {
 
   ExportSheet(
       Activity activity, String dimensions, int outputWidth, int outputHeight,
-      Bitmap preview, Listener listener) {
+      Bitmap preview, boolean hdrSupported, boolean hdrFilmSupported, boolean hdrEnabled,
+      boolean hdrHeicEnabled, Listener listener) {
     super(activity);
     this.activity = activity;
     this.listener = listener;
+    this.hdrSupported = hdrSupported;
+    this.hdrFilmSupported = hdrFilmSupported;
+    this.hdr = hdrSupported && hdrEnabled;
+    this.hdrHeic = hdr && hdrHeicEnabled && ExportOptions.HDR_HEIC_READY;
     requestWindowFeature(Window.FEATURE_NO_TITLE);
     Haptics.install(getWindow());
     setCanceledOnTouchOutside(true);
@@ -243,6 +260,68 @@ final class ExportSheet extends Dialog {
     gap(qualityPanel, 8);
     qualityPanel.addView(
         text("仅调整编码画质，像素尺寸保持不变", AppStyle.TYPE_LABEL, AppStyle.MUTED));
+
+    hdrRow = new LinearLayout(getContext());
+    hdrRow.setOrientation(LinearLayout.HORIZONTAL);
+    hdrRow.setGravity(Gravity.CENTER_VERTICAL);
+    hdrRow.setTag("export.hdr");
+    hdrRow.setPadding(0, dp(14), 0, 0);
+    TextView hdrLabel = text("HDR 高光", AppStyle.TYPE_BODY, AppStyle.VALUE);
+    AppStyle.setTypeface(hdrLabel, AppStyle.FONT_MEDIUM);
+    hdrLabel.setTag("export.hdr.label");
+    hdrRow.addView(hdrLabel, new LinearLayout.LayoutParams(0, -2, 1));
+    hdrSwitch = new Switch(getContext());
+    AppStyle.styleSwitch(hdrSwitch);
+    hdrSwitch.setTag("export.hdr.switch");
+    hdrSwitch.setChecked(hdr);
+    hdrSwitch.setEnabled(hdrSupported && ExportOptions.HDR_ENCODING_READY);
+    hdrSwitch.setOnCheckedChangeListener(
+        (view, checked) -> {
+          if (hdr == checked) return;
+          hdr = checked;
+          listener.onHdrChanged(checked);
+          refresh();
+        });
+    hdrRow.addView(hdrSwitch, new LinearLayout.LayoutParams(-2, -2));
+    qualityPanel.addView(hdrRow);
+    hdrNote = text("", AppStyle.TYPE_LABEL, AppStyle.MUTED);
+    hdrNote.setTag("export.hdr.note");
+    hdrNote.setLineSpacing(dp(3), 1);
+    qualityPanel.addView(hdrNote);
+
+    if (ExportOptions.HDR_CONTAINER_UI_VISIBLE) {
+      hdrFormatPanel = column();
+      hdrFormatPanel.setTag("export.hdr.format");
+      hdrFormatPanel.setPadding(0, dp(10), 0, 0);
+      hdrFormatPanel.addView(heading("HDR 格式"));
+      gap(hdrFormatPanel, 8);
+      hdrFormatBar =
+          new SlidingTabBar(getContext(), SlidingTabBar.Variant.EXPORT_RAIL)
+              .setRadioSemantics(true)
+              .setAdaptiveVertical(true)
+              .setTabTextSizeSp(AppStyle.TYPE_LABEL);
+      String[] hdrFormats = {"通用 · JPEG", "Apple · HEIC"};
+      hdrFormatBar.setItems(
+          hdrFormats,
+          hdrHeic ? 1 : 0,
+          index -> {
+            if (index == 1 && !ExportOptions.HDR_HEIC_READY) {
+              hdrFormatBar.select(0, true);
+              return;
+            }
+            boolean heic = index == 1;
+            if (hdrHeic == heic) return;
+            hdrHeic = heic;
+            listener.onHdrContainerChanged(heic);
+            refresh();
+          });
+      hdrFormatBar.setItemTag(0, "export.hdr.format.jpeg");
+      hdrFormatBar.setItemTag(1, "export.hdr.format.heic");
+      hdrFormatBar.getTabView(1).setEnabled(ExportOptions.HDR_HEIC_READY);
+      hdrFormatBar.getTabView(1).setAlpha(ExportOptions.HDR_HEIC_READY ? 1f : .45f);
+      hdrFormatPanel.addView(hdrFormatBar, new LinearLayout.LayoutParams(-1, -2));
+      qualityPanel.addView(hdrFormatPanel);
+    }
     content.addView(qualityPanel);
 
     lossless = text("无损输出\n保留 16 位色深，适合后续编辑", AppStyle.TYPE_BODY, AppStyle.MUTED);
@@ -313,6 +392,31 @@ final class ExportSheet extends Dialog {
     }
     boolean jpeg = format == ExportOptions.JPEG;
     qualityPanel.setVisibility(jpeg ? View.VISIBLE : View.GONE);
+    if (hdrRow != null)
+      hdrRow.setVisibility(hdrSupported ? View.VISIBLE : View.GONE);
+    if (hdrNote != null) {
+      boolean hdrVisible = hdrSupported && hdr && ExportOptions.HDR_ENCODING_READY;
+      boolean synthetic = hdrVisible && !hdrFilmSupported;
+      hdrNote.setVisibility(hdrVisible ? View.VISIBLE : View.GONE);
+      hdrNote.setText(
+          synthetic
+              ? "黑白/正片没有相纸 EDR；HDR 为高光增强，不会增加细节"
+              : "HDR 屏上高光更亮；微信、小红书等平台可能只显示普通照片");
+    }
+    if (hdrFormatPanel != null) {
+      boolean hdrVisible = hdrSupported && hdr && ExportOptions.HDR_ENCODING_READY;
+      hdrFormatPanel.setVisibility(hdrVisible ? View.VISIBLE : View.GONE);
+      if (hdrFormatBar != null) {
+        hdrFormatBar.select(hdrHeic ? 1 : 0, false);
+        hdrFormatBar.setTabsEnabled(!exporting);
+        hdrFormatBar.getTabView(1).setEnabled(!exporting && ExportOptions.HDR_HEIC_READY);
+      }
+    }
+    if (hdrSwitch != null) {
+      boolean hdrReady = !exporting && hdrSupported && ExportOptions.HDR_ENCODING_READY;
+      hdrSwitch.setEnabled(hdrReady);
+      hdrSwitch.setAlpha(hdrReady ? 1f : .45f);
+    }
     lossless.setVisibility(jpeg ? View.GONE : View.VISIBLE);
     share.setVisibility(jpeg ? View.VISIBLE : View.GONE);
     if (animateSwap && AppMotion.enabled()) {
@@ -364,8 +468,19 @@ final class ExportSheet extends Dialog {
   private void submit(boolean sharing) {
     if (closed || submitted || sharing && format != ExportOptions.JPEG) return;
     submitted = true;
+    boolean useHdr =
+        !sharing
+            && format == ExportOptions.JPEG
+            && hdr
+            && hdrSupported
+            && ExportOptions.HDR_ENCODING_READY;
+    int hdrContainer =
+        useHdr && hdrHeic && ExportOptions.HDR_HEIC_READY
+            ? ExportOptions.HDR_CONTAINER_HEIC
+            : ExportOptions.HDR_CONTAINER_JPEG;
     ExportOptions options =
-        new ExportOptions(sharing ? ExportOptions.SHARE_JPEG : format, quality);
+        new ExportOptions(
+            sharing ? ExportOptions.SHARE_JPEG : format, quality, 0, useHdr, hdrContainer);
     beginExport(sharing);
     if (!listener.export(options)) dismiss();
   }
@@ -389,7 +504,12 @@ final class ExportSheet extends Dialog {
   private String activeSpecSummary() {
     if (format == ExportOptions.PNG) return "PNG · 16 位";
     if (format == ExportOptions.TIFF) return "TIFF · 16 位";
-    return "JPEG · " + ExportOptions.qualityLabel(quality);
+    String summary = "JPEG · " + ExportOptions.qualityLabel(quality);
+    if (hdr && hdrSupported && ExportOptions.HDR_ENCODING_READY) {
+      String container = hdrHeic && ExportOptions.HDR_HEIC_READY ? "HEIC" : "JPEG";
+      summary = "HDR · " + container + " · " + ExportOptions.qualityLabel(quality);
+    }
+    return summary;
   }
 
   private void startDotPulse() {
@@ -427,6 +547,8 @@ final class ExportSheet extends Dialog {
     cancelButton.setFocusable(false);
     if (formatBar != null) formatBar.setTabsEnabled(false);
     if (qualityBar != null) qualityBar.setTabsEnabled(false);
+    if (hdrSwitch != null) hdrSwitch.setEnabled(false);
+    if (hdrFormatBar != null) hdrFormatBar.setTabsEnabled(false);
     content.setAlpha(.45f);
     idleFooter.setVisibility(View.GONE);
     progressFooter.setVisibility(View.VISIBLE);
@@ -511,6 +633,16 @@ final class ExportSheet extends Dialog {
     cancelButton.setFocusable(true);
     if (formatBar != null) formatBar.setTabsEnabled(true);
     if (qualityBar != null) qualityBar.setTabsEnabled(true);
+    if (hdrSwitch != null) {
+      boolean hdrReady = hdrSupported && ExportOptions.HDR_ENCODING_READY;
+      hdrSwitch.setEnabled(hdrReady);
+      hdrSwitch.setAlpha(hdrReady ? 1f : .45f);
+    }
+    if (hdrFormatBar != null) {
+      hdrFormatBar.setTabsEnabled(true);
+      hdrFormatBar.getTabView(1).setEnabled(ExportOptions.HDR_HEIC_READY);
+      hdrFormatBar.getTabView(1).setAlpha(ExportOptions.HDR_HEIC_READY ? 1f : .45f);
+    }
     if (sheetHost != null) sheetHost.setDismissible(true);
     setCancelable(true);
     setCanceledOnTouchOutside(true);
@@ -605,7 +737,7 @@ final class ExportSheet extends Dialog {
     refresh();
   }
 
-  /** Mirrors the native PNG16 encoder: filter byte 0, RGB 16-bit, zlib level 3. */
+  /** Mirrors the native PNG16 encoder: filter byte 1 (Sub), RGB 16-bit, zlib level 1. */
   private double estimatePngRatio(Bitmap source) {
     Bitmap sample = null;
     Deflater deflater = null;
@@ -618,22 +750,35 @@ final class ExportSheet extends Dialog {
       sample.getPixels(pixels, 0, width, 0, 0, width, height);
       int rowBytes = width * 6 + 1;
       byte[] raw = new byte[rowBytes * height];
+      int rng = 314159;
       for (int y = 0; y < height; y++) {
         int row = y * rowBytes;
-        raw[row] = 0;
+        raw[row] = 1;
+        int pr0 = 0, pr1 = 0, pg0 = 0, pg1 = 0, pb0 = 0, pb1 = 0;
         for (int x = 0; x < width; x++) {
+          rng = rng * 1664525 + 1013904223;
           int color = pixels[y * width + x];
           int p = row + 1 + x * 6;
-          int r = (color >> 16) & 255, g = (color >> 8) & 255, b = color & 255;
-          raw[p] = (byte) r;
-          raw[p + 1] = (byte) r;
-          raw[p + 2] = (byte) g;
-          raw[p + 3] = (byte) g;
-          raw[p + 4] = (byte) b;
-          raw[p + 5] = (byte) b;
+          int r0 = (color >> 16) & 255, g0 = (color >> 8) & 255, b0 = color & 255;
+          int low = (rng >>> 24) & 255;
+          int r1 = (r0 + low) & 255;
+          int g1 = (g0 + ((rng >>> 16) & 255)) & 255;
+          int b1 = (b0 + ((rng >>> 8) & 255)) & 255;
+          raw[p] = (byte) (r0 - pr0);
+          raw[p + 1] = (byte) (r1 - pr1);
+          raw[p + 2] = (byte) (g0 - pg0);
+          raw[p + 3] = (byte) (g1 - pg1);
+          raw[p + 4] = (byte) (b0 - pb0);
+          raw[p + 5] = (byte) (b1 - pb1);
+          pr0 = r0;
+          pr1 = r1;
+          pg0 = g0;
+          pg1 = g1;
+          pb0 = b0;
+          pb1 = b1;
         }
       }
-      deflater = new Deflater(3);
+      deflater = new Deflater(1);
       deflater.setInput(raw);
       deflater.finish();
       byte[] buffer = new byte[32 * 1024];

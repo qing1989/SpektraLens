@@ -8,17 +8,31 @@
 #include "output.hpp"
 #include "platform.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <bit>
 #include <cctype>
+#include <cerrno>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <exception>
+#include <filesystem>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <system_error>
 #include <thread>
 #include <vector>
 #include <zlib.h>
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+#ifndef _WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 namespace mobile {
 namespace {
@@ -202,7 +216,17 @@ void apply_foliage_guard_pixel(float c[3], float w_src, float h_src) {
     c[1] = lut.to_srgb(g_out);
     c[2] = lut.to_srgb(b_out);
 }
-uint16_t quant(float x) { return uint16_t(std::lround(sat(x) * 65535.f)); }
+inline uint16_t quant(float x) { return uint16_t(sat(x) * 65535.f + .5f); }
+inline uint8_t u16_to_u8(uint16_t v) {
+    const uint32_t t = uint32_t(v) + 128u;
+    return uint8_t((t - (t >> 8)) >> 8);
+}
+#if defined(__ARM_NEON) || defined(__aarch64__)
+inline uint8x8_t u16_to_u8_neon(uint16x8_t v) {
+    const uint16x8_t t = vqaddq_u16(v, vdupq_n_u16(128));
+    return vshrn_n_u16(vsubq_u16(t, vshrq_n_u16(t, 8)), 8);
+}
+#endif
 
 // Full-size exports run these pixel loops over 24-50 MP on the CPU, and every row of those
 // loops is independent. Keep previews and thumbnails on the calling thread so a slider drag
@@ -217,11 +241,20 @@ static void for_each_row(uint32_t rows, uint32_t width, Fn fn) {
     }
     const uint32_t count = std::min(workers, rows);
     std::atomic<uint32_t> next{0};
+    std::exception_ptr first_error;
+    std::mutex error_mu;
     auto work = [&] {
-        for (;;) {
-            const uint32_t y = next.fetch_add(1, std::memory_order_relaxed);
-            if (y >= rows) return;
-            fn(y);
+        constexpr uint32_t kChunk = 16;
+        try {
+            for (;;) {
+                const uint32_t y0 = next.fetch_add(kChunk, std::memory_order_relaxed);
+                if (y0 >= rows) return;
+                const uint32_t y1 = std::min(rows, y0 + kChunk);
+                for (uint32_t y = y0; y < y1; ++y) fn(y);
+            }
+        } catch (...) {
+            std::lock_guard<std::mutex> lock(error_mu);
+            if (!first_error) first_error = std::current_exception();
         }
     };
     std::vector<std::thread> pool;
@@ -236,6 +269,7 @@ static void for_each_row(uint32_t rows, uint32_t width, Fn fn) {
     }
     work();
     for (auto &thread : pool) thread.join();
+    if (first_error) std::rethrow_exception(first_error);
 }
 
 // Scan-side light added to the developed image. Legacy recipes keep their
@@ -504,7 +538,9 @@ struct LightLeak {
         const int opposite = filmBorder ? (fromRight ? left : right) : 0;
         const int yBegin = filmBorder ? -top : 0;
         const int yEnd = filmBorder ? int(out.height) - top : height;
-        for (int y = yBegin; y < yEnd; ++y) {
+        if (yEnd <= yBegin) return;
+        for_each_row(uint32_t(yEnd - yBegin), uint32_t(width), [&](uint32_t row) {
+            const int y = yBegin + int(row);
             const float t = (y + .5f) / height;
             const float wave = .012f * std::sin(2 * pi * t + phase)
                              + .005f * std::sin(6 * pi * t - phase);
@@ -522,7 +558,7 @@ struct LightLeak {
                 pixel[1] = blend(pixel[1], green, mix);
                 pixel[2] = blend(pixel[2], blue, mix);
             }
-        }
+        });
     }
 };
 
@@ -577,9 +613,14 @@ struct Curve {
 
 struct Grade {
     bool enabled = true, curves = false, hsl = false;
+    bool has_contrast = false, has_brightness = false, has_sh = false, has_bw = false,
+         has_balance = false, has_tone2 = false;
     float wb[3], gain, contrast, brightness, shadows, highlights, black, white, saturation,
         vignette, midpoint;
+    float wb_gain[3]{}, contrast_mul = 1.f, brightness_exp = 1.f, inv_bw_span = 1.f;
+    float vignette_lo = 0.f, vignette_lo2 = 0.f, vignette_inv_span = 1.f;
     float balance[4][3]{}, lum[4]{}, hues[8]{}, sats[8]{}, lights[8]{};
+    std::array<float, 4097> brightness_lut{};
     Curve rgb, yl, r, g, b;
     explicit Grade(const spk::Json &j)
         : rgb(j.at("curve_rgb")), yl(j.at("curve_luma")), r(j.at("curve_r")), g(j.at("curve_g")),
@@ -591,15 +632,30 @@ struct Grade {
         wb[1] = 1 - tint * .12f;
         wb[2] = 1 - temp * .18f + tint * .06f;
         gain = std::pow(2.f, num(j, "grade_exposure", 0, -5, 5) / 2.2f);
+        for (int k = 0; k < 3; ++k) wb_gain[k] = wb[k] * gain;
         contrast = num(j, "grade_contrast", 0, -50, 50) / 100;
+        contrast_mul = 1 + contrast * 1.2f;
+        has_contrast = contrast != 0;
         brightness = num(j, "grade_brightness", 0, -50, 50) / 100;
+        brightness_exp = 1 / (1 + brightness * .8f);
+        has_brightness = brightness != 0;
+        if (has_brightness) {
+            for (int i = 0; i <= 4096; ++i)
+                brightness_lut[i] = std::pow(float(i) / 4096.f, brightness_exp);
+        }
         shadows = num(j, "grade_shadows", 0, -100, 100) / 100;
         highlights = num(j, "grade_highlights", 0, -100, 100) / 100;
+        has_sh = shadows != 0 || highlights != 0;
         black = num(j, "grade_black", 0, 0, 50) / 100;
         white = num(j, "grade_white", 0, 0, 50) / 100;
+        has_bw = black != 0 || white != 0;
+        inv_bw_span = 1.f / std::max(1 - black - white, .05f);
         saturation = 1 + num(j, "grade_saturation", 0, -100, 100) / 100;
         vignette = num(j, "grade_vignette", 0, -100, 100) / 100;
         midpoint = num(j, "grade_vignette_midpoint", 50, 0, 100) / 100;
+        vignette_lo = midpoint * 1.2f;
+        vignette_lo2 = vignette_lo * vignette_lo;
+        vignette_inv_span = 1.f / std::max(1.5f - vignette_lo, 1e-6f);
         curves = rgb.active || yl.active || r.active || g.active || b.active;
         const char *zones[] = {"master", "shadows", "midtones", "highlights"};
         for (int i = 0; i < 4; i++) {
@@ -607,9 +663,13 @@ struct Grade {
             float h = num(j, (root + "_hue").c_str(), 0, 0, 360) * pi / 180;
             float s = num(j, (root + "_saturation").c_str(), 0, 0, 100) / 400;
             lum[i] = num(j, (root + "_luminance").c_str(), 0, -100, 100) / 400;
-            for (int k = 0; k < 3; k++)
+            if (std::fabs(lum[i]) > 1e-6f) has_balance = true;
+            for (int k = 0; k < 3; k++) {
                 balance[i][k] = std::cos(h - k * 2 * pi / 3) * s;
+                if (std::fabs(balance[i][k]) > 1e-6f) has_balance = true;
+            }
         }
+        has_tone2 = std::fabs(saturation - 1.f) > 1e-6f || has_balance;
         const char *bands[] = {"red",  "orange", "yellow", "green",
                                "cyan", "blue",   "purple", "magenta"};
         for (int i = 0; i < 8; i++) {
@@ -629,47 +689,63 @@ struct Grade {
         if (curves || hsl) return false;
         if (std::fabs(wb[0] - 1) > 1e-6f || std::fabs(wb[1] - 1) > 1e-6f ||
             std::fabs(wb[2] - 1) > 1e-6f) return false;
-        if (std::fabs(gain - 1) > 1e-6f || std::fabs(contrast) > 1e-6f ||
-            std::fabs(brightness) > 1e-6f || std::fabs(shadows) > 1e-6f ||
-            std::fabs(highlights) > 1e-6f || std::fabs(black) > 1e-6f ||
-            std::fabs(white) > 1e-6f || std::fabs(saturation - 1) > 1e-6f ||
+        if (std::fabs(gain - 1) > 1e-6f || has_contrast || has_brightness || has_sh ||
+            has_bw || std::fabs(saturation - 1) > 1e-6f ||
             std::fabs(vignette) > 1e-6f) return false;
-        for (int i = 0; i < 4; i++) {
-            if (std::fabs(lum[i]) > 1e-6f) return false;
-            for (int k = 0; k < 3; k++)
-                if (std::fabs(balance[i][k]) > 1e-6f) return false;
-        }
-        return true;
+        return !has_balance;
+    }
+
+    float apply_brightness_lut(float x) const {
+        if (x <= 0.f) return 0.f;
+        if (x >= 1.f) return std::pow(x, brightness_exp);
+        const float pos = x * 4096.f;
+        const int idx = std::min(int(pos), 4095);
+        const float frac = pos - float(idx);
+        return brightness_lut[idx] + (brightness_lut[idx + 1] - brightness_lut[idx]) * frac;
     }
 
     void apply(float c[3], float u, float v) const {
         if (!enabled)
             return;
         for (int k = 0; k < 3; k++) {
-            c[k] *= wb[k] * gain;
-            if (contrast != 0)
-                c[k] = (c[k] - .4614f) * (1 + contrast * 1.2f) + .4614f;
-            if (brightness != 0)
-                c[k] = std::pow(std::max(0.f, c[k]), 1 / (1 + brightness * .8f));
+            float v_k = c[k] * wb_gain[k];
+            if (has_contrast)
+                v_k = (v_k - .4614f) * contrast_mul + .4614f;
+            if (has_brightness)
+                v_k = apply_brightness_lut(v_k);
+            c[k] = v_k;
         }
-        float pos = sat(tonepos(luma(c))), ws = (1 - pos) * (1 - pos), wh = pos * pos;
-        float wh_lift = smooth(.45f, .95f, pos);
-        for (int k = 0; k < 3; k++) {
-            c[k] += shadows * .25f * ws * std::max(0.f, 1 - c[k]);
-            c[k] += highlights > 0
-                        ? highlights * .78f * wh_lift * std::max(0.f, 1 - c[k])
-                        : highlights * .25f * wh * c[k];
-            c[k] = (c[k] - black) / std::max(1 - black - white, .05f);
+        if (has_sh) {
+            const float pos = sat(tonepos(luma(c))), ws = (1 - pos) * (1 - pos), wh = pos * pos;
+            const float wh_lift = highlights > 0 ? smooth(.45f, .95f, pos) : 0.f;
+            for (int k = 0; k < 3; k++) {
+                c[k] += shadows * .25f * ws * std::max(0.f, 1 - c[k]);
+                c[k] += highlights > 0
+                            ? highlights * .78f * wh_lift * std::max(0.f, 1 - c[k])
+                            : highlights * .25f * wh * c[k];
+            }
         }
-        float l = luma(c);
-        pos = sat(tonepos(l));
-        ws = (1 - pos) * (1 - pos);
-        wh = pos * pos;
-        float wm = std::max(1 - ws - wh, 0.f);
-        for (int k = 0; k < 3; k++) {
-            c[k] = l + (c[k] - l) * saturation;
-            c[k] += balance[0][k] + balance[1][k] * ws + balance[2][k] * wm + balance[3][k] * wh;
-            c[k] *= 1 + lum[0] + lum[1] * ws + lum[2] * wm + lum[3] * wh;
+        if (has_bw) {
+            for (int k = 0; k < 3; k++)
+                c[k] = (c[k] - black) * inv_bw_span;
+        }
+        if (has_tone2) {
+            const float l = luma(c);
+            if (!has_balance) {
+                for (int k = 0; k < 3; k++)
+                    c[k] = l + (c[k] - l) * saturation;
+            } else {
+                const float pos = sat(tonepos(l));
+                const float ws = (1 - pos) * (1 - pos), wh = pos * pos;
+                const float wm = std::max(1 - ws - wh, 0.f);
+                const float mul = 1 + lum[0] + lum[1] * ws + lum[2] * wm + lum[3] * wh;
+                for (int k = 0; k < 3; k++) {
+                    c[k] = l + (c[k] - l) * saturation;
+                    c[k] += balance[0][k] + balance[1][k] * ws + balance[2][k] * wm +
+                            balance[3][k] * wh;
+                    c[k] *= mul;
+                }
+            }
         }
         if (hsl) {
             for (int k = 0; k < 3; k++)
@@ -741,10 +817,15 @@ struct Grade {
             c[2] = b.apply(c[2]);
         }
         if (vignette != 0) {
-            float dx = (u - .5f) * 2, dy = (v - .5f) * 2;
-            float f = smooth(midpoint * 1.2f, 1.5f, std::sqrt(dx * dx + dy * dy));
-            for (int k = 0; k < 3; k++)
-                c[k] *= 1 + vignette * f * .9f;
+            const float dx = (u - .5f) * 2, dy = (v - .5f) * 2;
+            const float r2 = dx * dx + dy * dy;
+            if (r2 > vignette_lo2) {
+                const float t = sat((std::sqrt(r2) - vignette_lo) * vignette_inv_span);
+                const float f = t * t * (3 - 2 * t);
+                const float scale = 1 + vignette * f * .9f;
+                for (int k = 0; k < 3; k++)
+                    c[k] *= scale;
+            }
         }
     }
 };
@@ -896,7 +977,18 @@ void blur(std::vector<float> &v, int w, int h, int r, int passes = 1) {
     }
 }
 
-void date(Image16 &im, const spk::Json &j, int ix, int iy, int iw, int ih) {
+struct DateCoverage {
+    int ox = 0, oy = 0, w = 0, h = 0;
+    std::vector<uint8_t> weight;
+
+    uint8_t sample(int x, int y) const {
+        if (weight.empty() || x < ox || y < oy || x >= ox + w || y >= oy + h) return 0;
+        return weight[size_t(y - oy) * w + size_t(x - ox)];
+    }
+};
+
+void date(Image16 &im, const spk::Json &j, int ix, int iy, int iw, int ih,
+          DateCoverage *coverage = nullptr) {
     if (!j.at("date_enabled").as_bool())
         return;
     std::string value = j.at("date_text").as_string();
@@ -977,6 +1069,13 @@ void date(Image16 &im, const spk::Json &j, int ix, int iy, int iw, int ih) {
     constexpr float kHaloCap = .78f;
     constexpr float inv65535 = 1.f / 65535.f;
     const float core_strength = std::min(1.f, strength * 1.12f);
+    if (coverage) {
+        coverage->ox = ox;
+        coverage->oy = oy;
+        coverage->w = mw;
+        coverage->h = mh;
+        coverage->weight.assign(size_t(mw) * mh, 0);
+    }
     for (int py = 0; py < mh; py++) {
         int y = oy + py;
         if (y < 0 || y >= int(im.height)) continue;
@@ -993,6 +1092,10 @@ void date(Image16 &im, const spk::Json &j, int ix, int iy, int iw, int ih) {
                 ? kHaloCap * (1.f - std::exp(-(g_raw * strength) / kHaloCap)) : 0.f;
             const float inv_g = g_raw > 1e-6f ? 1.f / g_raw : 0.f;
             const float core_a = std::min(1.f, core * core_strength);
+            if (coverage) {
+                coverage->weight[i] =
+                    uint8_t(std::lround(std::clamp(std::max(core, halo_e), 0.f, 1.f) * 255.f));
+            }
             auto *p = &im.rgba[(size_t(y) * im.width + x) * 4];
             for (int k = 0; k < 3; k++) {
                 const float halo_c = (gn * c_near[k] + gm * c_mid[k] + gf * c_far[k]) * inv_g;
@@ -1014,20 +1117,6 @@ void paper_caption(Image16 &im, const FrameLayout &f, const spk::Json &j, uint32
                  gray, 1);
         }
     }
-}
-void png_chunk(std::vector<uint8_t> &out, const char *type, const uint8_t *data, size_t n) {
-    auto be = [&](uint32_t v) {
-        out.push_back(uint8_t(v >> 24));
-        out.push_back(uint8_t(v >> 16));
-        out.push_back(uint8_t(v >> 8));
-        out.push_back(uint8_t(v));
-    };
-    be(uint32_t(n));
-    size_t start = out.size();
-    out.insert(out.end(), type, type + 4);
-    if (n)
-        out.insert(out.end(), data, data + n);
-    be(uint32_t(crc32(0, out.data() + start, uInt(n + 4))));
 }
 } // namespace
 
@@ -1086,7 +1175,34 @@ bool identity_geometry(const Geometry &geo) {
 bool date_active(const spk::Json &edits) {
     return edits.at("date_enabled").as_bool() && !edits.at("date_text").as_string().empty();
 }
+bool identity_non_geometry(const spk::Json &edits, const Grade &grade, bool frame_identity,
+                           const LightLeak &leak, const SeasonalOverlay &seasonal,
+                           const FoliageGateMap *foliage_gate) {
+    const bool silver_edr = edits.at("silver_highlight_edr").as_bool();
+    const bool guard = !silver_edr && foliage_gate && foliage_gate->active();
+    return !silver_edr && !guard && grade.identity() && frame_identity
+        && !date_active(edits) && !leak.active() && !seasonal.active();
+}
 }  // namespace
+
+bool is_identity_edits(const spk::Json &edits, const FoliageGateMap *foliage_gate) {
+    const float gx = num(edits, "geo_x", 0, 0, .999);
+    const float gy = num(edits, "geo_y", 0, 0, .999);
+    const float gw = num(edits, "geo_w", 1, .001, 1);
+    const float gh = num(edits, "geo_h", 1, .001, 1);
+    const float ga = num(edits, "geo_angle", 0, -45, 45);
+    const int turns = ((edits.at("geo_turns").as_int() % 4) + 4) % 4;
+    if (gx != 0.f || gy != 0.f || gw < 1.f || gh < 1.f || ga != 0.f || turns != 0 ||
+        edits.at("geo_flip_h").as_bool() || edits.at("geo_flip_v").as_bool()) {
+        return false;
+    }
+    const std::string &edge_style = edits.at("edge_style").as_string();
+    const bool frame_identity = edge_style.empty() || edge_style == "none";
+    Grade grade(edits);
+    LightLeak leak(edits);
+    SeasonalOverlay seasonal(edits);
+    return identity_non_geometry(edits, grade, frame_identity, leak, seasonal, foliage_gate);
+}
 
 FoliageGateMap build_foliage_gate(const float *rgb, uint32_t width, uint32_t height,
                                   bool linear_prophoto) {
@@ -1105,10 +1221,12 @@ FoliageGateMap build_foliage_gate(const float *rgb, uint32_t width, uint32_t hei
     map.data.assign(size_t(gw) * gh * 2, 0);
     const auto &lut = silver_edr_lut();
     const bool exact = (gw == width && gh == height);
-    for (uint32_t gy = 0; gy < gh; ++gy) {
+    std::atomic<bool> found{false};
+    for_each_row(gh, gw * 4, [&](uint32_t gy) {
         const uint32_t sy = exact ? gy : std::min(height - 1, uint32_t((gy + .5) * double(height) / double(gh)));
         const float *src_row = rgb + size_t(sy) * width * 3;
         uint8_t *dst_row = &map.data[size_t(gy) * gw * 2];
+        bool row_has_green = false;
         for (uint32_t gx = 0; gx < gw; ++gx) {
             const uint32_t sx = exact ? gx : std::min(width - 1, uint32_t((gx + .5) * double(width) / double(gw)));
             const float *p = src_row + size_t(sx) * 3;
@@ -1138,9 +1256,11 @@ FoliageGateMap build_foliage_gate(const float *rgb, uint32_t width, uint32_t hei
             const int hq = int(std::lround(sat((h_s - kFoliageHueMin) / kFoliageHueSpan) * 255.f));
             dst_row[size_t(gx) * 2] = uint8_t(gq);
             dst_row[size_t(gx) * 2 + 1] = uint8_t(hq);
-            map.has_green = true;
+            row_has_green = true;
         }
-    }
+        if (row_has_green) found.store(true, std::memory_order_relaxed);
+    });
+    map.has_green = found.load(std::memory_order_relaxed);
     if (!map.has_green) map.clear();
     return map;
 }
@@ -1166,10 +1286,11 @@ static void analyze_photo(PreviewAnalysis &analysis, const Image16 &image,
     }
 }
 
-Image16 apply_edits(const uint16_t *pixels, uint32_t w, uint32_t h, uint32_t stride,
-                    const spk::Json &edits, bool transparent_frame,
-                    const FoliageGateMap *foliage_gate, const std::string &resources,
-                    PreviewAnalysis *analysis, bool analysis_only) {
+static Image16 apply_edits_impl(const uint16_t *pixels, uint32_t w, uint32_t h, uint32_t stride,
+                                const spk::Json &edits, bool transparent_frame,
+                                const FoliageGateMap *foliage_gate, const std::string &resources,
+                                PreviewAnalysis *analysis, bool analysis_only,
+                                DateCoverage *date_cov) {
     if (!w || !h || !pixels)
         throw std::runtime_error("No rendered pixels");
     Geometry geo(edits, w, h);
@@ -1183,8 +1304,8 @@ Image16 apply_edits(const uint16_t *pixels, uint32_t w, uint32_t h, uint32_t str
         throw std::runtime_error("Edited output exceeds 300 megapixels");
     // Keep this predicate in sync with every visual key consumed below. A new overlay or
     // crop field must make identity() false, otherwise the fast path would silently skip it.
-    if (identity_geometry(geo) && !silver_edr && !guard && grade.identity() && f.identity()
-        && !date_active(edits) && !leak.active() && !seasonal.active()) {
+    if (identity_geometry(geo) &&
+        identity_non_geometry(edits, grade, f.identity(), leak, seasonal, foliage_gate)) {
         Image16 out;
         out.width = w;
         out.height = h;
@@ -1228,12 +1349,21 @@ Image16 apply_edits(const uint16_t *pixels, uint32_t w, uint32_t h, uint32_t str
         }
     };
     if (!f.identity()) {
-        for (uint32_t y = 0; y < f.top; ++y) fill_span(y, 0, out.width);
-        for (uint32_t y = f.top; y < f.top + geo.out_h; ++y) {
-            if (f.left > 0) fill_span(y, 0, f.left);
-            if (f.left + geo.out_w < out.width) fill_span(y, f.left + geo.out_w, out.width);
+        const uint32_t middle_end = f.top + geo.out_h;
+        const uint32_t right_begin = f.left + geo.out_w;
+        auto fill_row = [&](uint32_t y) {
+            if (y < f.top || y >= middle_end) {
+                fill_span(y, 0, out.width);
+            } else {
+                if (f.left > 0) fill_span(y, 0, f.left);
+                if (right_begin < out.width) fill_span(y, right_begin, out.width);
+            }
+        };
+        if (uint64_t(out.width) * out.height >= 2000000ull) {
+            for_each_row(out.height, out.width, fill_row);
+        } else {
+            for (uint32_t y = 0; y < out.height; ++y) fill_row(y);
         }
-        for (uint32_t y = f.top + geo.out_h; y < out.height; ++y) fill_span(y, 0, out.width);
     }
     const bool id_geo = identity_geometry(geo);
     if (id_geo && !silver_edr && !guard && grade.identity()) {
@@ -1246,32 +1376,94 @@ Image16 apply_edits(const uint16_t *pixels, uint32_t w, uint32_t h, uint32_t str
     } else if (id_geo) {
         constexpr float inv65535 = 1.f / 65535.f;
         const float inv_w = 1.f / float(w), inv_h = 1.f / float(h);
+        const bool grade_active = !grade.identity();
         const bool exact_gate = guard && foliage_gate->width == w && foliage_gate->height == h;
+        const bool skip_non_green = !silver_edr && !grade_active && guard;
         for_each_row(h, w, [&](uint32_t y) {
             const float ny = (y + .5f) * inv_h;
             const auto *src = pixels + size_t(y) * stride * 4;
             auto *dst = &out.rgba[(size_t(y + f.top) * out.width + f.left) * 4];
-            const uint8_t *gate_row = exact_gate ? &foliage_gate->data[size_t(y) * w * 2] : nullptr;
-            for (uint32_t x = 0; x < w; ++x, src += 4, dst += 4) {
-                float c[3] = {src[0] * inv65535, src[1] * inv65535, src[2] * inv65535};
-                if (silver_edr) apply_silver_highlight_edr(c);
-                if (exact_gate) {
+            if (exact_gate) {
+                const uint8_t *gate_row = &foliage_gate->data[size_t(y) * w * 2];
+                for (uint32_t x = 0; x < w; ++x, src += 4, dst += 4) {
                     const uint8_t gq = gate_row[size_t(x) * 2];
+                    if (skip_non_green && gq == 0) {
+                        dst[0] = src[0];
+                        dst[1] = src[1];
+                        dst[2] = src[2];
+                        dst[3] = 65535;
+                        continue;
+                    }
+                    float c[3] = {src[0] * inv65535, src[1] * inv65535, src[2] * inv65535};
+                    if (silver_edr) apply_silver_highlight_edr(c);
                     if (gq > 0) {
                         apply_foliage_guard_pixel(
                             c, gq * (1.f / 255.f),
                             kFoliageHueMin + gate_row[size_t(x) * 2 + 1] * (kFoliageHueSpan / 255.f));
                     }
-                } else if (guard) {
-                    float w_src, h_src;
-                    if (sample_foliage_gate(*foliage_gate, double(x), double(y), w, h, w_src, h_src))
-                        apply_foliage_guard_pixel(c, w_src, h_src);
+                    if (grade_active) grade.apply(c, (x + .5f) * inv_w, ny);
+                    dst[0] = quant(c[0]);
+                    dst[1] = quant(c[1]);
+                    dst[2] = quant(c[2]);
+                    dst[3] = 65535;
                 }
-                grade.apply(c, (x + .5f) * inv_w, ny);
-                dst[0] = quant(c[0]);
-                dst[1] = quant(c[1]);
-                dst[2] = quant(c[2]);
-                dst[3] = 65535;
+            } else if (guard) {
+                const uint32_t gw = foliage_gate->width, gh = foliage_gate->height;
+                const float gy = std::clamp(float((double(y) + .5) * double(gh) / double(h) - .5),
+                                            0.f, float(gh - 1));
+                const uint32_t y0 = uint32_t(gy);
+                const uint32_t y1 = std::min(y0 + 1, gh - 1);
+                const float fy = gy - float(y0);
+                const float w0y = 1.f - fy;
+                const uint8_t *grow0 = &foliage_gate->data[size_t(y0) * gw * 2];
+                const uint8_t *grow1 = &foliage_gate->data[size_t(y1) * gw * 2];
+                for (uint32_t x = 0; x < w; ++x, src += 4, dst += 4) {
+                    const float gx = std::clamp(float((double(x) + .5) * double(gw) / double(w) - .5),
+                                                0.f, float(gw - 1));
+                    const uint32_t x0 = uint32_t(gx);
+                    const uint32_t x1 = std::min(x0 + 1, gw - 1);
+                    const float fx = gx - float(x0);
+                    const float w00 = (1.f - fx) * w0y, w10 = fx * w0y;
+                    const float w01 = (1.f - fx) * fy, w11 = fx * fy;
+                    const uint8_t *p00 = grow0 + size_t(x0) * 2;
+                    const uint8_t *p10 = grow0 + size_t(x1) * 2;
+                    const uint8_t *p01 = grow1 + size_t(x0) * 2;
+                    const uint8_t *p11 = grow1 + size_t(x1) * 2;
+                    const float g00 = w00 * p00[0], g10 = w10 * p10[0];
+                    const float g01 = w01 * p01[0], g11 = w11 * p11[0];
+                    const float gsum = g00 + g10 + g01 + g11;
+                    if (skip_non_green && gsum <= .5f) {
+                        dst[0] = src[0];
+                        dst[1] = src[1];
+                        dst[2] = src[2];
+                        dst[3] = 65535;
+                        continue;
+                    }
+                    float c[3] = {src[0] * inv65535, src[1] * inv65535, src[2] * inv65535};
+                    if (silver_edr) apply_silver_highlight_edr(c);
+                    if (gsum > .5f) {
+                        const float h_q =
+                            (g00 * p00[1] + g10 * p10[1] + g01 * p01[1] + g11 * p11[1]) / gsum;
+                        apply_foliage_guard_pixel(
+                            c, gsum * (1.f / 255.f),
+                            kFoliageHueMin + h_q * (kFoliageHueSpan / 255.f));
+                    }
+                    if (grade_active) grade.apply(c, (x + .5f) * inv_w, ny);
+                    dst[0] = quant(c[0]);
+                    dst[1] = quant(c[1]);
+                    dst[2] = quant(c[2]);
+                    dst[3] = 65535;
+                }
+            } else {
+                for (uint32_t x = 0; x < w; ++x, src += 4, dst += 4) {
+                    float c[3] = {src[0] * inv65535, src[1] * inv65535, src[2] * inv65535};
+                    if (silver_edr) apply_silver_highlight_edr(c);
+                    if (grade_active) grade.apply(c, (x + .5f) * inv_w, ny);
+                    dst[0] = quant(c[0]);
+                    dst[1] = quant(c[1]);
+                    dst[2] = quant(c[2]);
+                    dst[3] = 65535;
+                }
             }
         });
     } else {
@@ -1336,11 +1528,182 @@ Image16 apply_edits(const uint16_t *pixels, uint32_t w, uint32_t h, uint32_t str
     if (analysis && !film_edge)
         analyze_photo(*analysis, out, f.left, f.top, geo.out_w, geo.out_h);
     paper_caption(out, f, edits, geo.out_h);
-    date(out, edits, f.left, f.top, geo.out_w, geo.out_h);
+    date(out, edits, f.left, f.top, geo.out_w, geo.out_h, date_cov);
     if (f.film != FilmBorder::None) finish_film_border(out, f, edits, transparent_frame);
     if (f.film_card()) finish_film_card(out, f, edits, resources);
     return out;
 }
+
+Image16 apply_edits(const uint16_t *pixels, uint32_t w, uint32_t h, uint32_t stride,
+                    const spk::Json &edits, bool transparent_frame,
+                    const FoliageGateMap *foliage_gate, const std::string &resources,
+                    PreviewAnalysis *analysis, bool analysis_only) {
+    return apply_edits_impl(pixels, w, h, stride, edits, transparent_frame, foliage_gate,
+                            resources, analysis, analysis_only, nullptr);
+}
+
+HdrExportResult apply_edits_hdr_gainmap(const uint16_t *src_sdr, const uint16_t *src_hdr,
+                                        uint32_t w, uint32_t h, uint32_t stride,
+                                        const spk::Json &edits, double ratio_max,
+                                        bool transparent_frame, const FoliageGateMap *foliage_gate,
+                                        const std::string &resources, bool synthetic_highlight) {
+    if (!src_sdr || !w || !h)
+        throw std::runtime_error("No rendered pixels");
+    if (!(ratio_max > 1.0))
+        throw std::runtime_error("Gain map ratio_max must exceed 1");
+    DateCoverage date_cov;
+    HdrExportResult result;
+    result.sdr = apply_edits_impl(src_sdr, w, h, stride, edits, transparent_frame, foliage_gate,
+                                  resources, nullptr, false, &date_cov);
+    const uint32_t gw = (result.sdr.width + 3) / 4;
+    const uint32_t gh = (result.sdr.height + 3) / 4;
+    result.gain_width = gw;
+    result.gain_height = gh;
+    result.gain_gray8.assign(size_t(gw) * gh, 0);
+    if (!src_hdr && !synthetic_highlight) return result;
+
+    Geometry geo(edits, w, h);
+    Grade grade(edits);
+    FrameLayout f(geo.out_w, geo.out_h, edits);
+    LightLeak leak(edits);
+    SeasonalOverlay seasonal(edits);
+    const bool id_geo = identity_geometry(geo);
+    const bool silver_edr = edits.at("silver_highlight_edr").as_bool();
+    const bool guard = !silver_edr && foliage_gate && foliage_gate->active();
+    const bool has_date = !date_cov.weight.empty();
+    const bool sdr_photo_unchanged = id_geo && !silver_edr && !guard && grade.identity() &&
+        !leak.active() && !seasonal.active() && !has_date && f.film == FilmBorder::None;
+    const auto &lut = silver_edr_lut();
+    const double inv_log = 1.0 / std::log(ratio_max);
+    constexpr int kLogLutSize = 4096;
+    const double ratio_span = ratio_max - 1.0;
+    const double inv_ratio_span = double(kLogLutSize) / ratio_span;
+    std::array<double, kLogLutSize + 1> log_lut{};
+    for (int i = 0; i <= kLogLutSize; ++i) {
+        log_lut[i] = std::log(1.0 + ratio_span * (double(i) / double(kLogLutSize))) * inv_log;
+    }
+    auto ratio_to_log_norm = [&](double r) {
+        const double clamped = std::clamp(r, 1.0, ratio_max);
+        const double pos = (clamped - 1.0) * inv_ratio_span;
+        const int idx = std::min(int(pos), kLogLutSize - 1);
+        const double frac = pos - double(idx);
+        return log_lut[idx] + (log_lut[idx + 1] - log_lut[idx]) * frac;
+    };
+
+    constexpr float inv65535 = 1.f / 65535.f;
+    const uint32_t photo_x0 = uint32_t(f.left);
+    const uint32_t photo_y0 = uint32_t(f.top);
+    const uint32_t photo_x1 = photo_x0 + geo.out_w;
+    const uint32_t photo_y1 = photo_y0 + geo.out_h;
+    const uint16_t min_dst_code = synthetic_highlight ? uint16_t(53040) : uint16_t(22887);
+
+    for_each_row(gh, gw * 16, [&](uint32_t by) {
+        const uint32_t y_base = by * 4;
+        const uint32_t y_end = std::min(y_base + 4, result.sdr.height);
+        if (y_end <= photo_y0 || y_base >= photo_y1) return;
+        uint8_t *row = &result.gain_gray8[size_t(by) * gw];
+        for (uint32_t bx = 0; bx < gw; ++bx) {
+            const uint32_t x_base = bx * 4;
+            const uint32_t x_end = std::min(x_base + 4, result.sdr.width);
+            if (x_end <= photo_x0 || x_base >= photo_x1) continue;
+            double sum = 0.0;
+            int count = 0;
+            for (uint32_t y = y_base; y < y_end; ++y) {
+                const bool y_in = y >= photo_y0 && y < photo_y1;
+                const uint16_t *dst_row = &result.sdr.rgba[size_t(y) * result.sdr.width * 4];
+                for (uint32_t x = x_base; x < x_end; ++x) {
+                    ++count;
+                    if (!y_in || x < photo_x0 || x >= photo_x1) continue;
+                    const uint16_t *dst = dst_row + size_t(x) * 4;
+                    if (std::max({dst[0], dst[1], dst[2]}) <= min_dst_code) continue;
+                    const float dr = lut.to_lin(dst[0] * inv65535);
+                    const float dg = lut.to_lin(dst[1] * inv65535);
+                    const float db = lut.to_lin(dst[2] * inv65535);
+                    const float dst_y = dr * .2126f + dg * .7152f + db * .0722f;
+                    const float dst_peak = std::max(dst_y, std::max({dr, dg, db}) * .5f);
+                    float ratio = 1.f;
+                    if (synthetic_highlight) {
+                        // Positive and monochrome scans have no calibrated paper EDR.
+                        // Evaluate the highlight shoulder on the edited SDR luminance so
+                        // monochrome paper white (post silver_highlight_edr) lifts smoothly
+                        // while darkened highlights, midtones, shadows and borders stay 1.0.
+                        if (dst_y > .62f) {
+                            ratio = 1.f + .95f * smooth(.62f, .98f, dst_y);
+                        }
+                    } else if (dst_peak > .10f) {
+                        float s_y = 0.f, h_y = 0.f;
+                        if (id_geo) {
+                            const size_t idx = (size_t(y - photo_y0) * stride + (x - photo_x0)) * 4;
+                            const auto *hp = src_hdr + idx;
+                            h_y = (hp[0] * .2126f + hp[1] * .7152f + hp[2] * .0722f) *
+                                  (inv65535 * 4.f);
+                            if (h_y <= .0215f) continue;
+                            if (sdr_photo_unchanged) {
+                                s_y = dst_y;
+                            } else {
+                                const auto *sp = src_sdr + idx;
+                                const float s_lin[3] = {
+                                    lut.to_lin(sp[0] * inv65535),
+                                    lut.to_lin(sp[1] * inv65535),
+                                    lut.to_lin(sp[2] * inv65535),
+                                };
+                                s_y = luma(s_lin);
+                            }
+                        } else {
+                            double sx, sy;
+                            geo.sample(x - photo_x0, y - photo_y0, sx, sy);
+                            sx = std::clamp(sx, 0., double(w - 1));
+                            sy = std::clamp(sy, 0., double(h - 1));
+                            const uint32_t x0 = uint32_t(sx), y0 = uint32_t(sy);
+                            const uint32_t x1 = std::min(x0 + 1, w - 1), y1 = std::min(y0 + 1, h - 1);
+                            const float fx = float(sx - x0), fy = float(sy - y0);
+                            const auto *s00 = src_sdr + (size_t(y0) * stride + x0) * 4;
+                            const auto *s10 = src_sdr + (size_t(y0) * stride + x1) * 4;
+                            const auto *s01 = src_sdr + (size_t(y1) * stride + x0) * 4;
+                            const auto *s11 = src_sdr + (size_t(y1) * stride + x1) * 4;
+                            const auto *h00 = src_hdr + (size_t(y0) * stride + x0) * 4;
+                            const auto *h10 = src_hdr + (size_t(y0) * stride + x1) * 4;
+                            const auto *h01 = src_hdr + (size_t(y1) * stride + x0) * 4;
+                            const auto *h11 = src_hdr + (size_t(y1) * stride + x1) * 4;
+                            float s_lin[3], h_lin[3];
+                            for (int k = 0; k < 3; ++k) {
+                                const float sa = s00[k] * (1.f - fx) + s10[k] * fx;
+                                const float sb = s01[k] * (1.f - fx) + s11[k] * fx;
+                                const float ha = h00[k] * (1.f - fx) + h10[k] * fx;
+                                const float hb = h01[k] * (1.f - fx) + h11[k] * fx;
+                                s_lin[k] = lut.to_lin((sa * (1.f - fy) + sb * fy) * inv65535);
+                                h_lin[k] = (ha * (1.f - fy) + hb * fy) * inv65535 * 4.f;
+                            }
+                            s_y = luma(s_lin);
+                            h_y = luma(h_lin);
+                        }
+                        // Require highlight luminance above the shadow quantization floor and
+                        // suppress ratio where user grading darkened the pixel.
+                        if (s_y >= .02f && h_y > s_y + .002f) {
+                            const float raw_ratio = std::clamp(h_y / s_y, 1.f, float(ratio_max));
+                            const float grade_gate = smooth(.10f, .35f, dst_peak);
+                            ratio = 1.f + (raw_ratio - 1.f) * grade_gate;
+                        }
+                    }
+                    if (ratio > 1.0001f && has_date) {
+                        const uint8_t dw = date_cov.sample(int(x), int(y));
+                        if (dw > 0) {
+                            ratio = 1.f + (ratio - 1.f) * (1.f - dw * (1.f / 255.f));
+                        }
+                    }
+                    if (ratio > 1.0001f) {
+                        sum += ratio_to_log_norm(double(ratio));
+                    }
+                }
+            }
+            if (sum > 0.0 && count > 0) {
+                row[bx] = uint8_t(std::lround(std::clamp(sum / count, 0.0, 1.0) * 255.0));
+            }
+        }
+    });
+    return result;
+}
+
 spk::Json output_dimensions(uint32_t w, uint32_t h, const spk::Json &edits) {
     Geometry geo(edits, w, h);
     FrameLayout frame(geo.out_w, geo.out_h, edits);
@@ -1349,12 +1712,7 @@ spk::Json output_dimensions(uint32_t w, uint32_t h, const spk::Json &edits) {
     j.set("height", spk::Json(double(frame.height)));
     return j;
 }
-void write_image(const Image16 &im, const std::string &path, const std::string &format,
-                 const std::string &resources, const spk::Json &edits) {
-    std::vector<uint8_t> icc, out;
-    std::string error;
-    if (!spkhost::icc_for("sRGB", std::filesystem::path(resources), icc, error))
-        throw std::runtime_error(error);
+static spkhost::Exif extract_exif(const spk::Json &edits) {
     spkhost::Exif exif;
     exif.make = edits.at("source_make").as_string();
     exif.model = edits.at("source_model").as_string();
@@ -1366,77 +1724,1274 @@ void write_image(const Image16 &im, const std::string &path, const std::string &
     const double equivalent = edits.at("source_focal_35mm").as_double();
     if (equivalent >= 1 && equivalent <= std::numeric_limits<uint16_t>::max())
         exif.focal_35mm = uint16_t(std::lround(equivalent));
-    if (format == "tiff") {
-        std::vector<uint16_t> rgb(size_t(im.width) * im.height * 3);
-        for_each_row(im.height, im.width, [&](uint32_t y) {
-            const uint16_t *src = &im.rgba[size_t(y) * im.width * 4];
-            uint16_t *dst = &rgb[size_t(y) * im.width * 3];
-            for (size_t x = 0; x < size_t(im.width); ++x, src += 4, dst += 3) {
-                dst[0] = src[0];
-                dst[1] = src[1];
-                dst[2] = src[2];
+    return exif;
+}
+
+namespace {
+class Sha256 {
+public:
+    void update(const void *data, size_t len) {
+        const auto *p = static_cast<const uint8_t *>(data);
+        total_bits_ += uint64_t(len) * 8ull;
+        if (buf_len_ > 0) {
+            const size_t take = std::min(len, 64 - buf_len_);
+            std::memcpy(buf_ + buf_len_, p, take);
+            buf_len_ += take;
+            p += take;
+            len -= take;
+            if (buf_len_ == 64) {
+                compress(buf_);
+                buf_len_ = 0;
             }
-        });
-        if (!spkhost::encode_tiff(rgb.data(), im.width, im.height, 16, icc, out, error, &exif))
-            throw std::runtime_error(error);
-    } else if (format == "png") {
-        size_t stride = size_t(im.width) * 6;
-        std::vector<uint8_t> raw((stride + 1) * im.height);
-        for_each_row(im.height, im.width, [&](uint32_t y) {
-            auto *dst = &raw[size_t(y) * (stride + 1) + 1];
-            const uint16_t *src = &im.rgba[size_t(y) * im.width * 4];
-            for (uint32_t x = 0; x < im.width; ++x, src += 4, dst += 6) {
-                dst[0] = uint8_t(src[0] >> 8);
-                dst[1] = uint8_t(src[0]);
-                dst[2] = uint8_t(src[1] >> 8);
-                dst[3] = uint8_t(src[1]);
-                dst[4] = uint8_t(src[2] >> 8);
-                dst[5] = uint8_t(src[2]);
-            }
-        });
-        uLongf count = compressBound(raw.size());
-        std::vector<uint8_t> compressed(count);
-        int status = compress2(compressed.data(), &count, raw.data(), raw.size(), 3);
-        if (status != Z_OK)
-            throw std::runtime_error("PNG16 compression failed");
-        out = {137, 80, 78, 71, 13, 10, 26, 10};
-        uint8_t header[13] = {uint8_t(im.width >> 24),
-                              uint8_t(im.width >> 16),
-                              uint8_t(im.width >> 8),
-                              uint8_t(im.width),
-                              uint8_t(im.height >> 24),
-                              uint8_t(im.height >> 16),
-                              uint8_t(im.height >> 8),
-                              uint8_t(im.height),
-                              16,
-                              2,
-                              0,
-                              0,
-                              0};
-        png_chunk(out, "IHDR", header, 13);
-        uint8_t intent = 0;
-        png_chunk(out, "sRGB", &intent, 1);
-        auto block = spkhost::exif_block(exif, im.width, im.height);
-        png_chunk(out, "eXIf", block.data(), block.size());
-        png_chunk(out, "IDAT", compressed.data(), count);
-        png_chunk(out, "IEND", nullptr, 0);
-    } else {
-        std::vector<uint8_t> rgb(size_t(im.width) * im.height * 3);
-        for_each_row(im.height, im.width, [&](uint32_t y) {
-            const uint16_t *src = &im.rgba[size_t(y) * im.width * 4];
-            uint8_t *dst = &rgb[size_t(y) * im.width * 3];
-            for (uint32_t x = 0; x < im.width; ++x, src += 4, dst += 3) {
-                dst[0] = uint8_t((uint32_t(src[0]) + 128) / 257);
-                dst[1] = uint8_t((uint32_t(src[1]) + 128) / 257);
-                dst[2] = uint8_t((uint32_t(src[2]) + 128) / 257);
-            }
-        });
-        if (!spkhost::encode_jpeg(rgb.data(), im.width, im.height,
-                                  int(num(edits, "export_quality", 96, 70, 100)), icc, out, error,
-                                  &exif))
-            throw std::runtime_error(error);
+        }
+        while (len >= 64) {
+            compress(p);
+            p += 64;
+            len -= 64;
+        }
+        if (len > 0) {
+            std::memcpy(buf_, p, len);
+            buf_len_ = len;
+        }
     }
-    if (!spkhost::write_file_atomic(std::filesystem::path(path), out, false, error))
+
+    std::string hex() {
+        buf_[buf_len_++] = 0x80;
+        if (buf_len_ > 56) {
+            std::memset(buf_ + buf_len_, 0, 64 - buf_len_);
+            compress(buf_);
+            buf_len_ = 0;
+        }
+        std::memset(buf_ + buf_len_, 0, 56 - buf_len_);
+        for (int i = 0; i < 8; ++i)
+            buf_[56 + i] = uint8_t(total_bits_ >> (56 - 8 * i));
+        compress(buf_);
+        static constexpr char kHex[] = "0123456789abcdef";
+        std::string out(64, '0');
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t w = state_[i];
+            for (int n = 0; n < 8; ++n)
+                out[size_t(i) * 8 + n] = kHex[(w >> (28 - 4 * n)) & 0xFu];
+        }
+        return out;
+    }
+
+private:
+    static inline uint32_t rotr(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
+
+    void compress(const uint8_t block[64]) {
+        static constexpr uint32_t kK[64] = {
+            0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+            0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+            0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+            0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+            0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+            0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+            0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+            0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
+        };
+        uint32_t w[64];
+        for (int i = 0; i < 16; ++i) {
+            const int j = i * 4;
+            w[i] = (uint32_t(block[j]) << 24) | (uint32_t(block[j + 1]) << 16) |
+                   (uint32_t(block[j + 2]) << 8) | uint32_t(block[j + 3]);
+        }
+        for (int i = 16; i < 64; ++i) {
+            const uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            const uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = state_[0], b = state_[1], c = state_[2], d = state_[3];
+        uint32_t e = state_[4], f = state_[5], g = state_[6], h = state_[7];
+        for (int i = 0; i < 64; ++i) {
+            const uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+            const uint32_t ch = (e & f) ^ ((~e) & g);
+            const uint32_t t1 = h + S1 + ch + kK[i] + w[i];
+            const uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+            const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            const uint32_t t2 = S0 + maj;
+            h = g; g = f; f = e; e = d + t1;
+            d = c; c = b; b = a; a = t1 + t2;
+        }
+        state_[0] += a; state_[1] += b; state_[2] += c; state_[3] += d;
+        state_[4] += e; state_[5] += f; state_[6] += g; state_[7] += h;
+    }
+
+    uint32_t state_[8] = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u,
+    };
+    uint8_t buf_[64]{};
+    size_t buf_len_ = 0;
+    uint64_t total_bits_ = 0;
+};
+
+class BufferedSink {
+public:
+    BufferedSink(const std::filesystem::path &target, bool overwrite, bool hash = false)
+        : target_(target), overwrite_(overwrite), is_path_(true), hash_enabled_(hash) {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        if (!overwrite_ && fs::exists(target_, ec))
+            throw std::runtime_error("destination exists: " + spkhost::path_utf8(target_));
+        const fs::path dir = target_.has_parent_path() ? target_.parent_path() : fs::path(".");
+        if (!fs::is_directory(dir, ec))
+            throw std::runtime_error("destination folder does not exist: " + spkhost::path_utf8(dir));
+        static std::atomic<unsigned> seq{0};
+#ifdef _WIN32
+        const int pid = 0;
+#else
+        const int pid = int(::getpid());
+#endif
+        partial_ = dir / spkhost::utf8_path("." + spkhost::path_utf8(target_.filename()) +
+                                            ".partial-" + std::to_string(pid) + "-" +
+                                            std::to_string(seq.fetch_add(1, std::memory_order_relaxed)));
+        fp_ = spkhost::open_file(partial_, "wb");
+        if (!fp_)
+            throw std::runtime_error("cannot create " + spkhost::path_utf8(partial_));
+        io_buf_.resize(256u * 1024u);
+        std::setvbuf(fp_, io_buf_.data(), _IOFBF, io_buf_.size());
+    }
+
+    BufferedSink(int fd, bool hash) : is_path_(false), hash_enabled_(hash) {
+#ifdef _WIN32
+        (void)fd;
+        throw std::runtime_error("FD export is unsupported on Windows");
+#else
+        if (fd < 0) throw std::runtime_error("invalid output file descriptor");
+        const int dup_fd = ::fcntl(fd, F_DUPFD_CLOEXEC, 0);
+        const int owned = dup_fd >= 0 ? dup_fd : ::dup(fd);
+        if (owned < 0) throw std::runtime_error("cannot duplicate output file descriptor");
+        if (::lseek(owned, 0, SEEK_SET) == 0) (void)::ftruncate(owned, 0);
+        fp_ = ::fdopen(owned, "wb");
+        if (!fp_) {
+            ::close(owned);
+            throw std::runtime_error("cannot open output stream");
+        }
+        io_buf_.resize(256u * 1024u);
+        std::setvbuf(fp_, io_buf_.data(), _IOFBF, io_buf_.size());
+#endif
+    }
+
+    BufferedSink(const BufferedSink &) = delete;
+    BufferedSink &operator=(const BufferedSink &) = delete;
+    ~BufferedSink() {
+        if (fp_) std::fclose(fp_);
+        if (is_path_ && !committed_) {
+            std::error_code ec;
+            std::filesystem::remove(partial_, ec);
+        }
+    }
+
+    void write(const void *data, size_t n) {
+        if (!n) return;
+        if (hash_enabled_) sha_.update(data, n);
+        bytes_written_ += uint64_t(n);
+        if (std::fwrite(data, 1, n, fp_) != n)
+            throw std::runtime_error(is_path_ ? ("write failed: " + spkhost::path_utf8(partial_))
+                                              : "write failed");
+    }
+    void put_u8(uint8_t v) { write(&v, 1); }
+    void put_be16(uint16_t v) {
+        const uint8_t b[2] = {uint8_t(v >> 8), uint8_t(v)};
+        write(b, 2);
+    }
+    void put_be32(uint32_t v) {
+        const uint8_t b[4] = {uint8_t(v >> 24), uint8_t(v >> 16), uint8_t(v >> 8), uint8_t(v)};
+        write(b, 4);
+    }
+
+    uint64_t bytes_written() const { return bytes_written_; }
+    std::string sha256_hex() { return hash_enabled_ ? sha_.hex() : std::string(); }
+
+    void commit() {
+        if (committed_) return;
+        bool ok = std::fflush(fp_) == 0;
+#ifndef _WIN32
+        if (ok && !is_path_) {
+            if (::fsync(::fileno(fp_)) != 0 && errno != EINVAL && errno != ENOTSUP) ok = false;
+        } else if (ok && is_path_) {
+            (void)::fsync(::fileno(fp_));
+        }
+#endif
+        if (std::fclose(fp_) != 0) ok = false;
+        fp_ = nullptr;
+        if (!ok) {
+            if (is_path_) {
+                std::error_code ec;
+                std::filesystem::remove(partial_, ec);
+                throw std::runtime_error("write failed: " + spkhost::path_utf8(partial_));
+            }
+            throw std::runtime_error("write failed");
+        }
+        if (!is_path_) {
+            committed_ = true;
+            return;
+        }
+        std::error_code ec;
+#ifndef _WIN32
+        if (!overwrite_) {
+            if (::link(partial_.c_str(), target_.c_str()) != 0) {
+                if (errno == EEXIST) {
+                    std::filesystem::remove(partial_, ec);
+                    throw std::runtime_error("destination exists: " + spkhost::path_utf8(target_));
+                }
+                std::filesystem::rename(partial_, target_, ec);
+                if (ec) {
+                    std::filesystem::remove(partial_, ec);
+                    throw std::runtime_error("rename into place failed: " + spkhost::path_utf8(target_));
+                }
+            } else {
+                std::filesystem::remove(partial_, ec);
+            }
+            committed_ = true;
+            return;
+        }
+#endif
+        std::filesystem::rename(partial_, target_, ec);
+        if (ec) {
+            std::filesystem::remove(partial_, ec);
+            throw std::runtime_error("rename into place failed: " + spkhost::path_utf8(target_));
+        }
+        committed_ = true;
+    }
+
+private:
+    std::filesystem::path target_, partial_;
+    bool overwrite_ = false, committed_ = false, is_path_ = true, hash_enabled_ = false;
+    std::FILE *fp_ = nullptr;
+    std::vector<char> io_buf_;
+    Sha256 sha_;
+    uint64_t bytes_written_ = 0;
+};
+
+class TiffIfdBuilder {
+public:
+    void ascii(uint16_t tag, const std::string &s) {
+        if (s.empty()) return;
+        std::vector<uint8_t> v(s.begin(), s.end());
+        v.push_back(0);
+        add(tag, 2, uint32_t(v.size()), v);
+    }
+    void shorts(uint16_t tag, std::vector<uint16_t> values) {
+        std::vector<uint8_t> v;
+        v.reserve(values.size() * 2);
+        for (uint16_t x : values) {
+            v.push_back(uint8_t(x));
+            v.push_back(uint8_t(x >> 8));
+        }
+        add(tag, 3, uint32_t(values.size()), v);
+    }
+    void longs(uint16_t tag, const std::vector<uint32_t> &values) {
+        std::vector<uint8_t> v;
+        v.reserve(values.size() * 4);
+        for (uint32_t x : values)
+            for (int i = 0; i < 4; ++i) v.push_back(uint8_t(x >> (8 * i)));
+        add(tag, 4, uint32_t(values.size()), v);
+    }
+    void rational(uint16_t tag, uint32_t n, uint32_t d) {
+        std::vector<uint8_t> v;
+        v.reserve(8);
+        for (uint32_t x : {n, d})
+            for (int i = 0; i < 4; ++i) v.push_back(uint8_t(x >> (8 * i)));
+        add(tag, 5, 1, v);
+    }
+    void undefined(uint16_t tag, const std::vector<uint8_t> &bytes) {
+        add(tag, 7, uint32_t(bytes.size()), bytes);
+    }
+    size_t placeholder(uint16_t tag, uint32_t count) {
+        longs(tag, std::vector<uint32_t>(count, 0));
+        return entries_.size() - 1;
+    }
+    void patch(size_t handle, const std::vector<uint32_t> &values) {
+        auto &e = entries_[handle];
+        e.data.clear();
+        for (uint32_t x : values)
+            for (int i = 0; i < 4; ++i) e.data.push_back(uint8_t(x >> (8 * i)));
+    }
+    size_t size() const {
+        size_t n = 2 + entries_.size() * 12 + 4;
+        for (const auto &e : entries_)
+            if (e.data.size() > 4) n += e.data.size() + (e.data.size() & 1);
+        return n;
+    }
+    std::vector<uint8_t> serialize(size_t at) {
+        std::sort(entries_.begin(), entries_.end(),
+                  [](const E &a, const E &b) { return a.tag < b.tag; });
+        std::vector<uint8_t> out;
+        auto u16 = [&](uint16_t v) {
+            out.push_back(uint8_t(v));
+            out.push_back(uint8_t(v >> 8));
+        };
+        auto u32 = [&](uint32_t v) {
+            for (int i = 0; i < 4; ++i) out.push_back(uint8_t(v >> (8 * i)));
+        };
+        u16(uint16_t(entries_.size()));
+        const size_t extra = at + 2 + entries_.size() * 12 + 4;
+        std::vector<uint8_t> tail;
+        for (const auto &e : entries_) {
+            u16(e.tag);
+            u16(e.type);
+            u32(e.count);
+            if (e.data.size() <= 4) {
+                std::vector<uint8_t> v = e.data;
+                v.resize(4, 0);
+                out.insert(out.end(), v.begin(), v.end());
+            } else {
+                u32(uint32_t(extra + tail.size()));
+                tail.insert(tail.end(), e.data.begin(), e.data.end());
+                if (tail.size() & 1) tail.push_back(0);
+            }
+        }
+        u32(0);
+        out.insert(out.end(), tail.begin(), tail.end());
+        return out;
+    }
+
+private:
+    struct E {
+        uint16_t tag, type;
+        uint32_t count;
+        std::vector<uint8_t> data;
+    };
+    void add(uint16_t tag, uint16_t type, uint32_t count, const std::vector<uint8_t> &data) {
+        entries_.push_back({tag, type, count, data});
+    }
+    std::vector<E> entries_;
+};
+
+void tiff_rational(TiffIfdBuilder &ifd, uint16_t tag, double v, bool reciprocal_when_small) {
+    if (!(v > 0.0) || !std::isfinite(v)) return;
+    constexpr double kMaxU32 = double(std::numeric_limits<uint32_t>::max());
+    if (reciprocal_when_small && v < 1.0) {
+        const double denom = std::clamp(1.0 / v, 1.0, kMaxU32);
+        ifd.rational(tag, 1u, uint32_t(std::llround(denom)));
+    } else {
+        const double numer = std::clamp(v * 100.0, 1.0, kMaxU32);
+        ifd.rational(tag, uint32_t(std::llround(numer)), 100u);
+    }
+}
+
+void write_tiff16_streaming(const uint16_t *rgba, uint32_t w, uint32_t h, uint32_t stride,
+                            const std::vector<uint8_t> &icc, const spkhost::Exif &exif,
+                            BufferedSink &writer) {
+    const uint64_t row_bytes = uint64_t(w) * 3 * 2;
+    const uint64_t image_bytes = row_bytes * h;
+    if (image_bytes > 0xF0000000ull)
+        throw std::runtime_error("image too large for a classic TIFF");
+    const uint32_t rows_per_strip = uint32_t(
+        std::max<uint64_t>(1, std::min<uint64_t>(h, (1u << 20) / std::max<uint64_t>(1, row_bytes))));
+    const uint32_t strips = (h + rows_per_strip - 1) / rows_per_strip;
+    std::vector<uint32_t> counts(strips);
+    for (uint32_t s = 0; s < strips; ++s)
+        counts[s] = uint32_t(row_bytes * std::min(rows_per_strip, h - s * rows_per_strip));
+
+    TiffIfdBuilder ifd, exif_ifd;
+    ifd.longs(256, {w});
+    ifd.longs(257, {h});
+    ifd.shorts(258, {16, 16, 16});
+    ifd.shorts(259, {1});
+    ifd.shorts(262, {2});
+    const size_t offsets = ifd.placeholder(273, strips);
+    ifd.shorts(274, {1});
+    ifd.shorts(277, {3});
+    ifd.longs(278, {rows_per_strip});
+    ifd.longs(279, counts);
+    ifd.rational(282, 72, 1);
+    ifd.rational(283, 72, 1);
+    ifd.shorts(284, {1});
+    ifd.shorts(296, {2});
+    ifd.ascii(271, exif.make);
+    ifd.ascii(272, exif.model);
+    ifd.ascii(305, "SpektraLab");
+    if (!icc.empty()) ifd.undefined(34675, icc);
+    const size_t exif_pointer = ifd.placeholder(34665, 1);
+
+    exif_ifd.undefined(0x9000, {'0', '2', '3', '2'});
+    tiff_rational(exif_ifd, 0x829A, exif.shutter_s, true);
+    tiff_rational(exif_ifd, 0x829D, exif.aperture, false);
+    if (exif.iso > 0) exif_ifd.shorts(0x8827, {uint16_t(std::min(exif.iso, 65535.0))});
+    exif_ifd.ascii(0x9003, exif.datetime_original);
+    tiff_rational(exif_ifd, 0x920A, exif.focal_mm, false);
+    if (exif.focal_35mm > 0) exif_ifd.shorts(0xA405, {exif.focal_35mm});
+    exif_ifd.ascii(0xA434, exif.lens);
+    exif_ifd.longs(0xA002, {w});
+    exif_ifd.longs(0xA003, {h});
+
+    const size_t ifd_at = 8, exif_at = ifd_at + ifd.size();
+    const size_t pixel_at = (exif_at + exif_ifd.size() + 15) & ~size_t(15);
+    std::vector<uint32_t> offs(strips);
+    for (uint32_t s = 0; s < strips; ++s)
+        offs[s] = uint32_t(pixel_at + uint64_t(s) * rows_per_strip * row_bytes);
+    ifd.patch(offsets, offs);
+    ifd.patch(exif_pointer, {uint32_t(exif_at)});
+
+    std::vector<uint8_t> header = {'I', 'I', 42, 0, 8, 0, 0, 0};
+    const auto a = ifd.serialize(ifd_at);
+    header.insert(header.end(), a.begin(), a.end());
+    const auto b = exif_ifd.serialize(exif_at);
+    header.insert(header.end(), b.begin(), b.end());
+    if (header.size() > pixel_at)
+        throw std::runtime_error("internal TIFF layout error");
+    header.resize(pixel_at, 0);
+
+    writer.write(header.data(), header.size());
+
+    constexpr uint32_t kChunkRows = 512;
+    const uint32_t chunk_cap_rows = std::min(kChunkRows, h);
+    if constexpr (std::endian::native == std::endian::little) {
+        std::vector<uint16_t> chunk(size_t(chunk_cap_rows) * w * 3);
+        for (uint32_t y0 = 0; y0 < h; y0 += kChunkRows) {
+            const uint32_t rows = std::min(kChunkRows, h - y0);
+            for_each_row(rows, w, [&](uint32_t ry) {
+                const uint16_t *src = rgba + size_t(y0 + ry) * stride * 4;
+                uint16_t *dst = &chunk[size_t(ry) * w * 3];
+                uint32_t x = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+                for (; x + 8 <= w; x += 8, src += 32, dst += 24) {
+                    const uint16x8x4_t px = vld4q_u16(src);
+                    uint16x8x3_t rgb;
+                    rgb.val[0] = px.val[0];
+                    rgb.val[1] = px.val[1];
+                    rgb.val[2] = px.val[2];
+                    vst3q_u16(dst, rgb);
+                }
+#endif
+                for (; x < w; ++x, src += 4, dst += 3) {
+                    dst[0] = src[0];
+                    dst[1] = src[1];
+                    dst[2] = src[2];
+                }
+            });
+            writer.write(chunk.data(), size_t(rows) * row_bytes);
+        }
+    } else {
+        std::vector<uint8_t> chunk(size_t(chunk_cap_rows) * row_bytes);
+        for (uint32_t y0 = 0; y0 < h; y0 += kChunkRows) {
+            const uint32_t rows = std::min(kChunkRows, h - y0);
+            for_each_row(rows, w, [&](uint32_t ry) {
+                const uint16_t *src = rgba + size_t(y0 + ry) * stride * 4;
+                uint8_t *dst = &chunk[size_t(ry) * row_bytes];
+                for (uint32_t x = 0; x < w; ++x, src += 4, dst += 6) {
+                    dst[0] = uint8_t(src[0]);
+                    dst[1] = uint8_t(src[0] >> 8);
+                    dst[2] = uint8_t(src[1]);
+                    dst[3] = uint8_t(src[1] >> 8);
+                    dst[4] = uint8_t(src[2]);
+                    dst[5] = uint8_t(src[2] >> 8);
+                }
+            });
+            writer.write(chunk.data(), size_t(rows) * row_bytes);
+        }
+    }
+    writer.commit();
+}
+
+void write_png_chunk(BufferedSink &writer, const char type[4], const uint8_t *data, size_t n,
+                     uint32_t precomputed_crc = 0, bool has_crc = false) {
+    writer.put_be32(uint32_t(n));
+    writer.write(type, 4);
+    if (n) writer.write(data, n);
+    if (!has_crc) {
+        uLong crc = crc32(0L, reinterpret_cast<const Bytef *>(type), 4);
+        if (n) crc = crc32(crc, data, uInt(n));
+        precomputed_crc = uint32_t(crc);
+    }
+    writer.put_be32(precomputed_crc);
+}
+
+void write_png16_streaming(const uint16_t *rgba, uint32_t w, uint32_t h, uint32_t stride,
+                           const spkhost::Exif &exif, BufferedSink &writer) {
+    static const uint8_t kSig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+    writer.write(kSig, sizeof kSig);
+    const uint8_t ihdr[13] = {uint8_t(w >> 24), uint8_t(w >> 16), uint8_t(w >> 8), uint8_t(w),
+                              uint8_t(h >> 24), uint8_t(h >> 16), uint8_t(h >> 8), uint8_t(h),
+                              16, 2, 0, 0, 0};
+    write_png_chunk(writer, "IHDR", ihdr, sizeof ihdr);
+    const uint8_t intent = 0;
+    write_png_chunk(writer, "sRGB", &intent, 1);
+    const auto exif_bytes = spkhost::exif_block(exif, w, h);
+    write_png_chunk(writer, "eXIf", exif_bytes.data(), exif_bytes.size());
+
+    constexpr uint32_t kStripeRows = 128;
+    const uint32_t num_stripes = (h + kStripeRows - 1) / kStripeRows;
+    const unsigned cores = std::thread::hardware_concurrency();
+    const uint32_t workers = std::min<uint32_t>(8, cores ? cores : 1);
+    const size_t row_payload = size_t(w) * 6;
+    const size_t row_bytes = row_payload + 1;
+
+    struct StripeOut {
+        std::vector<uint8_t> idat_payload;
+        uint32_t crc = 0;
+        uLong adler = 1;
+        size_t raw_len = 0;
+    };
+
+    uLong total_adler = 1;
+    std::exception_ptr fatal;
+    std::mutex fatal_mu;
+
+    const uint32_t max_batch = (uint64_t(w) * h >= 500000ull && workers > 1 && num_stripes > 1)
+                                   ? std::min(workers, num_stripes)
+                                   : 1;
+    std::vector<StripeOut> batch(max_batch);
+
+    for (uint32_t base = 0; base < num_stripes; base += max_batch) {
+        const uint32_t count = std::min(max_batch, num_stripes - base);
+        for (uint32_t idx = 0; idx < count; ++idx) {
+            batch[idx].idat_payload.clear();
+            batch[idx].crc = 0;
+            batch[idx].adler = 1;
+            batch[idx].raw_len = 0;
+        }
+        std::atomic<uint32_t> next{0};
+        auto encode_worker = [&] {
+            std::vector<uint8_t> raw, row_be(row_payload);
+            for (;;) {
+                const uint32_t idx = next.fetch_add(1, std::memory_order_relaxed);
+                if (idx >= count) return;
+                try {
+                    const uint32_t s = base + idx;
+                    const uint32_t y0 = s * kStripeRows;
+                    const uint32_t rows = std::min(kStripeRows, h - y0);
+                    const size_t rlen = size_t(rows) * row_bytes;
+                    raw.resize(rlen);
+                    for (uint32_t ry = 0; ry < rows; ++ry) {
+                        uint8_t *dst = raw.data() + size_t(ry) * row_bytes;
+                        const uint16_t *src = rgba + size_t(y0 + ry) * stride * 4;
+                        // PNG Filter 1 (Sub, bpp = 6): cut entropy nearly in half for fast level-1 deflate.
+                        dst[0] = 1;
+                        uint8_t *p = dst + 1;
+                        uint8_t *be = row_be.data();
+                        uint32_t x = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+                        for (; x + 8 <= w; x += 8, src += 32) {
+                            const uint16x8x4_t px = vld4q_u16(src);
+                            uint16x8x3_t rgb_be;
+                            rgb_be.val[0] = vreinterpretq_u16_u8(vrev16q_u8(vreinterpretq_u8_u16(px.val[0])));
+                            rgb_be.val[1] = vreinterpretq_u16_u8(vrev16q_u8(vreinterpretq_u8_u16(px.val[1])));
+                            rgb_be.val[2] = vreinterpretq_u16_u8(vrev16q_u8(vreinterpretq_u8_u16(px.val[2])));
+                            vst3q_u16(reinterpret_cast<uint16_t *>(be + size_t(x) * 6), rgb_be);
+                        }
+#endif
+                        for (; x < w; ++x, src += 4) {
+                            uint8_t *q = be + size_t(x) * 6;
+                            q[0] = uint8_t(src[0] >> 8); q[1] = uint8_t(src[0]);
+                            q[2] = uint8_t(src[1] >> 8); q[3] = uint8_t(src[1]);
+                            q[4] = uint8_t(src[2] >> 8); q[5] = uint8_t(src[2]);
+                        }
+                        const size_t first = std::min<size_t>(6, row_payload);
+                        std::memcpy(p, be, first);
+                        size_t b = 6;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+                        for (; b + 16 <= row_payload; b += 16) {
+                            const uint8x16_t cur = vld1q_u8(be + b);
+                            const uint8x16_t prv = vld1q_u8(be + b - 6);
+                            vst1q_u8(p + b, vsubq_u8(cur, prv));
+                        }
+#endif
+                        for (; b < row_payload; ++b) p[b] = uint8_t(be[b] - be[b - 6]);
+                    }
+
+                    StripeOut &so = batch[idx];
+                    so.raw_len = rlen;
+                    so.adler = adler32(1L, raw.data(), uInt(rlen));
+
+                    z_stream zs{};
+                    if (deflateInit2(&zs, 1, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY) != Z_OK)
+                        throw std::runtime_error("PNG16 deflateInit2 failed");
+                    struct ZGuard {
+                        z_stream *s;
+                        ~ZGuard() { deflateEnd(s); }
+                    } z_guard{&zs};
+
+                    const bool is_first = (s == 0);
+                    const bool is_last = (s + 1 == num_stripes);
+                    const size_t head = is_first ? 2u : 0u;
+                    const uLong bound = deflateBound(&zs, uLong(rlen)) + 64u;
+                    so.idat_payload.resize(head + bound);
+                    if (is_first) {
+                        // RFC 1950 zlib header for 32K window / fast deflate (30721 % 31 == 0).
+                        so.idat_payload[0] = 0x78;
+                        so.idat_payload[1] = 0x01;
+                    }
+                    zs.next_in = raw.data();
+                    zs.avail_in = uInt(rlen);
+                    zs.next_out = so.idat_payload.data() + head;
+                    zs.avail_out = uInt(bound);
+                    const int flush = is_last ? Z_FINISH : Z_SYNC_FLUSH;
+                    const int status = deflate(&zs, flush);
+                    if (zs.avail_in != 0 || status != (is_last ? Z_STREAM_END : Z_OK))
+                        throw std::runtime_error("PNG16 compression failed");
+                    so.idat_payload.resize(head + zs.total_out);
+
+                    uLong crc = crc32(0L, reinterpret_cast<const Bytef *>("IDAT"), 4);
+                    crc = crc32(crc, so.idat_payload.data(), uInt(so.idat_payload.size()));
+                    so.crc = uint32_t(crc);
+                } catch (...) {
+                    std::lock_guard<std::mutex> lock(fatal_mu);
+                    if (!fatal) fatal = std::current_exception();
+                }
+            }
+        };
+        std::vector<std::thread> pool;
+        for (uint32_t i = 1; i < count; ++i) {
+            try {
+                pool.emplace_back(encode_worker);
+            } catch (const std::system_error &) {
+                break;
+            }
+        }
+        encode_worker();
+        for (auto &th : pool) th.join();
+        if (fatal) std::rethrow_exception(fatal);
+
+        for (uint32_t idx = 0; idx < count; ++idx) {
+            const StripeOut &so = batch[idx];
+            write_png_chunk(writer, "IDAT", so.idat_payload.data(), so.idat_payload.size(),
+                            so.crc, true);
+            total_adler = adler32_combine(total_adler, so.adler, z_off_t(so.raw_len));
+        }
+    }
+
+    const uint8_t trailer[4] = {
+        uint8_t(total_adler >> 24),
+        uint8_t(total_adler >> 16),
+        uint8_t(total_adler >> 8),
+        uint8_t(total_adler),
+    };
+    write_png_chunk(writer, "IDAT", trailer, sizeof trailer);
+    write_png_chunk(writer, "IEND", nullptr, 0);
+    writer.commit();
+}
+
+struct JpgBitWriter {
+    std::vector<uint8_t> out;
+    uint64_t buf = 0;
+    int cnt = 0;
+
+    void put(uint32_t bits, int n) {
+        buf = (buf << n) | bits;
+        cnt += n;
+        flush32();
+    }
+
+    void put2(uint32_t code, int code_len, uint32_t val, int val_len) {
+        const int total = code_len + val_len;
+        buf = (buf << total) | ((uint64_t(code) << val_len) | val);
+        cnt += total;
+        flush32();
+    }
+
+    void flush32() {
+        while (cnt >= 32) {
+            cnt -= 32;
+            const uint32_t w = uint32_t(buf >> cnt);
+            const uint32_t inv = ~w;
+            if (((inv - 0x01010101u) & w & 0x80808080u) == 0u) {
+                const size_t pos = out.size();
+                out.resize(pos + 4);
+                out[pos + 0] = uint8_t(w >> 24);
+                out[pos + 1] = uint8_t(w >> 16);
+                out[pos + 2] = uint8_t(w >> 8);
+                out[pos + 3] = uint8_t(w);
+            } else {
+                for (int s = 24; s >= 0; s -= 8) {
+                    const uint8_t c = uint8_t(w >> s);
+                    out.push_back(c);
+                    if (c == 0xFF) out.push_back(0);
+                }
+            }
+        }
+    }
+
+    void flush_align() {
+        while (cnt >= 8) {
+            cnt -= 8;
+            const uint8_t c = uint8_t(buf >> cnt);
+            out.push_back(c);
+            if (c == 0xFF) out.push_back(0);
+        }
+        if (cnt > 0) {
+            const int pad = 8 - cnt;
+            const uint8_t c = uint8_t(((buf << pad) | ((1u << pad) - 1u)) & 0xFFu);
+            out.push_back(c);
+            if (c == 0xFF) out.push_back(0);
+        }
+        buf = 0;
+        cnt = 0;
+    }
+};
+
+inline void jpg_dct(float *d0p, float *d1p, float *d2p, float *d3p,
+                    float *d4p, float *d5p, float *d6p, float *d7p) {
+    const float d0 = *d0p, d1 = *d1p, d2 = *d2p, d3 = *d3p;
+    const float d4 = *d4p, d5 = *d5p, d6 = *d6p, d7 = *d7p;
+    const float tmp0 = d0 + d7, tmp7 = d0 - d7;
+    const float tmp1 = d1 + d6, tmp6 = d1 - d6;
+    const float tmp2 = d2 + d5, tmp5 = d2 - d5;
+    const float tmp3 = d3 + d4, tmp4 = d3 - d4;
+    const float tmp10 = tmp0 + tmp3, tmp13 = tmp0 - tmp3;
+    const float tmp11 = tmp1 + tmp2, tmp12 = tmp1 - tmp2;
+    *d0p = tmp10 + tmp11;
+    *d4p = tmp10 - tmp11;
+    const float z1 = (tmp12 + tmp13) * 0.707106781f;
+    *d2p = tmp13 + z1;
+    *d6p = tmp13 - z1;
+    const float o10 = tmp4 + tmp5, o11 = tmp5 + tmp6, o12 = tmp6 + tmp7;
+    const float z5 = (o10 - o12) * 0.382683433f;
+    const float z2 = o10 * 0.541196100f + z5;
+    const float z4 = o12 * 1.306562965f + z5;
+    const float z3 = o11 * 0.707106781f;
+    const float z11 = tmp7 + z3, z13 = tmp7 - z3;
+    *d5p = z13 + z2;
+    *d3p = z13 - z2;
+    *d1p = z11 + z4;
+    *d7p = z11 - z4;
+}
+
+inline void jpg_calc_bits(int val, uint16_t bits[2]) {
+    int mag = val < 0 ? -val : val;
+    const int encoded = val < 0 ? val - 1 : val;
+    uint16_t n = 1;
+    while (mag >>= 1) ++n;
+    bits[1] = n;
+    bits[0] = uint16_t(encoded & ((1 << n) - 1));
+}
+
+int jpg_process_du(JpgBitWriter &bw, float *cdu, int du_stride, const float fdtbl[64], int dc,
+                   const uint16_t htdc[12][2], const uint16_t htac[256][2]) {
+    static constexpr uint8_t kZigZag[64] = {
+        0,  1,  5,  6,  14, 15, 27, 28, 2,  4,  7,  13, 16, 26, 29, 42,
+        3,  8,  12, 17, 25, 30, 41, 43, 9,  11, 18, 24, 31, 40, 44, 53,
+        10, 19, 23, 32, 39, 45, 52, 54, 20, 22, 33, 38, 46, 51, 55, 60,
+        21, 34, 37, 47, 50, 56, 59, 61, 35, 36, 48, 49, 57, 58, 62, 63,
+    };
+    int du[64];
+    for (int y = 0; y < 8; ++y) {
+        float *row = cdu + y * du_stride;
+        jpg_dct(row, row + 1, row + 2, row + 3, row + 4, row + 5, row + 6, row + 7);
+    }
+    for (int x = 0; x < 8; ++x) {
+        float *col = cdu + x;
+        jpg_dct(col, col + du_stride, col + du_stride * 2, col + du_stride * 3,
+                col + du_stride * 4, col + du_stride * 5, col + du_stride * 6,
+                col + du_stride * 7);
+    }
+    for (int y = 0, j = 0; y < 8; ++y) {
+        const float *row = cdu + y * du_stride;
+        for (int x = 0; x < 8; ++x, ++j) {
+            const float v = row[x] * fdtbl[j];
+            du[kZigZag[j]] = int(v < 0 ? v - 0.5f : v + 0.5f);
+        }
+    }
+    const int diff = std::clamp(du[0] - dc, -2047, 2047);
+    if (diff == 0) {
+        bw.put(htdc[0][0], htdc[0][1]);
+    } else {
+        uint16_t bits[2];
+        jpg_calc_bits(diff, bits);
+        bw.put2(htdc[bits[1]][0], htdc[bits[1]][1], bits[0], bits[1]);
+    }
+    const int next_dc = dc + diff;
+    int end0pos = 63;
+    while (end0pos > 0 && du[end0pos] == 0) --end0pos;
+    if (end0pos == 0) {
+        bw.put(htac[0x00][0], htac[0x00][1]);
+        return next_dc;
+    }
+    for (int i = 1; i <= end0pos; ++i) {
+        const int startpos = i;
+        while (du[i] == 0 && i <= end0pos) ++i;
+        int nrzeroes = i - startpos;
+        if (nrzeroes >= 16) {
+            const int lng = nrzeroes >> 4;
+            for (int m = 0; m < lng; ++m) bw.put(htac[0xF0][0], htac[0xF0][1]);
+            nrzeroes &= 15;
+        }
+        uint16_t bits[2];
+        jpg_calc_bits(std::clamp(du[i], -1023, 1023), bits);
+        const auto &ac = htac[(nrzeroes << 4) + bits[1]];
+        bw.put2(ac[0], ac[1], bits[0], bits[1]);
+    }
+    if (end0pos != 63) bw.put(htac[0x00][0], htac[0x00][1]);
+    return next_dc;
+}
+
+inline void rgb16_to_ycc8(const uint16_t *p, float *Y, float *U, float *V) {
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    const uint16x8x4_t px = vld4q_u16(p);
+    const uint8x8_t r8 = u16_to_u8_neon(px.val[0]);
+    const uint8x8_t g8 = u16_to_u8_neon(px.val[1]);
+    const uint8x8_t b8 = u16_to_u8_neon(px.val[2]);
+    const uint16x8_t r16 = vmovl_u8(r8);
+    const uint16x8_t g16 = vmovl_u8(g8);
+    const uint16x8_t b16 = vmovl_u8(b8);
+    auto conv4 = [](uint16x4_t rc, uint16x4_t gc, uint16x4_t bc, float *yo, float *uo, float *vo) {
+        const float32x4_t rf = vcvtq_f32_u32(vmovl_u16(rc));
+        const float32x4_t gf = vcvtq_f32_u32(vmovl_u16(gc));
+        const float32x4_t bf = vcvtq_f32_u32(vmovl_u16(bc));
+        const float32x4_t y = vsubq_f32(
+            vaddq_f32(vaddq_f32(vmulq_n_f32(rf, 0.29900f), vmulq_n_f32(gf, 0.58700f)),
+                      vmulq_n_f32(bf, 0.11400f)),
+            vdupq_n_f32(128.f));
+        const float32x4_t u = vaddq_f32(
+            vaddq_f32(vmulq_n_f32(rf, -0.16874f), vmulq_n_f32(gf, -0.33126f)),
+            vmulq_n_f32(bf, 0.50000f));
+        const float32x4_t v = vaddq_f32(
+            vaddq_f32(vmulq_n_f32(rf, 0.50000f), vmulq_n_f32(gf, -0.41869f)),
+            vmulq_n_f32(bf, -0.08131f));
+        vst1q_f32(yo, y);
+        vst1q_f32(uo, u);
+        vst1q_f32(vo, v);
+    };
+    conv4(vget_low_u16(r16), vget_low_u16(g16), vget_low_u16(b16), Y, U, V);
+    conv4(vget_high_u16(r16), vget_high_u16(g16), vget_high_u16(b16), Y + 4, U + 4, V + 4);
+#else
+    for (int col = 0; col < 8; ++col, p += 4) {
+        const float r = float(u16_to_u8(p[0]));
+        const float g = float(u16_to_u8(p[1]));
+        const float b = float(u16_to_u8(p[2]));
+        Y[col] = +0.29900f * r + 0.58700f * g + 0.11400f * b - 128.f;
+        U[col] = -0.16874f * r - 0.33126f * g + 0.50000f * b;
+        V[col] = +0.50000f * r - 0.41869f * g - 0.08131f * b;
+    }
+#endif
+}
+
+void write_jpeg_streaming(const uint16_t *rgba, uint32_t w, uint32_t h, uint32_t stride,
+                          int quality, const std::vector<uint8_t> &icc,
+                          const spkhost::Exif &exif, BufferedSink &writer) {
+    if (w > 65535u || h > 65535u)
+        throw std::runtime_error("JPEG dimensions exceed 65535px limit");
+    static constexpr uint8_t kZigZag[64] = {
+        0,  1,  5,  6,  14, 15, 27, 28, 2,  4,  7,  13, 16, 26, 29, 42,
+        3,  8,  12, 17, 25, 30, 41, 43, 9,  11, 18, 24, 31, 40, 44, 53,
+        10, 19, 23, 32, 39, 45, 52, 54, 20, 22, 33, 38, 46, 51, 55, 60,
+        21, 34, 37, 47, 50, 56, 59, 61, 35, 36, 48, 49, 57, 58, 62, 63,
+    };
+    static constexpr uint8_t std_dc_lum_nrcodes[16] = {0,1,5,1,1,1,1,1,1,0,0,0,0,0,0,0};
+    static constexpr uint8_t std_dc_lum_values[12] = {0,1,2,3,4,5,6,7,8,9,10,11};
+    static constexpr uint8_t std_ac_lum_nrcodes[16] = {0,2,1,3,3,2,4,3,5,5,4,4,0,0,1,0x7d};
+    static constexpr uint8_t std_ac_lum_values[162] = {
+        0x01,0x02,0x03,0x00,0x04,0x11,0x05,0x12,0x21,0x31,0x41,0x06,0x13,0x51,0x61,0x07,0x22,0x71,0x14,0x32,0x81,0x91,0xa1,0x08,
+        0x23,0x42,0xb1,0xc1,0x15,0x52,0xd1,0xf0,0x24,0x33,0x62,0x72,0x82,0x09,0x0a,0x16,0x17,0x18,0x19,0x1a,0x25,0x26,0x27,0x28,
+        0x29,0x2a,0x34,0x35,0x36,0x37,0x38,0x39,0x3a,0x43,0x44,0x45,0x46,0x47,0x48,0x49,0x4a,0x53,0x54,0x55,0x56,0x57,0x58,0x59,
+        0x5a,0x63,0x64,0x65,0x66,0x67,0x68,0x69,0x6a,0x73,0x74,0x75,0x76,0x77,0x78,0x79,0x7a,0x83,0x84,0x85,0x86,0x87,0x88,0x89,
+        0x8a,0x92,0x93,0x94,0x95,0x96,0x97,0x98,0x99,0x9a,0xa2,0xa3,0xa4,0xa5,0xa6,0xa7,0xa8,0xa9,0xaa,0xb2,0xb3,0xb4,0xb5,0xb6,
+        0xb7,0xb8,0xb9,0xba,0xc2,0xc3,0xc4,0xc5,0xc6,0xc7,0xc8,0xc9,0xca,0xd2,0xd3,0xd4,0xd5,0xd6,0xd7,0xd8,0xd9,0xda,0xe1,0xe2,
+        0xe3,0xe4,0xe5,0xe6,0xe7,0xe8,0xe9,0xea,0xf1,0xf2,0xf3,0xf4,0xf5,0xf6,0xf7,0xf8,0xf9,0xfa,
+    };
+    static constexpr uint8_t std_dc_chr_nrcodes[16] = {0,3,1,1,1,1,1,1,1,1,1,0,0,0,0,0};
+    static constexpr uint8_t std_dc_chr_values[12] = {0,1,2,3,4,5,6,7,8,9,10,11};
+    static constexpr uint8_t std_ac_chr_nrcodes[16] = {0,2,1,2,4,4,3,4,7,5,4,4,0,1,2,0x77};
+    static constexpr uint8_t std_ac_chr_values[162] = {
+        0x00,0x01,0x02,0x03,0x11,0x04,0x05,0x21,0x31,0x06,0x12,0x41,0x51,0x07,0x61,0x71,0x13,0x22,0x32,0x81,0x08,0x14,0x42,0x91,
+        0xa1,0xb1,0xc1,0x09,0x23,0x33,0x52,0xf0,0x15,0x62,0x72,0xd1,0x0a,0x16,0x24,0x34,0xe1,0x25,0xf1,0x17,0x18,0x19,0x1a,0x26,
+        0x27,0x28,0x29,0x2a,0x35,0x36,0x37,0x38,0x39,0x3a,0x43,0x44,0x45,0x46,0x47,0x48,0x49,0x4a,0x53,0x54,0x55,0x56,0x57,0x58,
+        0x59,0x5a,0x63,0x64,0x65,0x66,0x67,0x68,0x69,0x6a,0x73,0x74,0x75,0x76,0x77,0x78,0x79,0x7a,0x82,0x83,0x84,0x85,0x86,0x87,
+        0x88,0x89,0x8a,0x92,0x93,0x94,0x95,0x96,0x97,0x98,0x99,0x9a,0xa2,0xa3,0xa4,0xa5,0xa6,0xa7,0xa8,0xa9,0xaa,0xb2,0xb3,0xb4,
+        0xb5,0xb6,0xb7,0xb8,0xb9,0xba,0xc2,0xc3,0xc4,0xc5,0xc6,0xc7,0xc8,0xc9,0xca,0xd2,0xd3,0xd4,0xd5,0xd6,0xd7,0xd8,0xd9,0xda,
+        0xe2,0xe3,0xe4,0xe5,0xe6,0xe7,0xe8,0xe9,0xea,0xf2,0xf3,0xf4,0xf5,0xf6,0xf7,0xf8,0xf9,0xfa,
+    };
+    static constexpr uint16_t YDC_HT[12][2] = {
+        {0,2},{2,3},{3,3},{4,3},{5,3},{6,3},{14,4},{30,5},{62,6},{126,7},{254,8},{510,9}
+    };
+    static constexpr uint16_t UVDC_HT[12][2] = {
+        {0,2},{1,2},{2,2},{6,3},{14,4},{30,5},{62,6},{126,7},{254,8},{510,9},{1022,10},{2046,11}
+    };
+    static constexpr uint16_t YAC_HT[256][2] = {
+        {10,4},{0,2},{1,2},{4,3},{11,4},{26,5},{120,7},{248,8},{1014,10},{65410,16},{65411,16},{0,0},{0,0},{0,0},{0,0},{0,0},{0,0},
+        {12,4},{27,5},{121,7},{502,9},{2038,11},{65412,16},{65413,16},{65414,16},{65415,16},{65416,16},{0,0},{0,0},{0,0},{0,0},{0,0},{0,0},
+        {28,5},{249,8},{1015,10},{4084,12},{65417,16},{65418,16},{65419,16},{65420,16},{65421,16},{65422,16},{0,0},{0,0},{0,0},{0,0},{0,0},{0,0},
+        {58,6},{503,9},{4085,12},{65423,16},{65424,16},{65425,16},{65426,16},{65427,16},{65428,16},{65429,16},{0,0},{0,0},{0,0},{0,0},{0,0},{0,0},
+        {59,6},{1016,10},{65430,16},{65431,16},{65432,16},{65433,16},{65434,16},{65435,16},{65436,16},{65437,16},{0,0},{0,0},{0,0},{0,0},{0,0},{0,0},
+        {122,7},{2039,11},{65438,16},{65439,16},{65440,16},{65441,16},{65442,16},{65443,16},{65444,16},{65445,16},{0,0},{0,0},{0,0},{0,0},{0,0},{0,0},
+        {123,7},{4086,12},{65446,16},{65447,16},{65448,16},{65449,16},{65450,16},{65451,16},{65452,16},{65453,16},{0,0},{0,0},{0,0},{0,0},{0,0},{0,0},
+        {250,8},{4087,12},{65454,16},{65455,16},{65456,16},{65457,16},{65458,16},{65459,16},{65460,16},{65461,16},{0,0},{0,0},{0,0},{0,0},{0,0},{0,0},
+        {504,9},{32704,15},{65462,16},{65463,16},{65464,16},{65465,16},{65466,16},{65467,16},{65468,16},{65469,16},{0,0},{0,0},{0,0},{0,0},{0,0},{0,0},
+        {505,9},{65470,16},{65471,16},{65472,16},{65473,16},{65474,16},{65475,16},{65476,16},{65477,16},{65478,16},{0,0},{0,0},{0,0},{0,0},{0,0},{0,0},
+        {506,9},{65479,16},{65480,16},{65481,16},{65482,16},{65483,16},{65484,16},{65485,16},{65486,16},{65487,16},{0,0},{0,0},{0,0},{0,0},{0,0},{0,0},
+        {1017,10},{65488,16},{65489,16},{65490,16},{65491,16},{65492,16},{65493,16},{65494,16},{65495,16},{65496,16},{0,0},{0,0},{0,0},{0,0},{0,0},{0,0},
+        {1018,10},{65497,16},{65498,16},{65499,16},{65500,16},{65501,16},{65502,16},{65503,16},{65504,16},{65505,16},{0,0},{0,0},{0,0},{0,0},{0,0},{0,0},
+        {2040,11},{65506,16},{65507,16},{65508,16},{65509,16},{65510,16},{65511,16},{65512,16},{65513,16},{65514,16},{0,0},{0,0},{0,0},{0,0},{0,0},{0,0},
+        {65515,16},{65516,16},{65517,16},{65518,16},{65519,16},{65520,16},{65521,16},{65522,16},{65523,16},{65524,16},{0,0},{0,0},{0,0},{0,0},{0,0},
+        {2041,11},{65525,16},{65526,16},{65527,16},{65528,16},{65529,16},{65530,16},{65531,16},{65532,16},{65533,16},{65534,16},{0,0},{0,0},{0,0},{0,0},{0,0}
+    };
+    static constexpr uint16_t UVAC_HT[256][2] = {
+        {0,2},{1,2},{4,3},{10,4},{24,5},{25,5},{56,6},{120,7},{500,9},{1014,10},{4084,12},{0,0},{0,0},{0,0},{0,0},{0,0},{0,0},
+        {11,4},{57,6},{246,8},{501,9},{2038,11},{4085,12},{65416,16},{65417,16},{65418,16},{65419,16},{0,0},{0,0},{0,0},{0,0},{0,0},{0,0},
+        {26,5},{247,8},{1015,10},{4086,12},{32706,15},{65420,16},{65421,16},{65422,16},{65423,16},{65424,16},{0,0},{0,0},{0,0},{0,0},{0,0},{0,0},
+        {27,5},{248,8},{1016,10},{4087,12},{65425,16},{65426,16},{65427,16},{65428,16},{65429,16},{65430,16},{0,0},{0,0},{0,0},{0,0},{0,0},{0,0},
+        {58,6},{502,9},{65431,16},{65432,16},{65433,16},{65434,16},{65435,16},{65436,16},{65437,16},{65438,16},{0,0},{0,0},{0,0},{0,0},{0,0},{0,0},
+        {59,6},{1017,10},{65439,16},{65440,16},{65441,16},{65442,16},{65443,16},{65444,16},{65445,16},{65446,16},{0,0},{0,0},{0,0},{0,0},{0,0},{0,0},
+        {121,7},{2039,11},{65447,16},{65448,16},{65449,16},{65450,16},{65451,16},{65452,16},{65453,16},{65454,16},{0,0},{0,0},{0,0},{0,0},{0,0},{0,0},
+        {122,7},{2040,11},{65455,16},{65456,16},{65457,16},{65458,16},{65459,16},{65460,16},{65461,16},{65462,16},{0,0},{0,0},{0,0},{0,0},{0,0},{0,0},
+        {249,8},{65463,16},{65464,16},{65465,16},{65466,16},{65467,16},{65468,16},{65469,16},{65470,16},{65471,16},{0,0},{0,0},{0,0},{0,0},{0,0},{0,0},
+        {503,9},{65472,16},{65473,16},{65474,16},{65475,16},{65476,16},{65477,16},{65478,16},{65479,16},{65480,16},{0,0},{0,0},{0,0},{0,0},{0,0},{0,0},
+        {504,9},{65481,16},{65482,16},{65483,16},{65484,16},{65485,16},{65486,16},{65487,16},{65488,16},{65489,16},{0,0},{0,0},{0,0},{0,0},{0,0},{0,0},
+        {505,9},{65490,16},{65491,16},{65492,16},{65493,16},{65494,16},{65495,16},{65496,16},{65497,16},{65498,16},{0,0},{0,0},{0,0},{0,0},{0,0},{0,0},
+        {506,9},{65499,16},{65500,16},{65501,16},{65502,16},{65503,16},{65504,16},{65505,16},{65506,16},{65507,16},{0,0},{0,0},{0,0},{0,0},{0,0},{0,0},
+        {2041,11},{65508,16},{65509,16},{65510,16},{65511,16},{65512,16},{65513,16},{65514,16},{65515,16},{65516,16},{0,0},{0,0},{0,0},{0,0},{0,0},{0,0},
+        {16352,14},{65517,16},{65518,16},{65519,16},{65520,16},{65521,16},{65522,16},{65523,16},{65524,16},{65525,16},{0,0},{0,0},{0,0},{0,0},{0,0},
+        {1018,10},{32707,15},{65526,16},{65527,16},{65528,16},{65529,16},{65530,16},{65531,16},{65532,16},{65533,16},{65534,16},{0,0},{0,0},{0,0},{0,0},{0,0}
+    };
+    static constexpr int YQT[64] = {
+        16,11,10,16,24,40,51,61, 12,12,14,19,26,58,60,55,
+        14,13,16,24,40,57,69,56, 14,17,22,29,51,87,80,62,
+        18,22,37,56,68,109,103,77, 24,35,55,64,81,104,113,92,
+        49,64,78,87,103,121,120,101, 72,92,95,98,112,100,103,99
+    };
+    static constexpr int UVQT[64] = {
+        17,18,24,47,99,99,99,99, 18,21,26,66,99,99,99,99,
+        24,26,56,99,99,99,99,99, 47,66,99,99,99,99,99,99,
+        99,99,99,99,99,99,99,99, 99,99,99,99,99,99,99,99,
+        99,99,99,99,99,99,99,99, 99,99,99,99,99,99,99,99
+    };
+    static constexpr float aasf[8] = {
+        1.0f * 2.828427125f, 1.387039845f * 2.828427125f, 1.306562965f * 2.828427125f,
+        1.175875602f * 2.828427125f, 1.0f * 2.828427125f, 0.785694958f * 2.828427125f,
+        0.541196100f * 2.828427125f, 0.275899379f * 2.828427125f,
+    };
+
+    const int q = std::clamp(quality ? quality : 90, 1, 100);
+    const bool subsample = q <= 90;
+    const int qscale = q < 50 ? 5000 / q : 200 - q * 2;
+    uint8_t YTable[64], UVTable[64];
+    float fdtbl_Y[64], fdtbl_UV[64];
+    for (int i = 0; i < 64; ++i) {
+        const int yti = (YQT[i] * qscale + 50) / 100;
+        const int uvti = (UVQT[i] * qscale + 50) / 100;
+        YTable[kZigZag[i]] = uint8_t(std::clamp(yti, 1, 255));
+        UVTable[kZigZag[i]] = uint8_t(std::clamp(uvti, 1, 255));
+    }
+    for (int row = 0, k = 0; row < 8; ++row) {
+        for (int col = 0; col < 8; ++col, ++k) {
+            fdtbl_Y[k] = 1.f / (YTable[kZigZag[k]] * aasf[row] * aasf[col]);
+            fdtbl_UV[k] = 1.f / (UVTable[kZigZag[k]] * aasf[row] * aasf[col]);
+        }
+    }
+
+    const uint32_t mcu_w = subsample ? 16u : 8u;
+    const uint32_t mcu_h = subsample ? 16u : 8u;
+    const uint32_t mcu_cols = (w + mcu_w - 1) / mcu_w;
+    const uint32_t mcu_rows = (h + mcu_h - 1) / mcu_h;
+    const unsigned cores = std::thread::hardware_concurrency();
+    const uint32_t workers = std::min<uint32_t>(8, cores ? cores : 1);
+
+    uint32_t strip_mcu_rows = mcu_rows;
+    uint32_t num_stripes = 1;
+    uint32_t restart_interval = 0;
+    if (uint64_t(w) * h >= 500000ull && workers > 1 && mcu_rows >= 4) {
+        const uint32_t max_rows_per_dri = std::max(1u, 65535u / std::max(1u, mcu_cols));
+        strip_mcu_rows = std::min(std::max(1u, (mcu_rows + 15u) / 16u), max_rows_per_dri);
+        num_stripes = (mcu_rows + strip_mcu_rows - 1) / strip_mcu_rows;
+        if (num_stripes > 1) restart_interval = mcu_cols * strip_mcu_rows;
+    }
+
+    static const uint8_t kSoiApp0[20] = {
+        0xFF, 0xD8,
+        0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00, 1, 1, 0, 0, 1, 0, 1, 0, 0,
+    };
+    writer.write(kSoiApp0, sizeof kSoiApp0);
+
+    const auto exif_bytes = spkhost::exif_block(exif, w, h);
+    if (exif_bytes.size() + 8 <= 65535) {
+        writer.put_u8(0xFF);
+        writer.put_u8(0xE1);
+        writer.put_be16(uint16_t(exif_bytes.size() + 8));
+        writer.write("Exif\0\0", 6);
+        writer.write(exif_bytes.data(), exif_bytes.size());
+    }
+    constexpr size_t kMaxIccChunk = 65519;
+    const size_t icc_chunks = (icc.size() + kMaxIccChunk - 1) / kMaxIccChunk;
+    for (size_t c = 0; c < icc_chunks; ++c) {
+        const size_t at = c * kMaxIccChunk;
+        const size_t n = std::min(kMaxIccChunk, icc.size() - at);
+        writer.put_u8(0xFF);
+        writer.put_u8(0xE2);
+        writer.put_be16(uint16_t(n + 16));
+        writer.write("ICC_PROFILE", 12);
+        writer.put_u8(uint8_t(c + 1));
+        writer.put_u8(uint8_t(icc_chunks));
+        writer.write(icc.data() + at, n);
+    }
+
+    // DQT
+    writer.write("\xFF\xDB\x00\x84\x00", 5);
+    writer.write(YTable, 64);
+    writer.put_u8(1);
+    writer.write(UVTable, 64);
+
+    // SOF0
+    const uint8_t sof0[19] = {
+        0xFF, 0xC0, 0x00, 0x11, 8,
+        uint8_t(h >> 8), uint8_t(h), uint8_t(w >> 8), uint8_t(w),
+        3, 1, uint8_t(subsample ? 0x22 : 0x11), 0, 2, 0x11, 1, 3, 0x11, 1,
+    };
+    writer.write(sof0, sizeof sof0);
+
+    // DHT
+    writer.write("\xFF\xC4\x01\xA2\x00", 5);
+    writer.write(std_dc_lum_nrcodes, 16);
+    writer.write(std_dc_lum_values, 12);
+    writer.put_u8(0x10);
+    writer.write(std_ac_lum_nrcodes, 16);
+    writer.write(std_ac_lum_values, 162);
+    writer.put_u8(0x01);
+    writer.write(std_dc_chr_nrcodes, 16);
+    writer.write(std_dc_chr_values, 12);
+    writer.put_u8(0x11);
+    writer.write(std_ac_chr_nrcodes, 16);
+    writer.write(std_ac_chr_values, 162);
+
+    if (restart_interval > 0) {
+        const uint8_t dri[6] = {
+            0xFF, 0xDD, 0x00, 0x04,
+            uint8_t(restart_interval >> 8), uint8_t(restart_interval),
+        };
+        writer.write(dri, sizeof dri);
+    }
+
+    static const uint8_t kSos[14] = {
+        0xFF, 0xDA, 0x00, 0x0C, 3, 1, 0, 2, 0x11, 3, 0x11, 0, 0x3F, 0,
+    };
+    writer.write(kSos, sizeof kSos);
+
+    std::vector<std::vector<uint8_t>> stripe_bytes(num_stripes);
+    std::atomic<uint32_t> next{0};
+    std::exception_ptr fatal;
+    std::mutex fatal_mu;
+
+    auto encode_stripe = [&](uint32_t s) {
+        const uint32_t mcu_y0 = s * strip_mcu_rows;
+        const uint32_t mcu_y1 = std::min(mcu_rows, mcu_y0 + strip_mcu_rows);
+        JpgBitWriter bw;
+        const size_t approx_pixels = size_t(mcu_y1 - mcu_y0) * mcu_h * w;
+        bw.out.reserve(std::max<size_t>(4096, approx_pixels / 2));
+
+        int dc_y = 0, dc_u = 0, dc_v = 0;
+        const uint32_t w_edge = w - 1, h_edge = h - 1;
+
+        if (subsample) {
+            for (uint32_t my = mcu_y0; my < mcu_y1; ++my) {
+                const uint32_t py = my * 16;
+                const bool full_y = (py + 16 <= h);
+                for (uint32_t mx = 0; mx < mcu_cols; ++mx) {
+                    const uint32_t px = mx * 16;
+                    float Y[256], U[256], V[256];
+                    if (full_y && px + 16 <= w) {
+                        for (uint32_t row = 0, pos = 0; row < 16; ++row, pos += 16) {
+                            const uint16_t *p = rgba + (size_t(py + row) * stride + px) * 4;
+                            rgb16_to_ycc8(p,      Y + pos,     U + pos,     V + pos);
+                            rgb16_to_ycc8(p + 32, Y + pos + 8, U + pos + 8, V + pos + 8);
+                        }
+                    } else {
+                        for (uint32_t row = 0, pos = 0; row < 16; ++row) {
+                            const uint32_t cy = std::min(py + row, h_edge);
+                            const uint16_t *rowp = rgba + size_t(cy) * stride * 4;
+                            for (uint32_t col = 0; col < 16; ++col, ++pos) {
+                                const uint32_t cx = std::min(px + col, w_edge);
+                                const uint16_t *p = rowp + size_t(cx) * 4;
+                                const float r = float(u16_to_u8(p[0]));
+                                const float g = float(u16_to_u8(p[1]));
+                                const float b = float(u16_to_u8(p[2]));
+                                Y[pos] = +0.29900f * r + 0.58700f * g + 0.11400f * b - 128.f;
+                                U[pos] = -0.16874f * r - 0.33126f * g + 0.50000f * b;
+                                V[pos] = +0.50000f * r - 0.41869f * g - 0.08131f * b;
+                            }
+                        }
+                    }
+                    dc_y = jpg_process_du(bw, Y + 0,   16, fdtbl_Y, dc_y, YDC_HT, YAC_HT);
+                    dc_y = jpg_process_du(bw, Y + 8,   16, fdtbl_Y, dc_y, YDC_HT, YAC_HT);
+                    dc_y = jpg_process_du(bw, Y + 128, 16, fdtbl_Y, dc_y, YDC_HT, YAC_HT);
+                    dc_y = jpg_process_du(bw, Y + 136, 16, fdtbl_Y, dc_y, YDC_HT, YAC_HT);
+                    float subU[64], subV[64];
+                    for (int yy = 0, pos = 0; yy < 8; ++yy) {
+                        for (int xx = 0; xx < 8; ++xx, ++pos) {
+                            const int j = yy * 32 + xx * 2;
+                            subU[pos] = (U[j] + U[j + 1] + U[j + 16] + U[j + 17]) * 0.25f;
+                            subV[pos] = (V[j] + V[j + 1] + V[j + 16] + V[j + 17]) * 0.25f;
+                        }
+                    }
+                    dc_u = jpg_process_du(bw, subU, 8, fdtbl_UV, dc_u, UVDC_HT, UVAC_HT);
+                    dc_v = jpg_process_du(bw, subV, 8, fdtbl_UV, dc_v, UVDC_HT, UVAC_HT);
+                }
+            }
+        } else {
+            for (uint32_t my = mcu_y0; my < mcu_y1; ++my) {
+                const uint32_t py = my * 8;
+                const bool full_y = (py + 8 <= h);
+                for (uint32_t mx = 0; mx < mcu_cols; ++mx) {
+                    const uint32_t px = mx * 8;
+                    float Y[64], U[64], V[64];
+                    if (full_y && px + 8 <= w) {
+                        for (uint32_t row = 0, pos = 0; row < 8; ++row, pos += 8) {
+                            const uint16_t *p = rgba + (size_t(py + row) * stride + px) * 4;
+                            rgb16_to_ycc8(p, Y + pos, U + pos, V + pos);
+                        }
+                    } else {
+                        for (uint32_t row = 0, pos = 0; row < 8; ++row) {
+                            const uint32_t cy = std::min(py + row, h_edge);
+                            const uint16_t *rowp = rgba + size_t(cy) * stride * 4;
+                            for (uint32_t col = 0; col < 8; ++col, ++pos) {
+                                const uint32_t cx = std::min(px + col, w_edge);
+                                const uint16_t *p = rowp + size_t(cx) * 4;
+                                const float r = float(u16_to_u8(p[0]));
+                                const float g = float(u16_to_u8(p[1]));
+                                const float b = float(u16_to_u8(p[2]));
+                                Y[pos] = +0.29900f * r + 0.58700f * g + 0.11400f * b - 128.f;
+                                U[pos] = -0.16874f * r - 0.33126f * g + 0.50000f * b;
+                                V[pos] = +0.50000f * r - 0.41869f * g - 0.08131f * b;
+                            }
+                        }
+                    }
+                    dc_y = jpg_process_du(bw, Y, 8, fdtbl_Y,  dc_y, YDC_HT, YAC_HT);
+                    dc_u = jpg_process_du(bw, U, 8, fdtbl_UV, dc_u, UVDC_HT, UVAC_HT);
+                    dc_v = jpg_process_du(bw, V, 8, fdtbl_UV, dc_v, UVDC_HT, UVAC_HT);
+                }
+            }
+        }
+        bw.flush_align();
+        if (s + 1 < num_stripes) {
+            bw.out.push_back(0xFF);
+            bw.out.push_back(uint8_t(0xD0 + (s & 7)));
+        }
+        stripe_bytes[s] = std::move(bw.out);
+    };
+
+    if (num_stripes <= 1) {
+        encode_stripe(0);
+    } else {
+        const uint32_t count = std::min(workers, num_stripes);
+        auto worker = [&] {
+            try {
+                for (;;) {
+                    const uint32_t s = next.fetch_add(1, std::memory_order_relaxed);
+                    if (s >= num_stripes) return;
+                    encode_stripe(s);
+                }
+            } catch (...) {
+                std::lock_guard<std::mutex> lock(fatal_mu);
+                if (!fatal) fatal = std::current_exception();
+            }
+        };
+        std::vector<std::thread> pool;
+        for (uint32_t i = 1; i < count; ++i) {
+            try {
+                pool.emplace_back(worker);
+            } catch (const std::system_error &) {
+                break;
+            }
+        }
+        worker();
+        for (auto &th : pool) th.join();
+        if (fatal) std::rethrow_exception(fatal);
+    }
+
+    for (uint32_t s = 0; s < num_stripes; ++s) {
+        writer.write(stripe_bytes[s].data(), stripe_bytes[s].size());
+        std::vector<uint8_t>().swap(stripe_bytes[s]);
+    }
+    writer.put_u8(0xFF);
+    writer.put_u8(0xD9);
+    writer.commit();
+}
+
+void write_to_sink(const uint16_t *rgba, uint32_t width, uint32_t height, uint32_t stride,
+                   BufferedSink &sink, const std::string &format,
+                   const std::string &resources, const spk::Json &edits) {
+    const spkhost::Exif exif = extract_exif(edits);
+    if (format == "png") {
+        write_png16_streaming(rgba, width, height, stride, exif, sink);
+        return;
+    }
+    std::vector<uint8_t> icc;
+    std::string error;
+    if (!spkhost::icc_for("sRGB", std::filesystem::path(resources), icc, error))
+        throw std::runtime_error(error);
+    if (format == "tiff") {
+        write_tiff16_streaming(rgba, width, height, stride, icc, exif, sink);
+    } else {
+        const int quality = int(num(edits, "export_quality", 96, 70, 100));
+        write_jpeg_streaming(rgba, width, height, stride, quality, icc, exif, sink);
+    }
+}
+}  // namespace
+
+void write_image_strided(const uint16_t *rgba, uint32_t width, uint32_t height, uint32_t stride,
+                         const std::string &path, const std::string &format,
+                         const std::string &resources, const spk::Json &edits) {
+    if (!rgba || !width || !height || stride < width)
+        throw std::runtime_error("Invalid image buffer");
+    BufferedSink sink(spkhost::utf8_path(path), false, false);
+    write_to_sink(rgba, width, height, stride, sink, format, resources, edits);
+}
+
+void write_image_strided_fd(const uint16_t *rgba, uint32_t width, uint32_t height, uint32_t stride,
+                            int fd, const std::string &format,
+                            const std::string &resources, const spk::Json &edits,
+                            std::string *out_sha256, uint64_t *out_bytes) {
+    if (!rgba || !width || !height || stride < width)
+        throw std::runtime_error("Invalid image buffer");
+    BufferedSink sink(fd, out_sha256 != nullptr);
+    write_to_sink(rgba, width, height, stride, sink, format, resources, edits);
+    if (out_sha256) *out_sha256 = sink.sha256_hex();
+    if (out_bytes) *out_bytes = sink.bytes_written();
+}
+
+void write_image(const Image16 &im, const std::string &path, const std::string &format,
+                 const std::string &resources, const spk::Json &edits) {
+    write_image_strided(im.rgba.data(), im.width, im.height, im.width, path, format, resources, edits);
+}
+
+void write_hdr_layers(const HdrExportResult &hdr, const std::string &rgb8_path,
+                      const std::string &gain_path, const std::string &exif_path,
+                      const spk::Json &edits) {
+    const uint32_t w = hdr.sdr.width, h = hdr.sdr.height;
+    if (!w || !h || hdr.sdr.rgba.size() < size_t(w) * h * 4)
+        throw std::runtime_error("Invalid SDR layer dimensions");
+    if (!hdr.gain_width || !hdr.gain_height ||
+        hdr.gain_gray8.size() != size_t(hdr.gain_width) * hdr.gain_height)
+        throw std::runtime_error("Invalid gain map dimensions");
+
+    {
+        BufferedSink writer(spkhost::utf8_path(rgb8_path), true, false);
+        constexpr uint32_t kChunkRows = 512;
+        std::vector<uint8_t> chunk(size_t(w) * std::min(kChunkRows, h) * 3);
+        for (uint32_t y0 = 0; y0 < h; y0 += kChunkRows) {
+            const uint32_t rows = std::min(kChunkRows, h - y0);
+            for_each_row(rows, w, [&](uint32_t ry) {
+                const uint16_t *src = &hdr.sdr.rgba[size_t(y0 + ry) * w * 4];
+                uint8_t *dst = &chunk[size_t(ry) * w * 3];
+                uint32_t x = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+                for (; x + 8 <= w; x += 8, src += 32, dst += 24) {
+                    const uint16x8x4_t px = vld4q_u16(src);
+                    uint8x8x3_t rgb;
+                    rgb.val[0] = u16_to_u8_neon(px.val[0]);
+                    rgb.val[1] = u16_to_u8_neon(px.val[1]);
+                    rgb.val[2] = u16_to_u8_neon(px.val[2]);
+                    vst3_u8(dst, rgb);
+                }
+#endif
+                for (; x < w; ++x, src += 4, dst += 3) {
+                    dst[0] = u16_to_u8(src[0]);
+                    dst[1] = u16_to_u8(src[1]);
+                    dst[2] = u16_to_u8(src[2]);
+                }
+            });
+            writer.write(chunk.data(), size_t(rows) * w * 3);
+        }
+        writer.commit();
+    }
+
+    std::string error;
+    if (!spkhost::write_file_atomic(spkhost::utf8_path(gain_path), hdr.gain_gray8, true, error))
+        throw std::runtime_error(error);
+    const std::vector<uint8_t> exif = spkhost::exif_block(extract_exif(edits), w, h);
+    if (!spkhost::write_file_atomic(spkhost::utf8_path(exif_path), exif, true, error))
         throw std::runtime_error(error);
 }
+
 } // namespace mobile

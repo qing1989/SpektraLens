@@ -22,26 +22,32 @@ final class RendererConnection implements AutoCloseable {
   private final ServiceConnection connection =
       new ServiceConnection() {
         public void onServiceConnected(ComponentName name, IBinder value) {
-          if (!closed) {
-            binder = value;
-            connected.countDown();
+          synchronized (RendererConnection.this) {
+            if (!closed) {
+              binder = value;
+              connected.countDown();
+            }
           }
         }
 
         public void onServiceDisconnected(ComponentName name) {
-          binder = null;
-          close();
+          synchronized (RendererConnection.this) {
+            binder = null;
+            close();
+          }
         }
 
         public void onBindingDied(ComponentName name) {
-          binder = null;
-          close();
-          connected.countDown();
+          synchronized (RendererConnection.this) {
+            binder = null;
+            close();
+          }
         }
 
         public void onNullBinding(ComponentName name) {
-          close();
-          connected.countDown();
+          synchronized (RendererConnection.this) {
+            close();
+          }
         }
       };
 
@@ -189,6 +195,7 @@ final class RendererConnection implements AutoCloseable {
       android.os.Process.killProcess(child);
     }
     binder = null;
+    connected.countDown();
     rpc.shutdownNow();
   }
 }

@@ -3,11 +3,59 @@
 #include "raw_adapter.hpp"
 #include "io/raw_decoder.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <exception>
 #include <libraw/libraw.h>
+#include <mutex>
 #include <stdexcept>
+#include <system_error>
+#include <thread>
+#include <vector>
 
 namespace mobile {
+namespace {
+template <typename Fn>
+void parallel_raw_rows(uint32_t rows, uint64_t work_pixels, Fn fn) {
+    const unsigned cores = std::thread::hardware_concurrency();
+    const uint32_t workers = std::min<uint32_t>(8, cores ? cores : 1);
+    if (work_pixels < 2000000ull || workers <= 1 || rows < 64) {
+        for (uint32_t y = 0; y < rows; ++y) fn(y);
+        return;
+    }
+    std::atomic<uint32_t> next{0};
+    std::exception_ptr first_error;
+    std::mutex error_mu;
+    auto work = [&] {
+        constexpr uint32_t kChunk = 16;
+        try {
+            for (;;) {
+                const uint32_t y0 = next.fetch_add(kChunk, std::memory_order_relaxed);
+                if (y0 >= rows) return;
+                const uint32_t y1 = std::min(rows, y0 + kChunk);
+                for (uint32_t y = y0; y < y1; ++y) fn(y);
+            }
+        } catch (...) {
+            std::lock_guard<std::mutex> lock(error_mu);
+            if (!first_error) first_error = std::current_exception();
+        }
+    };
+    const uint32_t count = std::min(workers, rows);
+    std::vector<std::thread> pool;
+    pool.reserve(count - 1);
+    for (uint32_t i = 1; i < count; ++i) {
+        try {
+            pool.emplace_back(work);
+        } catch (const std::system_error &) {
+            break;
+        }
+    }
+    work();
+    for (auto &th : pool) th.join();
+    if (first_error) std::rethrow_exception(first_error);
+}
+}  // namespace
+
 spk::Json inspect_raw(const std::string &path) {
     spk::Json j = spk::Json::object();
     j.set("raw", spk::Json(false));
@@ -47,11 +95,12 @@ RawImage decode_raw(const std::string &path, uint32_t long_edge) {
     out.width = std::max(1u, uint32_t(std::lround(out.width * scale)));
     out.height = std::max(1u, uint32_t(std::lround(out.height * scale)));
     out.rgb.resize(size_t(out.width) * out.height * 3);
+    const uint64_t work_pixels = uint64_t(decoded.width) * decoded.height;
     if (decoded.width >= out.width * 2 || decoded.height >= out.height * 2) {
         // Area-average box filter for large downscales to avoid aliasing / moire on 50MP RAW.
         const double sx_step = double(decoded.width) / out.width;
         const double sy_step = double(decoded.height) / out.height;
-        for (uint32_t y = 0; y < out.height; y++) {
+        parallel_raw_rows(out.height, work_pixels, [&](uint32_t y) {
             uint32_t y0 = std::min(decoded.height - 1, uint32_t(std::floor(y * sy_step)));
             uint32_t y1 = std::min(decoded.height, std::max(y0 + 1, uint32_t(std::ceil((y + 1) * sy_step))));
             for (uint32_t x = 0; x < out.width; x++) {
@@ -75,10 +124,10 @@ RawImage decode_raw(const std::string &path, uint32_t long_edge) {
                 out.rgb[dst + 1] = sum[1] * inv;
                 out.rgb[dst + 2] = sum[2] * inv;
             }
-        }
+        });
         return out;
     }
-    for (uint32_t y = 0; y < out.height; y++)
+    parallel_raw_rows(out.height, work_pixels, [&](uint32_t y) {
         for (uint32_t x = 0; x < out.width; x++) {
             float sx = (x + .5f) * decoded.width / out.width - .5f,
                   sy = (y + .5f) * decoded.height / out.height - .5f;
@@ -95,6 +144,7 @@ RawImage decode_raw(const std::string &path, uint32_t long_edge) {
                 out.rgb[(size_t(y) * out.width + x) * 3 + k] = a * (1 - fy) + b * fy;
             }
         }
+    });
     return out;
 }
 } // namespace mobile

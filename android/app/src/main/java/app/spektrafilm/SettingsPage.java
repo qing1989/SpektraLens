@@ -19,6 +19,7 @@ import android.widget.Switch;
 import android.widget.TextView;
 import java.io.File;
 import java.util.concurrent.Executor;
+import java.util.function.BooleanSupplier;
 
 /**
  * Redesigned Precision Instrument settings page with live Darkroom Black / Studio Silver visual
@@ -40,6 +41,8 @@ final class SettingsPage extends LinearLayout {
   private final Runnable close, about, editorStripChanged, checkUpdates, cacheCleared;
   private final Executor cacheIo;
   private final ThemeListener themeListener;
+  private final BooleanSupplier canClearCache;
+  private final Runnable clearManagedDiskCaches;
   private final TextView cacheValue;
   private final TextView aboutUpdateBadge;
   private int cacheJobId;
@@ -55,6 +58,57 @@ final class SettingsPage extends LinearLayout {
       Runnable cacheCleared,
       Executor cacheIo,
       ThemeListener themeListener) {
+    this(
+        activity,
+        version,
+        close,
+        about,
+        editorStripChanged,
+        checkUpdates,
+        cacheCleared,
+        cacheIo,
+        themeListener,
+        null,
+        null);
+  }
+
+  SettingsPage(
+      Activity activity,
+      String version,
+      Runnable close,
+      Runnable about,
+      Runnable editorStripChanged,
+      Runnable checkUpdates,
+      Runnable cacheCleared,
+      Executor cacheIo,
+      ThemeListener themeListener,
+      BooleanSupplier canClearCache) {
+    this(
+        activity,
+        version,
+        close,
+        about,
+        editorStripChanged,
+        checkUpdates,
+        cacheCleared,
+        cacheIo,
+        themeListener,
+        canClearCache,
+        null);
+  }
+
+  SettingsPage(
+      Activity activity,
+      String version,
+      Runnable close,
+      Runnable about,
+      Runnable editorStripChanged,
+      Runnable checkUpdates,
+      Runnable cacheCleared,
+      Executor cacheIo,
+      ThemeListener themeListener,
+      BooleanSupplier canClearCache,
+      Runnable clearManagedDiskCaches) {
     super(activity);
     this.activity = activity;
     this.close = close;
@@ -64,6 +118,8 @@ final class SettingsPage extends LinearLayout {
     this.cacheCleared = cacheCleared;
     this.cacheIo = cacheIo;
     this.themeListener = themeListener;
+    this.canClearCache = canClearCache;
+    this.clearManagedDiskCaches = clearManagedDiskCaches;
     this.prefs = activity.getSharedPreferences("darkroom", Activity.MODE_PRIVATE);
     setOrientation(VERTICAL);
     setBackgroundColor(AppStyle.BG);
@@ -502,6 +558,12 @@ final class SettingsPage extends LinearLayout {
 
   private void confirmClearCache() {
     if (clearingCache) return;
+    if (canClearCache != null && !canClearCache.getAsBoolean()) {
+      if (!activity.isFinishing() && !activity.isDestroyed()) {
+        AppNotice.show(activity, "请等待导入或导出完成后再清理缓存");
+      }
+      return;
+    }
     new Haptics.DialogBuilder(activity)
         .setTitle("清理缓存？")
         .setMessage("会删除缩略图与临时预览缓存，原照片、编辑参数及更新任务不受影响。")
@@ -510,6 +572,12 @@ final class SettingsPage extends LinearLayout {
             "清理",
             (d, n) -> {
               if (clearingCache) return;
+              if (canClearCache != null && !canClearCache.getAsBoolean()) {
+                if (!activity.isFinishing() && !activity.isDestroyed()) {
+                  AppNotice.show(activity, "请等待导入或导出完成后再清理缓存");
+                }
+                return;
+              }
               clearingCache = true;
               final int job = ++cacheJobId;
               if (cacheValue != null) cacheValue.setText("清理中...");
@@ -517,7 +585,8 @@ final class SettingsPage extends LinearLayout {
               try {
                 cacheIo.execute(
                     () -> {
-                      deleteCacheContents(cacheDir);
+                      if (clearManagedDiskCaches != null) clearManagedDiskCaches.run();
+                      deleteCacheContents(cacheDir, clearManagedDiskCaches != null);
                       long remaining = cacheBytes(cacheDir);
                       post(
                           () -> {
@@ -609,8 +678,25 @@ final class SettingsPage extends LinearLayout {
     card.addView(line, new LayoutParams(-1, 1));
   }
 
-  private static boolean isProtectedUpdateDir(File root, File child) {
-    return child != null && root.equals(child.getParentFile()) && "updates".equals(child.getName());
+  private static boolean isProtectedCacheRootDir(File root, File child, boolean skipManaged) {
+    if (child == null || !root.equals(child.getParentFile())) return false;
+    String name = child.getName();
+    if ("updates".equals(name) || "lt_sound".equals(name)) return true;
+    return skipManaged
+        && ("film-thumbs-v1".equals(name)
+            || "edge-thumbs-v1".equals(name)
+            || "home-images".equals(name));
+  }
+
+  private static boolean isProtectedTempFile(File child) {
+    if (child == null) return true;
+    String name = child.getName();
+    return name.endsWith(".pending")
+        || name.endsWith(".tmp")
+        || name.endsWith(".sdr.rgb8")
+        || name.endsWith(".gainmap.gray8")
+        || name.endsWith(".exif.bin")
+        || name.startsWith("uhdr-");
   }
 
   private static long cacheBytes(File root) {
@@ -619,7 +705,7 @@ final class SettingsPage extends LinearLayout {
     File[] children = root.listFiles();
     if (children == null) return 0;
     for (File child : children) {
-      if (isProtectedUpdateDir(root, child)) continue;
+      if (isProtectedCacheRootDir(root, child, false)) continue;
       total += sizeOf(child);
     }
     return total;
@@ -634,12 +720,12 @@ final class SettingsPage extends LinearLayout {
     return total;
   }
 
-  private static void deleteCacheContents(File root) {
+  private static void deleteCacheContents(File root, boolean skipManaged) {
     if (root == null || !root.exists()) return;
     File[] children = root.listFiles();
     if (children == null) return;
     for (File child : children) {
-      if (isProtectedUpdateDir(root, child)) continue;
+      if (isProtectedCacheRootDir(root, child, skipManaged) || isProtectedTempFile(child)) continue;
       if (child.isDirectory()) deleteContents(child);
       child.delete();
     }
@@ -650,6 +736,7 @@ final class SettingsPage extends LinearLayout {
     File[] children = file.listFiles();
     if (children == null) return;
     for (File child : children) {
+      if (isProtectedTempFile(child)) continue;
       if (child.isDirectory()) deleteContents(child);
       child.delete();
     }

@@ -94,7 +94,8 @@ final class HomeImageDecoder {
     double area = stepX * stepY;
 
     // Per-axis overlap: which source cells cover a destination cell, and by how much.
-    int maxSpan = (int) Math.ceil(Math.max(stepX, stepY)) + 2;
+    int maxSpanX = (int) Math.ceil(stepX) + 2;
+    int maxSpanY = (int) Math.ceil(stepY) + 2;
     int[] xFrom = new int[width], xSpan = new int[width];
     // Horizontal weights are kept per destination column. With a fractional stepX the first and
     // last source cell of a column are only partly covered, and how much differs from column to
@@ -102,20 +103,20 @@ final class HomeImageDecoder {
     // array in this loop and used it afterwards, leaving every column on the last column's weights.
     // Columns whose span is 1 then summed to almost no coverage, and the resulting transparent
     // strips drew as evenly spaced vertical hairlines across the preview.
-    double[] xWeights = new double[width * maxSpan];
+    double[] xWeights = new double[width * maxSpanX];
     for (int x = 0; x < width; x++) {
       double left = x * stepX, right = Math.min(w, left + stepX);
       int from = (int) left, span = Math.max(1, (int) Math.ceil(right) - from);
       xFrom[x] = from;
       xSpan[x] = span;
-      int base = x * maxSpan;
+      int base = x * maxSpanX;
       for (int i = 0; i < span; i++) {
         double cell = from + i;
         xWeights[base + i] = Math.min(right, cell + 1) - Math.max(left, cell);
       }
     }
 
-    double[] yWeight = new double[maxSpan];
+    double[] yWeight = new double[maxSpanY];
     for (int y = 0; y < height; y++) {
       double top = y * stepY, bottom = Math.min(h, top + stepY);
       int from = (int) top;
@@ -127,7 +128,7 @@ final class HomeImageDecoder {
       int rowStart = y * width;
       for (int x = 0; x < width; x++) {
         double alpha = 0, red = 0, green = 0, blue = 0;
-        int firstColumn = xFrom[x], columns = xSpan[x], base = x * maxSpan;
+        int firstColumn = xFrom[x], columns = xSpan[x], base = x * maxSpanX;
         for (int j = 0; j < span; j++) {
           double weightY = yWeight[j];
           int row = (from + j) * w + firstColumn;

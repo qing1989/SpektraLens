@@ -23,7 +23,9 @@ public class RendererService extends Service {
       EXPORT = 8,
       CLOSE_IMAGE = 9,
       OPEN_FILE = 10,
-      EDIT_BITMAP = 11;
+      EDIT_BITMAP = 11,
+      INSPECT_RAW = 12,
+      EXPORT_FD = 13;
   private final Object engineLock = new Object();
   private long engine;
   // Gallery decoding is independent of the film stock. Decode a bounded raster preview once and
@@ -43,6 +45,7 @@ public class RendererService extends Service {
             throw new SecurityException("Private renderer");
           Bundle args = data.readBundle(Bitmap.class.getClassLoader());
           Bundle result = new Bundle();
+          Bitmap outgoingBitmap = null;
           try {
             if (code == HELLO) result.putInt("pid", Process.myPid());
             else
@@ -73,10 +76,18 @@ public class RendererService extends Service {
                     result.putString("text", NativeEngine.capabilities(engine));
                     break;
                   case OPEN:
-                    NativeEngine.open(
-                        engine, args.getParcelable("bitmap"), args.getString("params"));
+                    {
+                      clearRasterPreview();
+                      Bitmap incoming = args.getParcelable("bitmap");
+                      try {
+                        NativeEngine.open(engine, incoming, args.getString("params"));
+                      } finally {
+                        Bitmaps.release(incoming);
+                      }
+                    }
                     break;
                   case OPEN_RAW:
+                    clearRasterPreview();
                     NativeEngine.openRaw(
                         engine,
                         args.getString("path"),
@@ -90,23 +101,29 @@ public class RendererService extends Service {
                         args.getInt("edge", 0));
                     break;
                   case RAW_PREVIEW:
-                    result.putParcelable(
-                        "bitmap",
+                    outgoingBitmap =
                         NativeEngine.rawPreview(
-                            engine, args.getString("path"), args.getInt("edge")));
+                            engine, args.getString("path"), args.getInt("edge"));
+                    result.putParcelable("bitmap", outgoingBitmap);
                     break;
                   case RENDER:
                     if (args.getBoolean("analyze")) {
                       int[] analysis = new int[PreviewAnalysis.DATA_LENGTH];
                       boolean returnBitmap = !args.getBoolean("analysis_only");
-                      Bitmap preview = NativeEngine.renderAnalyzed(
-                          engine, args.getString("params"), args.getString("edits"), analysis,
-                          returnBitmap);
-                      if (returnBitmap) result.putParcelable("bitmap", preview);
+                      Bitmap preview =
+                          NativeEngine.renderAnalyzed(
+                              engine,
+                              args.getString("params"),
+                              args.getString("edits"),
+                              analysis,
+                              returnBitmap);
+                      if (returnBitmap) {
+                        outgoingBitmap = preview;
+                        result.putParcelable("bitmap", preview);
+                      }
                       result.putIntArray("analysis", analysis);
                     } else {
-                      result.putParcelable(
-                          "bitmap",
+                      outgoingBitmap =
                           resizeForTransfer(
                               NativeEngine.renderEdited(
                                   engine,
@@ -114,7 +131,8 @@ public class RendererService extends Service {
                                   args.getString("edits"),
                                   args.getBoolean("full"),
                                   args.getBoolean("cache_preview")),
-                              args.getInt("post_edge", 0)));
+                              args.getInt("post_edge", 0));
+                      result.putParcelable("bitmap", outgoingBitmap);
                     }
                     break;
                   case EXPORT:
@@ -129,15 +147,35 @@ public class RendererService extends Service {
                     break;
                   case CLOSE_IMAGE:
                     NativeEngine.closeImage(engine);
-                    Bitmaps.release(rasterPreview);
-                    rasterPreview = null;
-                    rasterPreviewKey = null;
+                    clearRasterPreview();
                     break;
                   case EDIT_BITMAP:
-                    result.putParcelable(
-                        "bitmap",
-                        NativeEngine.editBitmap(
-                            args.getParcelable("bitmap"), args.getString("edits")));
+                    {
+                      Bitmap incoming = args.getParcelable("bitmap");
+                      try {
+                        outgoingBitmap =
+                            NativeEngine.editBitmap(incoming, args.getString("edits"));
+                        result.putParcelable("bitmap", outgoingBitmap);
+                      } finally {
+                        Bitmaps.release(incoming);
+                      }
+                    }
+                    break;
+                  case INSPECT_RAW:
+                    result.putString("text", NativeEngine.inspectRaw(args.getString("path")));
+                    break;
+                  case EXPORT_FD:
+                    try (ParcelFileDescriptor pfd = args.getParcelable("pfd")) {
+                      if (pfd == null) throw new IllegalArgumentException("Missing output FD");
+                      result.putString(
+                          "text",
+                          NativeEngine.exportImageFd(
+                              engine,
+                              args.getString("params"),
+                              args.getString("edits"),
+                              pfd.getFd(),
+                              args.getString("format")));
+                    }
                     break;
                   default:
                     throw new IllegalArgumentException("Unknown renderer command");
@@ -149,6 +187,8 @@ public class RendererService extends Service {
             reply.writeException(
                 new IllegalStateException(
                     ex.getMessage() == null ? ex.toString() : ex.getMessage()));
+          } finally {
+            if (outgoingBitmap != null) Bitmaps.release(outgoingBitmap);
           }
           return true;
         }
@@ -156,6 +196,12 @@ public class RendererService extends Service {
 
   public IBinder onBind(Intent intent) {
     return binder;
+  }
+
+  private void clearRasterPreview() {
+    Bitmaps.release(rasterPreview);
+    rasterPreview = null;
+    rasterPreviewKey = null;
   }
 
   private void openRasterFile(String path, String params, int targetLongEdge)
@@ -171,6 +217,7 @@ public class RendererService extends Service {
                 + ":"
                 + targetLongEdge
             : null;
+    if (cacheKey == null) clearRasterPreview();
     Bitmap bitmap = null;
     if (cacheKey != null
         && cacheKey.equals(rasterPreviewKey)

@@ -89,35 +89,9 @@ final class EngineResources {
         || saved.versionCode != info.getLongVersionCode()) return false;
     try {
       long[] stats = measure(directory, marker);
-      if (stats[0] != saved.fileCount || stats[1] != saved.totalBytes) return false;
-      return MessageDigest.isEqual(saved.fingerprint, directoryFingerprint(directory, marker));
+      return stats[0] == saved.fileCount && stats[1] == saved.totalBytes;
     } catch (IOException ex) {
       return false;
-    }
-  }
-
-  private static byte[] directoryFingerprint(File directory, File marker) throws IOException {
-    ArrayList<String> paths = new ArrayList<>();
-    collectPaths(directory, marker, "", paths);
-    Collections.sort(paths);
-    MessageDigest bundle = sha256();
-    for (String path : paths) {
-      bundle.update(path.getBytes(StandardCharsets.UTF_8));
-      bundle.update((byte) 0);
-      bundle.update(hash(new FileInputStream(new File(directory, path))));
-    }
-    return bundle.digest();
-  }
-
-  private static void collectPaths(File directory, File marker, String prefix, ArrayList<String> paths)
-      throws IOException {
-    File[] files = directory.listFiles();
-    if (files == null) throw new IOException("无法读取显影资源目录");
-    for (File file : files) {
-      if (file.equals(marker)) continue;
-      String path = prefix.isEmpty() ? file.getName() : prefix + "/" + file.getName();
-      if (file.isDirectory()) collectPaths(file, marker, path, paths);
-      else paths.add(path);
     }
   }
 
@@ -141,15 +115,27 @@ final class EngineResources {
   private static void writeMarker(
       File marker, PackageInfo info, byte[] fingerprint, File directory) throws IOException {
     long[] stats = measure(directory, marker);
-    try (DataOutputStream out =
-        new DataOutputStream(new BufferedOutputStream(new FileOutputStream(marker)))) {
-      out.writeInt(MARKER_MAGIC);
-      out.writeLong(info.lastUpdateTime);
-      out.writeLong(info.getLongVersionCode());
-      out.writeLong(stats[0]);
-      out.writeLong(stats[1]);
-      out.writeInt(fingerprint.length);
-      out.write(fingerprint);
+    File tmp = new File(directory, ".ready.tmp");
+    try {
+      try (DataOutputStream out =
+          new DataOutputStream(new BufferedOutputStream(new FileOutputStream(tmp)))) {
+        out.writeInt(MARKER_MAGIC);
+        out.writeLong(info.lastUpdateTime);
+        out.writeLong(info.getLongVersionCode());
+        out.writeLong(stats[0]);
+        out.writeLong(stats[1]);
+        out.writeInt(fingerprint.length);
+        out.write(fingerprint);
+        out.flush();
+      }
+      if (!tmp.renameTo(marker)) {
+        Files.move(
+            tmp.toPath(),
+            marker.toPath(),
+            java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+      }
+    } finally {
+      tmp.delete();
     }
   }
 
@@ -184,8 +170,10 @@ final class EngineResources {
   private static boolean matches(File directory, byte[] fingerprint, Map<String, byte[]> files) {
     try {
       File marker = new File(directory, ".ready");
-      if (!marker.isFile()
-          || !MessageDigest.isEqual(fingerprint, Files.readAllBytes(marker.toPath()))) return false;
+      if (!marker.isFile()) return false;
+      Marker saved = readMarker(marker);
+      byte[] storedFingerprint = saved != null ? saved.fingerprint : Files.readAllBytes(marker.toPath());
+      if (!MessageDigest.isEqual(fingerprint, storedFingerprint)) return false;
       for (Map.Entry<String, byte[]> file : files.entrySet())
         if (!MessageDigest.isEqual(
             file.getValue(), hash(new FileInputStream(new File(directory, file.getKey())))))

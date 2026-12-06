@@ -201,8 +201,13 @@ def libraryPolicyTestClasses = layout.buildDirectory.dir('library-policy-tests')
 tasks.register('compileLibraryPolicyTests', JavaCompile) {
     source 'src/main/java/app/spektrafilm/EditClipboardPolicy.java',
             'src/main/java/app/spektrafilm/PhotoFormatPolicy.java',
+            'src/main/java/app/spektrafilm/CanonicalJson.java',
+            'src/main/java/app/spektrafilm/LibraryRepository.java',
+            'src/main/java/app/spektrafilm/TiffDecoder.java',
             'src/test/java/app/spektrafilm/EditClipboardPolicyTest.java',
             'src/test/java/app/spektrafilm/PhotoFormatPolicyTest.java',
+            'src/test/java/app/spektrafilm/CanonicalJsonAndLibraryRepositoryTest.java',
+            'src/test/java/app/spektrafilm/TiffDecoderTest.java',
             'src/test/java/app/spektrafilm/LibraryPolicyTest.java'
     classpath = files()
     destinationDirectory = libraryPolicyTestClasses
@@ -307,7 +312,8 @@ tasks.register('testSeasonalFilmPack', JavaExec) {
 tasks.named('check').configure { dependsOn 'testSeasonalFilmPack' }
 
 gradle.taskGraph.whenReady { graph ->
-    if (graph.allTasks.any { it.name.toLowerCase().contains('release') }
+    def packagingTasks = ['assembleRelease', 'bundleRelease', 'packageRelease']
+    if (graph.allTasks.any { packagingTasks.contains(it.name) }
             && !keystorePropertiesFile.exists()) {
         throw new GradleException("正式包需要 android/keystore.properties，请先配置签名材料")
     }

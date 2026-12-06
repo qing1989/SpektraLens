@@ -70,6 +70,14 @@ final class ThumbnailDiskCache {
     if (files != null) for (File file : files) file.delete();
   }
 
+  synchronized void clear() {
+    File[] files = directory.listFiles();
+    if (files == null) return;
+    for (File file : files) {
+      if (!file.getName().endsWith(".pending")) file.delete();
+    }
+  }
+
   synchronized boolean put(String key, Writer writer) throws IOException {
     File target = file(key);
     if (!directory.isDirectory() && !directory.mkdirs()) throw new IOException("Cache directory unavailable");

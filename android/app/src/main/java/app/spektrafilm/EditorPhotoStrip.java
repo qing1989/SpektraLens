@@ -193,6 +193,10 @@ final class EditorPhotoStrip extends HorizontalScrollView {
     }
   }
 
+  void trimMemory() {
+    cache.evictAll();
+  }
+
   void close() {
     if (closed) return;
     closed = true;

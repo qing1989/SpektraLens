@@ -32,6 +32,8 @@ public final class UpdateManifestTest {
     reject(BASE.replace("}", ",\"versionCode\":20}"));
     reject(BASE.replace("}", ",\"minSdk\":null}"));
     reject(BASE.replace("}", ",}")); reject(BASE.replace("0.1", "bad\nstring"));
+    reject(BASE.replace("}", ",\"releaseNotes\":\"\\u+041\"}"));
+    reject(BASE.replace("}", ",\"releaseNotes\":\"\\u-001\"}"));
     reject(" ".repeat(65537));
     Path file = Files.createTempFile("update-hash-", ".apk");
     try {

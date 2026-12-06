@@ -383,6 +383,7 @@ final class LightTablePage extends LinearLayout {
   private Dialog addSheet;
   private Dialog exportSheet;
   private Runnable refreshExportPreview;
+  private Runnable forceDismissExportSheet;
   private TextView addConfirm;
   private static final float SHAKE_G_THRESHOLD = 2.25f;
   private static final long SHAKE_MIN_PEAK_GAP_MS = 70L;
@@ -2283,12 +2284,8 @@ final class LightTablePage extends LinearLayout {
                         preview.recycle();
                         return;
                       }
-                      Bitmap previous = previewHolder[0];
                       previewHolder[0] = preview;
                       previewImage.setImageBitmap(preview);
-                      if (previous != null && previous != preview && !previous.isRecycled()) {
-                        previous.recycle();
-                      }
                     });
               });
         };
@@ -2374,19 +2371,24 @@ final class LightTablePage extends LinearLayout {
         };
     exportSheet = dialog;
     refreshExportPreview = refreshPreview;
+    forceDismissExportSheet =
+        () -> {
+          exporting[0] = false;
+          if (exportSheet == dialog) {
+            dialog.finishDismissNow();
+          }
+        };
     dialog.setOnDismissListener(
         d -> {
           sheetHost.cancelAnimations();
           hostDecor.removeOnLayoutChangeListener(exportResizeListener);
           exportPreviewGen.incrementAndGet();
           previewImage.setImageDrawable(null);
-          if (previewHolder[0] != null && !previewHolder[0].isRecycled()) {
-            previewHolder[0].recycle();
-            previewHolder[0] = null;
-          }
+          previewHolder[0] = null;
           if (exportSheet == dialog) {
             exportSheet = null;
             refreshExportPreview = null;
+            forceDismissExportSheet = null;
           }
         });
     dialog.show();
@@ -2469,7 +2471,10 @@ final class LightTablePage extends LinearLayout {
                               && name.endsWith(".jpg")
                               && !name.equals(file.getName()));
           if (staleExports != null) {
-            for (File oldExport : staleExports) oldExport.delete();
+            long staleCutoff = stamp - 60_000L;
+            for (File oldExport : staleExports) {
+              if (oldExport.lastModified() < staleCutoff) oldExport.delete();
+            }
           }
           try (FileOutputStream out = new FileOutputStream(file)) {
             cacheSaved = bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out);
@@ -2514,7 +2519,10 @@ final class LightTablePage extends LinearLayout {
               if (gallerySaved) {
                 ContentValues done = new ContentValues();
                 done.put(MediaStore.Images.Media.IS_PENDING, 0);
-                activity.getContentResolver().update(target, done, null, null);
+                gallerySaved = activity.getContentResolver().update(target, done, null, null) > 0;
+                if (!gallerySaved) {
+                  activity.getContentResolver().delete(target, null, null);
+                }
               } else {
                 activity.getContentResolver().delete(target, null, null);
               }
@@ -2539,17 +2547,18 @@ final class LightTablePage extends LinearLayout {
                   AppNotice.show(activity, "观片台导出失败");
                   return;
                 }
+                String title = galleryOk ? "已导出观片台" : "未能保存到相册";
                 String detail =
                     (galleryOk
                             ? "已保存到 Pictures / " + activity.getString(R.string.app_name)
-                            : "观片台图片已生成")
+                            : "未能保存到相册，可点下方按钮分享导出")
                         + "\n"
                         + width
                         + " × "
                         + height
                         + " · JPEG";
                 new Haptics.DialogBuilder(activity)
-                    .setTitle("已导出观片台")
+                    .setTitle(title)
                     .setMessage(detail)
                     .setNegativeButton("完成", null)
                     .setPositiveButton(
@@ -2736,6 +2745,10 @@ final class LightTablePage extends LinearLayout {
     if (!vibrated) performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
   }
 
+  void trimMemory() {
+    if (!released) thumbCache.evictAll();
+  }
+
   void release() {
     released = true;
     main.removeCallbacksAndMessages(null);
@@ -2750,6 +2763,10 @@ final class LightTablePage extends LinearLayout {
     io.shutdownNow();
     thumbExecutor.shutdownNow();
     bakeExecutor.shutdownNow();
+    if (forceDismissExportSheet != null) {
+      forceDismissExportSheet.run();
+      forceDismissExportSheet = null;
+    }
     if (exportSheet != null) {
       exportSheet.dismiss();
       exportSheet = null;
@@ -3141,7 +3158,7 @@ final class LightTablePage extends LinearLayout {
                     for (Bitmap b : bakedLoupe) if (b != null) b.recycle();
                     return;
                   }
-                  recyclePrebaked();
+                  clearPrebakedRefs();
                   backdropBitmap = bakedBackdrop;
                   loupeShadowBitmap = bakedLoupe[0];
                   loupeTintBitmap = bakedLoupe[1];
@@ -3900,7 +3917,9 @@ final class LightTablePage extends LinearLayout {
 
       if (pieces != null) {
         for (RenderPiece piece : pieces) {
-          if (expectedPreviewGen >= 0 && (released || exportPreviewGen.get() != expectedPreviewGen)) {
+          if (released
+              || Thread.currentThread().isInterrupted()
+              || (expectedPreviewGen >= 0 && exportPreviewGen.get() != expectedPreviewGen)) {
             bitmap.recycle();
             return null;
           }
@@ -4072,7 +4091,9 @@ final class LightTablePage extends LinearLayout {
       float invH = 1f / Math.max(1, height);
 
       for (int y = 0; y < height; y++) {
-        if (expectedPreviewGen >= 0 && (released || exportPreviewGen.get() != expectedPreviewGen)) {
+        if (released
+            || Thread.currentThread().isInterrupted()
+            || (expectedPreviewGen >= 0 && exportPreviewGen.get() != expectedPreviewGen)) {
           return null;
         }
         float ty = y * invH;
@@ -4194,6 +4215,13 @@ final class LightTablePage extends LinearLayout {
       return bmp;
     }
 
+    private void clearPrebakedRefs() {
+      backdropBitmap = null;
+      loupeShadowBitmap = null;
+      loupeTintBitmap = null;
+      loupeSpecBitmap = null;
+    }
+
     private void recyclePrebaked() {
       if (backdropBitmap != null) {
         backdropBitmap.recycle();
@@ -4213,7 +4241,7 @@ final class LightTablePage extends LinearLayout {
       }
     }
 
-    void release() {
+  void release() {
       finishSnapBackImmediately();
       bakeGeneration.incrementAndGet();
       recyclePrebaked();

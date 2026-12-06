@@ -6,16 +6,21 @@
 #include "stb_truetype.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
 #include <string_view>
+#include <system_error>
+#include <thread>
 #include <unordered_map>
+#include <vector>
 
 namespace mobile {
 namespace {
@@ -312,15 +317,51 @@ void decorate_sheet(const BorderPainter &p, const FrameLayout &f, const std::str
 
 template <typename Paint>
 void each_rebate_pixel(Image16 &image, const FrameLayout &f, int inner, const Paint &paint) {
+    const int h = int(image.height), w = int(image.width);
     const int right = f.left + f.photo_width, bottom = f.top + f.photo_height;
-    for (int y = 0; y < int(image.height); ++y) {
+    auto run_row = [&](int y) {
         if (y < f.top + inner || y >= bottom - inner || f.photo_width <= 2 * inner) {
-            for (int x = 0; x < int(image.width); ++x) paint(pixel(image, x, y), x, y);
+            for (int x = 0; x < w; ++x) paint(pixel(image, x, y), x, y);
         } else {
             for (int x = 0; x < f.left + inner; ++x) paint(pixel(image, x, y), x, y);
-            for (int x = right - inner; x < int(image.width); ++x) paint(pixel(image, x, y), x, y);
+            for (int x = right - inner; x < w; ++x) paint(pixel(image, x, y), x, y);
+        }
+    };
+    const unsigned cores = std::thread::hardware_concurrency();
+    const int workers = int(std::min<unsigned>(8u, cores ? cores : 1u));
+    if (uint64_t(w) * uint64_t(h) < 2000000ull || workers <= 1 || h < 64) {
+        for (int y = 0; y < h; ++y) run_row(y);
+        return;
+    }
+    std::atomic<int> next{0};
+    std::exception_ptr first_error;
+    std::mutex error_mu;
+    auto work = [&] {
+        constexpr int kChunk = 16;
+        try {
+            for (;;) {
+                const int y0 = next.fetch_add(kChunk, std::memory_order_relaxed);
+                if (y0 >= h) return;
+                const int y1 = std::min(h, y0 + kChunk);
+                for (int y = y0; y < y1; ++y) run_row(y);
+            }
+        } catch (...) {
+            std::lock_guard<std::mutex> lock(error_mu);
+            if (!first_error) first_error = std::current_exception();
+        }
+    };
+    std::vector<std::thread> pool;
+    pool.reserve(workers - 1);
+    for (int i = 1; i < workers; ++i) {
+        try {
+            pool.emplace_back(work);
+        } catch (const std::system_error &) {
+            break;
         }
     }
+    work();
+    for (auto &th : pool) th.join();
+    if (first_error) std::rethrow_exception(first_error);
 }
 } // namespace
 

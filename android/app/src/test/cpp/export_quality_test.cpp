@@ -2,13 +2,19 @@
 // Copyright (c) 2026 SpektraLens contributors. See NOTICE for upstream attribution.
 #include "edit_pipeline.hpp"
 #include "film_border.hpp"
+#include "output.hpp"
+#include "params.hpp"
+#include "profile.hpp"
 #include "stb_image.h"
 #include <algorithm>
+#include <cmath>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
 #include <stdexcept>
+#include <unistd.h>
 
 namespace {
 void check(bool condition, const std::string &message) {
@@ -625,7 +631,54 @@ void check_foliage_guard() {
         check(!skin_gate.active(), "Linear ProPhoto skin must not activate foliage gate");
     }
 
-    std::cout << "Foliage guard: green recovery, cool-green & swatch isolation, rotation/scaling, and ProPhoto RAW passed\n";
+    // 5. Zero-grade fast path with mixed green foliage + non-foliage skin/sky in one 16x16 frame.
+    {
+        const uint32_t w = 16, h = 16;
+        std::vector<float> src_rgb(size_t(w) * h * 3);
+        std::vector<uint16_t> sim(size_t(w) * h * 4);
+        for (uint32_t y = 0; y < h; ++y) {
+            for (uint32_t x = 0; x < w; ++x) {
+                const bool green_half = x < w / 2;
+                const size_t idx3 = (size_t(y) * w + x) * 3;
+                const size_t idx4 = (size_t(y) * w + x) * 4;
+                if (green_half) {
+                    src_rgb[idx3 + 0] = 142.f / 255.f;
+                    src_rgb[idx3 + 1] = 178.f / 255.f;
+                    src_rgb[idx3 + 2] = 84.f / 255.f;
+                    sim[idx4 + 0] = 185 * 257;
+                    sim[idx4 + 1] = 152 * 257;
+                    sim[idx4 + 2] = 62 * 257;
+                } else {
+                    src_rgb[idx3 + 0] = (y < h / 2 ? 216.f : 38.f) / 255.f;
+                    src_rgb[idx3 + 1] = (y < h / 2 ? 168.f : 128.f) / 255.f;
+                    src_rgb[idx3 + 2] = (y < h / 2 ? 142.f : 212.f) / 255.f;
+                    sim[idx4 + 0] = 216 * 257;
+                    sim[idx4 + 1] = 168 * 257;
+                    sim[idx4 + 2] = 142 * 257;
+                }
+                sim[idx4 + 3] = 65535;
+            }
+        }
+        const auto gate = mobile::build_foliage_gate(src_rgb.data(), w, h, false);
+        check(gate.active(), "Mixed foliage grid must activate gate");
+        const auto out = mobile::apply_edits(sim.data(), w, h, w, spk::Json::object(), false, &gate);
+        for (uint32_t y = 0; y < h; ++y) {
+            for (uint32_t x = 0; x < w; ++x) {
+                const size_t idx4 = (size_t(y) * w + x) * 4;
+                if (x < w / 2) {
+                    check(out.rgba[idx4 + 1] > out.rgba[idx4 + 0],
+                          "Mixed foliage half lost green recovery");
+                } else {
+                    check(out.rgba[idx4 + 0] == sim[idx4 + 0]
+                              && out.rgba[idx4 + 1] == sim[idx4 + 1]
+                              && out.rgba[idx4 + 2] == sim[idx4 + 2],
+                          "Zero-grade pass-through altered non-foliage pixel");
+                }
+            }
+        }
+    }
+
+    std::cout << "Foliage guard: green recovery, cool-green & swatch isolation, rotation/scaling, ProPhoto RAW, and zero-grade fast path passed\n";
 }
 
 void check_film_cards(const std::string &resources) {
@@ -768,6 +821,10 @@ void check_seasonal_overlay(const std::string &resources) {
                     ++inside_changed;
                 }
             }
+            const auto thumb_again = mobile::apply_edits(
+                tall.data(), 300, 400, 300, thumb_edits, false, nullptr, resources);
+            check(thumb_again.rgba == thumb_out.rgba,
+                  std::string("Seasonal overlay Gamma22Luts/threading not deterministic: ") + id);
         }
         check(inside_changed > 1500, std::string("Thumb mode painted too little inside square: ") + id);
     }
@@ -988,6 +1045,588 @@ static void test_preview_analysis() {
     std::cout << "Preview RGB analysis: bins, rotated crop, light leak and unchanged composition\n";
 }
 
+void check_synthetic_hdr() {
+    const double ratio_max = std::pow(2.0, 1.4);
+
+    // 1. Null HDR with synthetic_highlight=false must never invent gain.
+    {
+        constexpr uint32_t width = 16, height = 16;
+        std::vector<uint16_t> sdr(size_t(width) * height * 4, 65535);
+        auto edits = spk::Json::object();
+        const auto base = mobile::apply_edits(sdr.data(), width, height, width, edits);
+        const auto plain = mobile::apply_edits_hdr_gainmap(
+            sdr.data(), nullptr, width, height, width, edits, ratio_max, false, nullptr, "", false);
+        check(plain.sdr.rgba == base.rgba, "SDR base changed when HDR is null");
+        for (uint8_t g : plain.gain_gray8) check(g == 0, "Empty HDR pair must not invent gain");
+    }
+
+    // 2. Monochrome (`silver_highlight_edr=true`, no HDR print pass): paper white (~222/255)
+    // is lifted by silver_highlight_edr to ~250/255, receiving strong synthetic gain (>1.65x),
+    // while midtones and blacks remain strictly 0.
+    {
+        constexpr uint32_t width = 48, height = 16;
+        std::vector<uint16_t> sdr(size_t(width) * height * 4, 0);
+        const uint16_t bands[3] = {57042, 32768, 0};
+        for (uint32_t y = 0; y < height; ++y) {
+            for (uint32_t x = 0; x < width; ++x) {
+                const uint16_t v = bands[x / 16];
+                const size_t idx = (size_t(y) * width + x) * 4;
+                sdr[idx] = sdr[idx + 1] = sdr[idx + 2] = v;
+                sdr[idx + 3] = 65535;
+            }
+        }
+        auto edits = spk::Json::object();
+        edits.set("silver_highlight_edr", spk::Json(true));
+        const auto mono = mobile::apply_edits_hdr_gainmap(
+            sdr.data(), nullptr, width, height, width, edits, ratio_max, false, nullptr, "", true);
+        const double white_gain = std::pow(ratio_max, mono.gain_gray8[1 * mono.gain_width + 1] / 255.0);
+        check(white_gain > 1.65, "Monochrome paper white must receive strong synthetic highlight lift");
+        for (uint32_t by = 0; by < mono.gain_height; ++by) {
+            for (uint32_t bx = 4; bx < mono.gain_width; ++bx) {
+                check(mono.gain_gray8[size_t(by) * mono.gain_width + bx] == 0,
+                      "Monochrome synthetic highlight must leave midtones/blacks at 0");
+            }
+        }
+    }
+
+    // 3. Positive (`scan_film`, synthetic_highlight=true) with clean_white border and date:
+    // near-white photo gets ~1.95x lift while border, midtone and date core stay suppressed.
+    {
+        constexpr uint32_t width = 640, height = 400;
+        std::vector<uint16_t> sdr(size_t(width) * height * 4, 0);
+        for (uint32_t y = 0; y < height; ++y) {
+            for (uint32_t x = 0; x < width; ++x) {
+                const uint16_t v = x < width / 2 ? 65535 : 32768;
+                const size_t idx = (size_t(y) * width + x) * 4;
+                sdr[idx] = sdr[idx + 1] = sdr[idx + 2] = v;
+                sdr[idx + 3] = 65535;
+            }
+        }
+        auto edits = spk::Json::object();
+        edits.set("edge_style", spk::Json(std::string("clean_white")));
+        edits.set("edge_amount", spk::Json(16.0));
+        edits.set("date_enabled", spk::Json(true));
+        edits.set("date_text", spk::Json(std::string("2026 12 06")));
+        edits.set("date_corner", spk::Json(std::string("bottom_left")));
+        edits.set("date_size", spk::Json(2.5));
+        const auto pos = mobile::apply_edits_hdr_gainmap(
+            sdr.data(), nullptr, width, height, width, edits, ratio_max, false, nullptr, "", true);
+        check(pos.gain_gray8[0] == 0, "Synthetic highlight must not lift clean_white border");
+        const uint8_t sky_g = pos.gain_gray8[size_t(pos.gain_height / 2) * pos.gain_width + pos.gain_width / 4];
+        const double sky_gain = std::pow(ratio_max, sky_g / 255.0);
+        check(sky_gain > 1.88 && sky_gain < 2.02, "Positive synthetic highlight must lift white near 1.95x");
+        const uint8_t mid_g = pos.gain_gray8[size_t(pos.gain_height / 2) * pos.gain_width + (pos.gain_width * 3) / 4];
+        check(mid_g == 0, "Positive synthetic highlight must leave midtone at 0");
+        uint8_t min_date_g = 255;
+        for (uint32_t by = (pos.gain_height * 3) / 4; by < pos.gain_height - 5; ++by) {
+            for (uint32_t bx = 5; bx < pos.gain_width / 3; ++bx) {
+                min_date_g = std::min(min_date_g, pos.gain_gray8[size_t(by) * pos.gain_width + bx]);
+            }
+        }
+        check(min_date_g < 40, "Date imprint must remain suppressed in synthetic HDR");
+    }
+    std::cout << "HDR synthetic highlight regression passed\n";
+}
+
+void check_hdr_edit(const std::filesystem::path &directory) {
+    const double ratio_max = std::pow(2.0, 1.4);
+
+    // 1. SDR byte parity + real EDR highlight recovery.
+    {
+        constexpr uint32_t width = 32, height = 24;
+        const uint16_t carrier225 = uint16_t(std::lround((2.25 / 4.0) * 65535.0));
+        std::vector<uint16_t> sdr(size_t(width) * height * 4, 65535);
+        std::vector<uint16_t> hdr(size_t(width) * height * 4, carrier225);
+        for (size_t i = 3; i < sdr.size(); i += 4) hdr[i] = 65535;
+        auto edits = spk::Json::object();
+        const auto base = mobile::apply_edits(sdr.data(), width, height, width, edits);
+        const auto again = mobile::apply_edits(sdr.data(), width, height, width, edits);
+        check(base.rgba == again.rgba, "SDR edit path must stay deterministic");
+        const auto res = mobile::apply_edits_hdr_gainmap(
+            sdr.data(), hdr.data(), width, height, width, edits, ratio_max);
+        check(res.sdr.rgba == base.rgba, "HDR export SDR layer must match apply_edits byte-for-byte");
+        check(res.gain_width == 8 && res.gain_height == 6, "Unexpected 1/4 gain map dimensions");
+        const double gain = std::pow(ratio_max, res.gain_gray8[0] / 255.0);
+        check(gain > 2.15 && gain < 2.35, "HDR highlight ratio not recovered accurately");
+    }
+
+    // 2. Shadow & midtone purity: +/-1 LSB quantization noise on 1/4 carrier must yield 0 gain.
+    {
+        constexpr uint32_t width = 64, height = 16;
+        std::vector<uint16_t> sdr(size_t(width) * height * 4, 65535);
+        std::vector<uint16_t> hdr(size_t(width) * height * 4, 65535);
+        for (uint32_t y = 0; y < height; ++y) {
+            for (uint32_t x = 0; x < width; ++x) {
+                const float s_code = (float(x) / float(width - 1)) * (120.f / 255.f);
+                const float s_lin = s_code <= .04045f ? s_code / 12.92f
+                                                      : std::pow((s_code + .055f) / 1.055f, 2.4f);
+                const uint16_t sq = uint16_t(std::lround(s_code * 65535.f));
+                const uint16_t hq = uint16_t(std::lround(s_lin * .25f * 65535.f)) + 1;
+                const size_t idx = (size_t(y) * width + x) * 4;
+                sdr[idx] = sdr[idx + 1] = sdr[idx + 2] = sq;
+                hdr[idx] = hdr[idx + 1] = hdr[idx + 2] = hq;
+            }
+        }
+        const auto res = mobile::apply_edits_hdr_gainmap(
+            sdr.data(), hdr.data(), width, height, width, spk::Json::object(), ratio_max);
+        for (uint8_t g : res.gain_gray8) {
+            check(g == 0, "Dark/midtone quantization noise leaked into gain map");
+        }
+    }
+
+    // 3. Saturated neon highlight: pure red (1,0,0) -> (2.4,0,0) must not dilute by 1/3.
+    {
+        constexpr uint32_t width = 32, height = 24;
+        std::vector<uint16_t> sdr(size_t(width) * height * 4, 0);
+        std::vector<uint16_t> hdr(size_t(width) * height * 4, 0);
+        const uint16_t red_hdr = uint16_t(std::lround((2.4 / 4.0) * 65535.0));
+        for (size_t i = 0; i < sdr.size(); i += 4) {
+            sdr[i] = 65535;
+            sdr[i + 3] = 65535;
+            hdr[i] = red_hdr;
+            hdr[i + 3] = 65535;
+        }
+        const auto res = mobile::apply_edits_hdr_gainmap(
+            sdr.data(), hdr.data(), width, height, width, spk::Json::object(), ratio_max);
+        const double gain = std::pow(ratio_max, res.gain_gray8[0] / 255.0);
+        check(gain > 2.25 && gain < 2.50, "Saturated neon highlight was diluted");
+    }
+
+    // 4. Grade darkening attenuation: darkened scene must drop gain map to 0.
+    {
+        constexpr uint32_t width = 32, height = 24;
+        std::vector<uint16_t> sdr(size_t(width) * height * 4, 65535);
+        std::vector<uint16_t> hdr(size_t(width) * height * 4, uint16_t(std::lround((2.4 / 4.0) * 65535.0)));
+        for (size_t i = 3; i < sdr.size(); i += 4) hdr[i] = 65535;
+        auto edits = spk::Json::object();
+        edits.set("grade_exposure", spk::Json(-5.0));
+        const auto res = mobile::apply_edits_hdr_gainmap(
+            sdr.data(), hdr.data(), width, height, width, edits, ratio_max);
+        for (uint8_t g : res.gain_gray8) check(g == 0, "Darkened highlight kept HDR gain");
+    }
+
+    // 5. Date imprint & border exclusion over bright white HDR sky.
+    {
+        constexpr uint32_t width = 640, height = 400;
+        std::vector<uint16_t> sdr(size_t(width) * height * 4, 65535);
+        std::vector<uint16_t> hdr(size_t(width) * height * 4, uint16_t(std::lround((2.4 / 4.0) * 65535.0)));
+        for (size_t i = 3; i < sdr.size(); i += 4) hdr[i] = 65535;
+        for (const std::string style : {"clean_white", "135_black"}) {
+            auto edits = spk::Json::object();
+            edits.set("edge_style", spk::Json(style));
+            edits.set("edge_amount", spk::Json(16.0));
+            edits.set("date_enabled", spk::Json(true));
+            edits.set("date_text", spk::Json(std::string("2026 12 06")));
+            edits.set("date_corner", spk::Json(std::string("bottom_right")));
+            edits.set("date_size", spk::Json(2.5));
+            const auto res = mobile::apply_edits_hdr_gainmap(
+                sdr.data(), hdr.data(), width, height, width, edits, ratio_max);
+            check(res.gain_gray8[0] == 0, "Border corner leaked into gain map for " + style);
+            check(res.gain_gray8[size_t(res.gain_height - 1) * res.gain_width + res.gain_width - 1] == 0,
+                  "Opposite border corner leaked into gain map for " + style);
+            const uint8_t sky_g = res.gain_gray8[size_t(res.gain_height / 3) * res.gain_width + res.gain_width / 3];
+            check(sky_g > 210, "Sky highlight lost gain with border " + style);
+            uint8_t min_date_g = 255;
+            for (uint32_t by = (res.gain_height * 3) / 4; by < res.gain_height - 5; ++by) {
+                for (uint32_t bx = (res.gain_width * 2) / 3; bx < res.gain_width - 5; ++bx) {
+                    min_date_g = std::min(min_date_g, res.gain_gray8[size_t(by) * res.gain_width + bx]);
+                }
+            }
+            check(min_date_g < 40, "Date imprint glowed over HDR sky for " + style);
+        }
+    }
+
+    // 6. Rotated + cropped geometry (!id_geo) maps HDR right half cleanly.
+    {
+        constexpr uint32_t width = 64, height = 48;
+        std::vector<uint16_t> sdr(size_t(width) * height * 4, 0);
+        std::vector<uint16_t> hdr(size_t(width) * height * 4, 0);
+        const uint16_t h24 = uint16_t(std::lround((2.4 / 4.0) * 65535.0));
+        for (uint32_t y = 0; y < height; ++y) {
+            for (uint32_t x = 0; x < width; ++x) {
+                const size_t idx = (size_t(y) * width + x) * 4;
+                if (x >= width / 2) {
+                    sdr[idx] = sdr[idx + 1] = sdr[idx + 2] = 65535;
+                    hdr[idx] = hdr[idx + 1] = hdr[idx + 2] = h24;
+                }
+                sdr[idx + 3] = hdr[idx + 3] = 65535;
+            }
+        }
+        auto edits = spk::Json::object();
+        edits.set("geo_x", spk::Json(0.5));
+        edits.set("geo_w", spk::Json(0.5));
+        edits.set("geo_turns", spk::Json(1.0));
+        const auto res = mobile::apply_edits_hdr_gainmap(
+            sdr.data(), hdr.data(), width, height, width, edits, ratio_max);
+        check(res.sdr.width == 48 && res.sdr.height == 32, "Rotated crop output dimensions wrong");
+        for (uint8_t g : res.gain_gray8) {
+            const double gain = std::pow(ratio_max, g / 255.0);
+            check(gain > 2.25 && gain < 2.50, "Rotated cropped HDR mapping failed");
+        }
+    }
+
+    // 7. Multi-threaded (>2MP) determinism + write_hdr_layers EXIF & layer validation.
+    {
+        constexpr uint32_t width = 2048, height = 1024;
+        std::vector<uint16_t> sdr(size_t(width) * height * 4, 65535);
+        std::vector<uint16_t> hdr(size_t(width) * height * 4, uint16_t(std::lround((2.1 / 4.0) * 65535.0)));
+        for (size_t i = 3; i < sdr.size(); i += 4) hdr[i] = 65535;
+        auto edits = spk::Json::object();
+        edits.set("source_make", spk::Json(std::string("Leica")));
+        edits.set("source_model", spk::Json(std::string("M6")));
+        edits.set("source_datetime", spk::Json(std::string("2026:12:06 10:00:00")));
+        edits.set("source_iso", spk::Json(400.0));
+        edits.set("source_focal_35mm", spk::Json(35.0));
+        const auto a = mobile::apply_edits_hdr_gainmap(
+            sdr.data(), hdr.data(), width, height, width, edits, ratio_max);
+        const auto b = mobile::apply_edits_hdr_gainmap(
+            sdr.data(), hdr.data(), width, height, width, edits, ratio_max);
+        check(a.sdr.rgba == b.sdr.rgba && a.gain_gray8 == b.gain_gray8,
+              "Multi-threaded HDR export must be deterministic");
+
+        const auto hdr_dir = directory / "hdr-test";
+        std::filesystem::create_directories(hdr_dir);
+        const auto rgb_path = hdr_dir / "sdr.rgb8";
+        const auto gain_path = hdr_dir / "gainmap.gray8";
+        const auto exif_path = hdr_dir / "exif.bin";
+        mobile::write_hdr_layers(a, rgb_path.string(), gain_path.string(), exif_path.string(), edits);
+
+        const auto rgb_bytes = read(rgb_path);
+        const auto gain_bytes = read(gain_path);
+        const auto exif_bytes = read(exif_path);
+        check(rgb_bytes.size() == size_t(width) * height * 3, "HDR RGB8 file size mismatch");
+        check(rgb_bytes[0] == 255 && rgb_bytes[1] == 255 && rgb_bytes[2] == 255,
+              "HDR RGB8 pixel values mismatch");
+        check(gain_bytes == a.gain_gray8, "HDR gain map binary mismatch");
+        check(exif_bytes.size() > 16 && little16(exif_bytes, 0) == 0x4949,
+              "HDR EXIF TIFF header invalid");
+        const std::string exif_str(exif_bytes.begin(), exif_bytes.end());
+        check(exif_str.find("Leica") != std::string::npos &&
+                  exif_str.find("M6") != std::string::npos &&
+                  exif_str.find("2026:12:06 10:00:00") != std::string::npos,
+              "HDR EXIF block missing camera metadata");
+        const size_t ptr = tiff_entry(exif_bytes, little32(exif_bytes, 4), 0x8769);
+        check(ptr != 0, "HDR EXIF missing ExifIFD pointer");
+        const size_t ifd = little32(exif_bytes, ptr + 8);
+        const size_t iso_entry = tiff_entry(exif_bytes, ifd, 0x8827);
+        const size_t focal35_entry = tiff_entry(exif_bytes, ifd, 0xa405);
+        check(iso_entry != 0 && little16(exif_bytes, iso_entry + 8) == 400, "HDR EXIF ISO mismatch");
+        check(focal35_entry != 0 && little16(exif_bytes, focal35_entry + 8) == 35,
+              "HDR EXIF 35mm focal length mismatch");
+    }
+    std::cout << "HDR edit & layer encoding regression passed\n";
+}
+
+void check_engine_hdr_params(const std::string &resources) {
+    bool found_headroom = false;
+    for (const auto &f : spk::schema_fields()) {
+        if (std::string(f.name) == "output_headroom_stops") {
+            found_headroom = true;
+            check(f.live, "SchemaField output_headroom_stops must be marked live");
+        }
+    }
+    check(found_headroom, "Missing output_headroom_stops in schema_fields");
+
+    spk::Json delta = spk::Json::object();
+    delta.set("output_headroom_stops", spk::Json(1.4));
+    check(!spk::delta_needs_rebuild(delta),
+          "is_live() must include output_headroom_stops so delta_needs_rebuild returns false");
+
+    std::string error;
+    spk::Profile bw_paper;
+    check(spk::load_profile(resources, "ilford_multigrade_iv_rc", bw_paper, error), error);
+    check(!bw_paper.data.edr_tone_map.available(),
+          "Monochrome silver paper must not require or carry calibrated EDR");
+
+    const char *color_papers[] = {
+        "kodak_portra_endura",
+        "kodak_endura_premier",
+        "kodak_supra_endura",
+        "kodak_ultra_endura",
+        "kodak_ektacolor_edge",
+        "fujifilm_crystal_archive_typeii",
+        "kodak_2383",
+        "kodak_2393",
+    };
+    for (const char *stock : color_papers) {
+        spk::Profile paper;
+        check(spk::load_profile(resources, stock, paper, error), error);
+        check(paper.data.edr_tone_map.available(),
+              std::string("Color print paper missing EDR tone map: ") + stock);
+    }
+    std::cout << "Engine HDR schema live flag and profile EDR checks passed\n";
+}
+
+void check_fast_codecs(const std::filesystem::path &directory, const std::string &resources) {
+    const auto codec_dir = directory / "fast-codecs";
+    std::filesystem::create_directories(codec_dir);
+
+    auto make_photo = [](uint32_t w, uint32_t h) {
+        mobile::Image16 im;
+        im.width = w;
+        im.height = h;
+        im.rgba.resize(size_t(w) * h * 4);
+        uint32_t rng = 314159u;
+        for (uint32_t y = 0; y < h; ++y) {
+            for (uint32_t x = 0; x < w; ++x) {
+                rng = rng * 1664525u + 1013904223u;
+                const size_t off = (size_t(y) * w + x) * 4;
+                const uint32_t r = (uint32_t(x) * 60000u) / std::max(1u, w - 1) + ((rng >> 26) & 511u);
+                const uint32_t g = (uint32_t(y) * 60000u) / std::max(1u, h - 1) + ((rng >> 21) & 511u);
+                const uint32_t b = ((uint32_t(x + y) * 58000u) / std::max(2u, w + h - 2)) + ((rng >> 16) & 511u);
+                im.rgba[off + 0] = uint16_t(std::min(65535u, r));
+                im.rgba[off + 1] = uint16_t(std::min(65535u, g));
+                im.rgba[off + 2] = uint16_t(std::min(65535u, b));
+                im.rgba[off + 3] = 65535;
+            }
+        }
+        return im;
+    };
+
+    auto meta_edits = [](int quality = 90) {
+        auto edits = spk::Json::object();
+        edits.set("export_quality", spk::Json(double(quality)));
+        edits.set("source_make", spk::Json(std::string("Leica")));
+        edits.set("source_model", spk::Json(std::string("MP")));
+        edits.set("source_datetime", spk::Json(std::string("2026:12:06 11:00:00")));
+        edits.set("source_iso", spk::Json(400.0));
+        edits.set("source_focal_mm", spk::Json(50.0));
+        return edits;
+    };
+
+    // 1. PNG16 bit-exact roundtrip & determinism for both small and >2MP multi-threaded images.
+    for (const auto &[w, h] : {std::pair<uint32_t, uint32_t>{320, 224},
+                                std::pair<uint32_t, uint32_t>{2048, 1024}}) {
+        const auto im = make_photo(w, h);
+        const auto edits = meta_edits(90);
+        const auto p1 = codec_dir / ("png-" + std::to_string(w) + "a.png");
+        const auto p2 = codec_dir / ("png-" + std::to_string(w) + "b.png");
+        mobile::write_image(im, p1.string(), "png", resources, edits);
+        mobile::write_image(im, p2.string(), "png", resources, edits);
+        const auto b1 = read(p1);
+        const auto b2 = read(p2);
+        check(b1 == b2, "Parallel PNG16 output must be deterministic");
+        check(exif_payload(b1, "png") > 0, "PNG16 missing eXIf chunk");
+        int dw = 0, dh = 0, dc = 0;
+        uint16_t *dec = stbi_load_16_from_memory(b1.data(), int(b1.size()), &dw, &dh, &dc, 3);
+        check(dec != nullptr, "Parallel PNG16 failed to decode");
+        check(dw == int(w) && dh == int(h), "Decoded PNG16 dimensions mismatch");
+        for (size_t i = 0; i < size_t(w) * h; ++i) {
+            if (dec[i * 3 + 0] != im.rgba[i * 4 + 0] ||
+                dec[i * 3 + 1] != im.rgba[i * 4 + 1] ||
+                dec[i * 3 + 2] != im.rgba[i * 4 + 2]) {
+                stbi_image_free(dec);
+                throw std::runtime_error("PNG16 decoded pixel differs from source");
+            }
+        }
+        stbi_image_free(dec);
+    }
+
+    // 2. TIFF16 streaming byte-exact parity against spkhost::encode_tiff (single-chunk & multi-chunk).
+    {
+        std::vector<uint8_t> icc;
+        std::string error;
+        check(spkhost::icc_for("sRGB", std::filesystem::path(resources), icc, error), error);
+        const auto edits = meta_edits(90);
+        spkhost::Exif exif;
+        exif.make = "Leica";
+        exif.model = "MP";
+        exif.datetime_original = "2026:12:06 11:00:00";
+        exif.iso = 400.0;
+        exif.focal_mm = 50.0;
+        for (const auto &[w, h] : {std::pair<uint32_t, uint32_t>{320, 224},
+                                    std::pair<uint32_t, uint32_t>{1024, 600}}) {
+            const auto im = make_photo(w, h);
+            std::vector<uint16_t> rgb(size_t(w) * h * 3);
+            for (size_t i = 0; i < size_t(w) * h; ++i) {
+                rgb[i * 3 + 0] = im.rgba[i * 4 + 0];
+                rgb[i * 3 + 1] = im.rgba[i * 4 + 1];
+                rgb[i * 3 + 2] = im.rgba[i * 4 + 2];
+            }
+            std::vector<uint8_t> expected;
+            check(spkhost::encode_tiff(rgb.data(), w, h, 16, icc, expected, error, &exif), error);
+            const auto path = codec_dir / ("stream-" + std::to_string(w) + ".tiff");
+            mobile::write_image(im, path.string(), "tiff", resources, edits);
+            const auto actual = read(path);
+            check(actual == expected, "Streaming TIFF16 must match spkhost::encode_tiff byte-for-byte");
+        }
+    }
+
+    // 3. Parallel DRI/RST JPEG on odd non-multiple-of-16 dimensions (2051x1031) at q=95/90/85.
+    {
+        constexpr uint32_t w = 2051, h = 1031;
+        const auto im = make_photo(w, h);
+        for (const auto &[q, expected_q, expected_sub, min_psnr] : {
+                 std::tuple<int, int, uint8_t, double>{95, 2, 0x11, 42.0},
+                 std::tuple<int, int, uint8_t, double>{90, 3, 0x22, 38.0},
+                 std::tuple<int, int, uint8_t, double>{85, 5, 0x22, 36.0},
+             }) {
+            const auto edits = meta_edits(q);
+            const auto p1 = codec_dir / ("odd-" + std::to_string(q) + "a.jpg");
+            const auto p2 = codec_dir / ("odd-" + std::to_string(q) + "b.jpg");
+            mobile::write_image(im, p1.string(), "jpeg", resources, edits);
+            mobile::write_image(im, p2.string(), "jpeg", resources, edits);
+            const auto bytes = read(p1);
+            check(bytes == read(p2), "Parallel JPEG must be deterministic");
+            check(first_quantizer(bytes) == expected_q, "JPEG quantizer mismatch");
+            check(exif_payload(bytes, "jpeg") > 0, "JPEG missing APP1 Exif");
+
+            bool has_dri = false, has_icc = false;
+            uint8_t sof_sampling = 0;
+            size_t pos = 2;
+            while (pos + 4 < bytes.size()) {
+                check(bytes[pos] == 0xff, "Malformed JPEG marker in codec test");
+                const uint8_t marker = bytes[pos + 1];
+                if (marker == 0xda || marker == 0xd9) break;
+                const size_t len = (size_t(bytes[pos + 2]) << 8) | bytes[pos + 3];
+                if (marker == 0xdd) has_dri = true;
+                if (marker == 0xc0 && len >= 14) sof_sampling = bytes[pos + 11];
+                if (marker == 0xe2 && pos + 16 < bytes.size() &&
+                    std::string(bytes.begin() + pos + 4, bytes.begin() + pos + 15) == "ICC_PROFILE")
+                    has_icc = true;
+                pos += 2 + len;
+            }
+            check(has_dri, "Parallel JPEG missing DRI marker");
+            check(has_icc, "Parallel JPEG missing ICC_PROFILE");
+            check(sof_sampling == expected_sub, "JPEG chroma subsampling mismatch");
+
+            int dw = 0, dh = 0, dc = 0;
+            uint8_t *dec = stbi_load_from_memory(bytes.data(), int(bytes.size()), &dw, &dh, &dc, 3);
+            check(dec != nullptr, "Parallel JPEG failed to decode");
+            check(dw == int(w) && dh == int(h), "Parallel JPEG dimensions mismatch");
+            double sse = 0.0;
+            for (size_t i = 0; i < size_t(w) * h; ++i) {
+                for (int c = 0; c < 3; ++c) {
+                    const double ref = double((uint32_t(im.rgba[i * 4 + c]) + 128u) / 257u);
+                    const double diff = double(dec[i * 3 + c]) - ref;
+                    sse += diff * diff;
+                }
+            }
+            stbi_image_free(dec);
+            const double mse = sse / (double(w) * h * 3.0);
+            const double psnr = 10.0 * std::log10((255.0 * 255.0) / std::max(1e-9, mse));
+            check(psnr >= min_psnr, "Parallel JPEG PSNR below threshold: " + std::to_string(psnr));
+        }
+    }
+
+    // 4. is_identity_edits & write_image_strided (padded stride byte parity).
+    {
+        mobile::FoliageGateMap empty_gate;
+        mobile::FoliageGateMap active_gate;
+        active_gate.width = 2;
+        active_gate.height = 2;
+        active_gate.data.assign(8, 128);
+        active_gate.has_green = true;
+
+        auto id = spk::Json::object();
+        check(mobile::is_identity_edits(id, nullptr), "Empty edits must be identity");
+        check(mobile::is_identity_edits(id, &empty_gate), "Empty foliage gate must stay identity");
+        check(!mobile::is_identity_edits(id, &active_gate), "Active foliage gate disables identity");
+        auto graded = id; graded.set("grade_exposure", spk::Json(0.5));
+        check(!mobile::is_identity_edits(graded), "Grade edit disables identity");
+        auto rot = id; rot.set("geo_turns", spk::Json(1.0));
+        check(!mobile::is_identity_edits(rot), "Rotation disables identity");
+        auto border = id; border.set("edge_style", spk::Json(std::string("clean_white")));
+        check(!mobile::is_identity_edits(border), "Border disables identity");
+        auto date = id; date.set("date_enabled", spk::Json(true)); date.set("date_text", spk::Json(std::string("2026 12 06")));
+        check(!mobile::is_identity_edits(date), "Date disables identity");
+
+        constexpr uint32_t w = 640, h = 400, stride = w + 32;
+        const auto im = make_photo(w, h);
+        std::vector<uint16_t> padded(size_t(stride) * h * 4, 0xDEADu);
+        for (uint32_t y = 0; y < h; ++y) {
+            std::copy_n(&im.rgba[size_t(y) * w * 4], size_t(w) * 4, &padded[size_t(y) * stride * 4]);
+        }
+        const auto edits = meta_edits(90);
+        for (const std::string fmt : {"jpeg", "png", "tiff"}) {
+            const auto p_tight = codec_dir / ("tight." + fmt);
+            const auto p_pad = codec_dir / ("padded." + fmt);
+            const auto p_fd = codec_dir / ("fd." + fmt);
+            const auto p_fd2 = codec_dir / ("fd2." + fmt);
+            mobile::write_image(im, p_tight.string(), fmt, resources, edits);
+            mobile::write_image_strided(padded.data(), w, h, stride, p_pad.string(), fmt, resources, edits);
+            const auto tight_bytes = read(p_tight);
+            check(tight_bytes == read(p_pad), "Strided writer output differed for " + fmt);
+
+            auto write_fd_checked = [&](const std::filesystem::path &target, std::string &sha,
+                                        uint64_t &byte_count) {
+                const int fd = ::open(target.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+                check(fd >= 0, "Failed opening test FD for " + fmt);
+                try {
+                    mobile::write_image_strided_fd(
+                        padded.data(), w, h, stride, fd, fmt, resources, edits, &sha, &byte_count);
+                } catch (...) {
+                    ::close(fd);
+                    throw;
+                }
+                ::close(fd);
+            };
+            std::string sha1, sha2;
+            uint64_t bytes1 = 0, bytes2 = 0;
+            write_fd_checked(p_fd, sha1, bytes1);
+            write_fd_checked(p_fd2, sha2, bytes2);
+            check(read(p_fd) == tight_bytes, "FD writer bytes differed from path writer for " + fmt);
+            check(bytes1 == tight_bytes.size(), "FD writer byte count mismatch for " + fmt);
+            check(sha1.size() == 64 && sha1 == sha2, "FD writer inline SHA-256 non-deterministic for " + fmt);
+            for (char ch : sha1) {
+                check((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'),
+                      "Invalid hex character in SHA-256");
+            }
+        }
+
+        // JPEG > 65535px dimension rejection must throw before touching image pixels.
+        {
+            std::vector<uint16_t> tiny(4, 0);
+            bool rejected = false;
+            try {
+                mobile::write_image_strided(
+                    tiny.data(), 70000u, 1u, 70000u,
+                    (codec_dir / "oversize.jpg").string(), "jpeg", resources, spk::Json::object());
+            } catch (const std::runtime_error &) {
+                rejected = true;
+            }
+            check(rejected, "JPEG > 65535px width must throw cleanly");
+        }
+
+        // TIFF rational clamping at extreme EXIF values must remain valid and safe.
+        {
+            const auto tiny_im = make_photo(16, 16);
+            auto extreme = meta_edits(90);
+            extreme.set("source_shutter", spk::Json(1e-12));
+            extreme.set("source_focal_mm", spk::Json(1e12));
+            extreme.set("source_aperture", spk::Json(0.0));
+            const auto extreme_tiff = codec_dir / "extreme.tiff";
+            mobile::write_image(tiny_im, extreme_tiff.string(), "tiff", resources, extreme);
+            check_tiff(read(extreme_tiff), 16, 16);
+        }
+    }
+
+    // 5. Grade fast paths & brightness LUT parity.
+    {
+        const auto im = make_photo(64, 64);
+        auto bright = spk::Json::object();
+        bright.set("grade_brightness", spk::Json(25.0));
+        bright.set("grade_vignette", spk::Json(-20.0));
+        bright.set("grade_vignette_midpoint", spk::Json(50.0));
+        const auto out = mobile::apply_edits(im.rgba.data(), im.width, im.height, im.width, bright);
+        const float exp_val = 1.f / (1.f + 0.25f * 0.8f);
+        // Center pixel (32, 32) is strictly inside vignette_lo (0.60), so vignette scale == 1.0.
+        const size_t center_idx = (size_t(32) * 64 + 32) * 4;
+        for (int c = 0; c < 3; ++c) {
+            const float in_v = im.rgba[center_idx + c] / 65535.f;
+            const uint16_t exact = uint16_t(std::lround(std::pow(in_v, exp_val) * 65535.f));
+            check(std::abs(int(out.rgba[center_idx + c]) - int(exact)) <= 20,
+                  "Brightness LUT drifted beyond tolerance at center pixel");
+        }
+        // Corner pixel (0, 0) must be darkened by vignette.
+        const uint16_t plain_corner =
+            uint16_t(std::lround(std::pow(im.rgba[0] / 65535.f, exp_val) * 65535.f));
+        check(out.rgba[0] < plain_corner, "Corner vignette darkening did not apply");
+    }
+
+    std::cout << "Fast parallel codecs, identity predicate, strided output and Grade LUT checks passed\n";
+}
+
 int main(int argc, char **argv) {
     try {
         check(argc == 3, "Usage: export_quality_test resources output");
@@ -995,13 +1634,17 @@ int main(int argc, char **argv) {
         check_fixed_light_leaks();
         test_preview_analysis();
         check_highlight_expansion();
+        std::filesystem::path directory(argv[2]);
+        std::filesystem::create_directories(directory);
+        check_hdr_edit(directory);
+        check_synthetic_hdr();
+        check_engine_hdr_params(argv[1]);
+        check_fast_codecs(directory, argv[1]);
         check_film_border();
         check_date_imprint();
         check_foliage_guard();
         check_film_cards(argv[1]);
         check_seasonal_overlay(argv[1]);
-        std::filesystem::path directory(argv[2]);
-        std::filesystem::create_directories(directory);
         mobile::Image16 image;
         image.width = 320;
         image.height = 224;

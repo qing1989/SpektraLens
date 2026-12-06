@@ -14,8 +14,17 @@ final class SpectralRenderer implements AutoCloseable {
   private volatile boolean closed;
   private volatile String backend = "", capabilities = "", fallbackReason = "";
   private String resourceRoot;
-  private volatile Bundle lastOpen;
-  private volatile int lastOpenCode;
+  private static final class OpenState {
+    final int code;
+    final Bundle args;
+
+    OpenState(int code, Bundle args) {
+      this.code = code;
+      this.args = args;
+    }
+  }
+
+  private volatile OpenState lastOpenState;
   private long testGpuStorageLimit;
 
   SpectralRenderer(Context c) {
@@ -124,10 +133,13 @@ final class SpectralRenderer implements AutoCloseable {
       boolean operation =
           op == RendererService.RENDER
               || op == RendererService.EXPORT
+              || op == RendererService.EXPORT_FD
               || op == RendererService.OPEN
               || op == RendererService.OPEN_RAW
               || op == RendererService.OPEN_FILE
-              || op == RendererService.RAW_PREVIEW;
+              || op == RendererService.RAW_PREVIEW
+              || op == RendererService.EDIT_BITMAP
+              || op == RendererService.INSPECT_RAW;
       if (closed || !graphicsFailure || !operation) throw ex;
       RendererConnection retryConnection;
       synchronized (fallbackLock) {
@@ -136,18 +148,25 @@ final class SpectralRenderer implements AutoCloseable {
           fallbackReason = String.valueOf(ex.getMessage());
           active.close();
           capabilities = createSession(resourceRoot, "cpu", 90000, 0);
-        } else if (!backend.equals("cpu") || connection == null) {
+        } else if (connection == active && backend.equals("cpu") && !active.isAlive()) {
+          fallbackReason = String.valueOf(ex.getMessage());
+          active.close();
+          capabilities = createSession(resourceRoot, "cpu", 90000, 0);
+        } else if (connection == active || !backend.equals("cpu") || connection == null) {
           throw ex;
         }
         retryConnection = connection;
-        if (op == RendererService.RENDER || op == RendererService.EXPORT) {
-          Bundle openArgs = lastOpen;
-          int openCode = lastOpenCode;
-          if (openArgs == null) throw new IllegalStateException("照片需要重新打开", ex);
-          Bitmap bitmap = openArgs.getParcelable("bitmap");
+        if (op == RendererService.RENDER
+            || op == RendererService.EXPORT
+            || op == RendererService.EXPORT_FD) {
+          OpenState state = lastOpenState;
+          if (state == null || state.args == null) {
+            throw new IllegalStateException("照片需要重新打开", ex);
+          }
+          Bitmap bitmap = state.args.getParcelable("bitmap");
           if (bitmap != null && bitmap.isRecycled())
             throw new IllegalStateException("照片预览已切换，请重试", ex);
-          retryConnection.request(openCode, openArgs, 120000);
+          retryConnection.request(state.code, state.args, 120000);
         }
       }
       return retryConnection.request(op, args, deadline);
@@ -158,8 +177,7 @@ final class SpectralRenderer implements AutoCloseable {
     Bundle a = new Bundle();
     a.putParcelable("bitmap", bitmap);
     a.putString("params", params);
-    lastOpen = a;
-    lastOpenCode = RendererService.OPEN;
+    lastOpenState = new OpenState(RendererService.OPEN, a);
     request(RendererService.OPEN, a, 60000);
   }
 
@@ -176,8 +194,7 @@ final class SpectralRenderer implements AutoCloseable {
     a.putString("path", path);
     a.putString("params", params);
     if (targetLongEdge > 0) a.putInt("edge", targetLongEdge);
-    lastOpen = a;
-    lastOpenCode = RendererService.OPEN_FILE;
+    lastOpenState = new OpenState(RendererService.OPEN_FILE, a);
     request(RendererService.OPEN_FILE, a, 120000);
   }
 
@@ -186,8 +203,7 @@ final class SpectralRenderer implements AutoCloseable {
     a.putString("path", path);
     a.putString("params", params);
     a.putInt("edge", edge);
-    lastOpen = a;
-    lastOpenCode = RendererService.OPEN_RAW;
+    lastOpenState = new OpenState(RendererService.OPEN_RAW, a);
     request(RendererService.OPEN_RAW, a, 120000);
   }
 
@@ -253,6 +269,12 @@ final class SpectralRenderer implements AutoCloseable {
     return request(RendererService.EDIT_BITMAP, a, 60000).getParcelable("bitmap");
   }
 
+  String inspectRaw(String path) {
+    Bundle a = new Bundle();
+    a.putString("path", path);
+    return request(RendererService.INSPECT_RAW, a, 30000).getString("text");
+  }
+
   String exportImage(String params, String edits, String path, String format) {
     Bundle a = new Bundle();
     a.putString("params", params);
@@ -260,6 +282,15 @@ final class SpectralRenderer implements AutoCloseable {
     a.putString("path", path);
     a.putString("format", format);
     return request(RendererService.EXPORT, a, 240000).getString("text");
+  }
+
+  String exportImageFd(String params, String edits, ParcelFileDescriptor pfd, String format) {
+    Bundle a = new Bundle();
+    a.putString("params", params);
+    a.putString("edits", edits);
+    a.putParcelable("pfd", pfd);
+    a.putString("format", format);
+    return request(RendererService.EXPORT_FD, a, 240000).getString("text");
   }
 
   /**
@@ -274,13 +305,13 @@ final class SpectralRenderer implements AutoCloseable {
     } catch (IllegalStateException ex) {
       android.util.Log.w("SpektraLensRenderer", "closeImage deferred", ex);
     } finally {
-      lastOpen = null;
+      lastOpenState = null;
     }
   }
 
   public synchronized void close() {
     closed = true;
-    lastOpen = null;
+    lastOpenState = null;
     if (connection != null) connection.close();
   }
 }

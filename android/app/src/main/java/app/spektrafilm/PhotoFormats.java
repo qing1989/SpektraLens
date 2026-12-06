@@ -22,8 +22,15 @@ final class PhotoFormats {
     if (b[0] == 'B' && b[1] == 'M') return true;
     if (n >= 12 && ascii(b, 0, 4).equals("RIFF") && ascii(b, 8, 4).equals("WEBP")) return true;
     if (n >= 12 && ascii(b, 4, 4).equals("ftyp")) {
-      // HEIF/HEIC and AVIF are raster containers; Canon CR3's crx brand is deliberately excluded.
-      for (int i = 8; i + 4 <= n; i += 4) {
+      long boxSize =
+          ((b[0] & 0xFFL) << 24)
+              | ((b[1] & 0xFFL) << 16)
+              | ((b[2] & 0xFFL) << 8)
+              | (b[3] & 0xFFL);
+      int limit = (boxSize >= 12 && boxSize < n) ? (int) boxSize : n;
+      // HEIF/HEIC and AVIF are raster containers; skip minor_version (bytes 12..15) and CR3 crx.
+      for (int i = 8; i + 4 <= limit; i += 4) {
+        if (i == 12) continue;
         String brand = ascii(b, i, 4);
         if (brand.equals("heic")
             || brand.equals("heix")

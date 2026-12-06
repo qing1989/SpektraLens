@@ -11,7 +11,7 @@ if(SPEKTRA_SEASONAL_PACK)
     set(SEASONAL_SOURCES seasonal_overlay.cpp)
 endif()
 # The reproducible Android overlay preserves the upstream material data/model.
-file(GLOB CORE "${ENGINE}/src/core/*.cpp")
+file(GLOB CORE CONFIGURE_DEPENDS "${ENGINE}/src/core/*.cpp")
 add_library(spektra SHARED
     bridge.cpp engine_boot.cpp edit_pipeline.cpp film_border.cpp raw_adapter.cpp output_spaces.cpp ${SEASONAL_SOURCES} ${CORE}
     "${ENGINE}/src/io/raw_decoder.cpp"

@@ -158,6 +158,9 @@ public final class MainActivity extends Activity {
   private PhotoView photo;
   private View progress;
   private Bitmap source, developed, compared;
+  private final Object compareCacheLock = new Object();
+  private Bitmap cachedCompareSource, cachedCompareBitmap;
+  private String cachedCompareKey = "";
   private File sourceFile;
   private JSONObject sourceMetadata = new JSONObject();
   private int fullWidth, fullHeight;
@@ -327,7 +330,11 @@ public final class MainActivity extends Activity {
   private int selectedTab;
   private boolean panelCollapsed;
   private static final String HISTOGRAM_OPEN_PREF = "histogram_open";
+  private static final String HDR_EXPORT_PREF = "hdr_export";
+  private static final String HDR_HEIC_PREF = "hdr_heic";
   private boolean histogramOpen;
+  private boolean hdrExport;
+  private boolean hdrHeic;
   private volatile boolean histogramVisible;
   private int histogramPendingRevision = -1;
   private HistogramPanel histogramPanel;
@@ -517,6 +524,7 @@ public final class MainActivity extends Activity {
     edgeDiskCache = new ThumbnailDiskCache(new File(getCacheDir(), "edge-thumbs-v1"),
         32L * 1024 * 1024);
     thumbnailIo.execute(edgeDiskCache::sweepPending);
+    thumbnailIo.execute(this::sweepOrphanedTempFiles);
     updates = new UpdateController(this);
     prefs = getSharedPreferences("darkroom", MODE_PRIVATE);
     if ("cpu".equals(prefs.getString("engine_mode", "auto"))
@@ -525,6 +533,8 @@ public final class MainActivity extends Activity {
       android.util.Log.i("SpektraLensAndroid", "Renderer mode reset to auto (was a stale fallback)");
     }
     histogramOpen = prefs.getBoolean(HISTOGRAM_OPEN_PREF, false);
+    hdrExport = prefs.getBoolean(HDR_EXPORT_PREF, false);
+    hdrHeic = prefs.getBoolean(HDR_HEIC_PREF, false);
     AppStyle.loadTheme(this);
     syncStyleAliases();
     Haptics.enabled = prefs.getBoolean("haptics_enabled", true);
@@ -2148,6 +2158,7 @@ public final class MainActivity extends Activity {
   }
 
   private void showHome(boolean keepEdits) {
+    ++homeExportGeneration;
     ++frameLoadTicket;
     editorSourceLoading = false;
     closeCropPage();
@@ -2331,7 +2342,9 @@ public final class MainActivity extends Activity {
   }
 
   private boolean editorHasChanges() {
-    return editorStartSettings != null && !editorStartSettings.equals(settings.toString());
+    return editorStartSettings != null
+        && !CanonicalJson.canonicalize(editorStartSettings)
+            .equals(CanonicalJson.canonicalize(settings.toString()));
   }
 
   private void leaveEditor() {
@@ -2500,8 +2513,11 @@ public final class MainActivity extends Activity {
     }
     Bitmaps.release(developed);
     developed = null;
-    Bitmaps.release(compared);
+    if (compared != null && compared != source && compared != cachedCompareBitmap) {
+      Bitmaps.release(compared);
+    }
     compared = null;
+    clearCompareCache();
     developedPhotoId = null;
     developedRecipe = null;
     setPreviewAnalysis(null);
@@ -2514,6 +2530,7 @@ public final class MainActivity extends Activity {
   }
 
   private void showEditor(boolean animateEnter) {
+    ++homeExportGeneration;
     closeAbout();
     boolean fromHome =
         animateEnter && homeScreen != null && homeScreen.getVisibility() == View.VISIBLE;
@@ -5161,7 +5178,7 @@ public final class MainActivity extends Activity {
       cleaned.remove("date_color");
       cleaned.remove("date_size");
       cleaned.remove("date_intensity");
-      edits = cleaned.toString();
+      edits = CanonicalJson.canonicalize(cleaned.toString());
     } catch (JSONException ex) {
       return null;
     }
@@ -5174,7 +5191,7 @@ public final class MainActivity extends Activity {
             Long.toString(file.lastModified()),
             galleryBackendKey(),
             Integer.toString(postEdge),
-            renderParams,
+            CanonicalJson.canonicalize(renderParams),
             edits);
   }
 
@@ -5811,7 +5828,7 @@ public final class MainActivity extends Activity {
 
   private static void copy(InputStream in, OutputStream out, ByteProgress progress)
       throws IOException {
-    byte[] bytes = new byte[65536];
+    byte[] bytes = new byte[262144];
     int n;
     long copied = 0;
     while ((n = in.read(bytes)) != -1) {
@@ -5819,6 +5836,23 @@ public final class MainActivity extends Activity {
       copied += n;
       if (progress != null) progress.onBytes(copied);
     }
+  }
+
+  private static String copyAndHash(InputStream in, OutputStream out, ByteProgress progress)
+      throws Exception {
+    java.security.MessageDigest digest = java.security.MessageDigest.getInstance("SHA-256");
+    byte[] bytes = new byte[262144];
+    int n;
+    long copied = 0;
+    while ((n = in.read(bytes)) != -1) {
+      out.write(bytes, 0, n);
+      digest.update(bytes, 0, n);
+      copied += n;
+      if (progress != null) progress.onBytes(copied);
+    }
+    StringBuilder hex = new StringBuilder();
+    for (byte b : digest.digest()) hex.append(String.format(Locale.US, "%02x", b & 255));
+    return hex.toString();
   }
 
   private String readAsset(String path) throws IOException {
@@ -6363,8 +6397,8 @@ public final class MainActivity extends Activity {
       // Neutral recipe only: user exposure/curves/HSL/paper/grain/date edits stay in the main view.
       // Engine constraints: minimum 800, product_defaults only in the separate open parameters.
       j.put("preview_long_edge", 800);
-      String renderParams = j.toString();
-      return new String[] {renderParams, openParams(renderParams)};
+      String renderParams = CanonicalJson.canonicalize(j.toString());
+      return new String[] {renderParams, CanonicalJson.canonicalize(openParams(renderParams))};
     } catch (JSONException ex) {
       return null;
     }
@@ -6779,6 +6813,56 @@ public final class MainActivity extends Activity {
         0);
   }
 
+  private static boolean hasGeometryOrBorderEdits(JSONObject edits) {
+    double gx = edits.optDouble("geo_x", 0);
+    double gy = edits.optDouble("geo_y", 0);
+    double gw = edits.optDouble("geo_w", 1);
+    double gh = edits.optDouble("geo_h", 1);
+    double angle = edits.optDouble("geo_angle", 0);
+    int turns = ((edits.optInt("geo_turns", 0) % 4) + 4) % 4;
+    boolean flipH = edits.optBoolean("geo_flip_h", false);
+    boolean flipV = edits.optBoolean("geo_flip_v", false);
+    String edgeStyle = edits.optString("edge_style", "none");
+    return Math.abs(gx) > 1e-6
+        || Math.abs(gy) > 1e-6
+        || Math.abs(gw - 1.0) > 1e-6
+        || Math.abs(gh - 1.0) > 1e-6
+        || Math.abs(angle) > 1e-6
+        || turns != 0
+        || flipH
+        || flipV
+        || (!edgeStyle.isEmpty() && !"none".equals(edgeStyle));
+  }
+
+  private void clearCompareCache() {
+    synchronized (compareCacheLock) {
+      cachedCompareSource = null;
+      cachedCompareKey = "";
+      cachedCompareBitmap = null;
+    }
+  }
+
+  private void sweepOrphanedTempFiles() {
+    long cutoff = System.currentTimeMillis() - 60_000L;
+    File[] files = getFilesDir().listFiles((d, n) -> n.startsWith("import-") && n.endsWith(".pending"));
+    if (files != null) {
+      for (File f : files) if (f.lastModified() < cutoff) f.delete();
+    }
+    File[] cacheFiles =
+        getCacheDir()
+            .listFiles(
+                (d, n) ->
+                    n.startsWith("SpektraLens_")
+                        || n.startsWith("Spektra_lighttable_")
+                        || n.startsWith("uhdr-")
+                        || n.endsWith(".sdr.rgb8")
+                        || n.endsWith(".gainmap.gray8")
+                        || n.endsWith(".exif.bin"));
+    if (cacheFiles != null) {
+      for (File f : cacheFiles) if (f.lastModified() < cutoff) f.delete();
+    }
+  }
+
   private void scheduleRender(Runnable onRendered, long delayMs) {
     if (activeImport != null || editorSourceLoading) return;
     String now = settings.toString();
@@ -6795,8 +6879,11 @@ public final class MainActivity extends Activity {
     saveActiveFrame();
     int ticket = ++revision;
     ++editRevision;
+    if (!ready || source == null || exporting) {
+      mainPreviewRevision = -1;
+      return;
+    }
     mainPreviewRevision = ticket;
-    if (!ready || source == null || exporting) return;
     previewWorkTicket = ticket;
     exportButton.setEnabled(false);
     exportButton.setText("正在显影…");
@@ -6845,7 +6932,31 @@ public final class MainActivity extends Activity {
                   comparison.put("grade_enabled", false);
                   comparison.put("date_enabled", false);
                   comparison.remove(LIGHT_LEAK_AMOUNT);
-                  Bitmap before = renderer.editBitmap(input, comparison.toString());
+                  Bitmap before;
+                  if (!hasGeometryOrBorderEdits(comparison)) {
+                    before = input;
+                  } else {
+                    String compareKey = CanonicalJson.canonicalize(comparison.toString());
+                    Bitmap cached = null;
+                    synchronized (compareCacheLock) {
+                      if (cachedCompareSource == input
+                          && compareKey.equals(cachedCompareKey)
+                          && cachedCompareBitmap != null
+                          && !cachedCompareBitmap.isRecycled()) {
+                        cached = cachedCompareBitmap;
+                      }
+                    }
+                    if (cached != null) {
+                      before = cached;
+                    } else {
+                      before = renderer.editBitmap(input, compareKey);
+                      synchronized (compareCacheLock) {
+                        cachedCompareSource = input;
+                        cachedCompareKey = compareKey;
+                        cachedCompareBitmap = before;
+                      }
+                    }
+                  }
                   double sec = (System.nanoTime() - start) / 1e9;
                   android.util.Log.i(
                       "SpektraPreview",
@@ -6854,7 +6965,9 @@ public final class MainActivity extends Activity {
                       () -> {
                         if (ticket != revision) {
                           Bitmaps.release(image);
-                          Bitmaps.release(before);
+                          if (before != input && before != cachedCompareBitmap) {
+                            Bitmaps.release(before);
+                          }
                           return;
                         }
                         Bitmap old = developed, oldBefore = compared;
@@ -6865,7 +6978,13 @@ public final class MainActivity extends Activity {
                         photo.images(before, image);
                         setPreviewAnalysis(nextAnalysis);
                         if (old != image) Bitmaps.release(old);
-                        Bitmaps.release(oldBefore);
+                        if (oldBefore != null
+                            && oldBefore != source
+                            && oldBefore != input
+                            && oldBefore != before
+                            && oldBefore != cachedCompareBitmap) {
+                          Bitmaps.release(oldBefore);
+                        }
                         setStatus(
                             String.format(
                                 Locale.CHINA,
@@ -7015,14 +7134,20 @@ public final class MainActivity extends Activity {
     LoadedPhoto out = new LoadedPhoto();
     out.file = file;
     try {
-      out.meta =
-          PhotoFormats.isRaster(file)
-              ? new JSONObject()
-              : new JSONObject(NativeEngine.inspectRaw(file.getAbsolutePath()));
+      boolean rasterHint = PhotoFormats.isRaster(file);
+      if (rasterHint) {
+        out.meta = new JSONObject();
+      } else {
+        SpectralRenderer currentRenderer = renderer;
+        if (currentRenderer == null) throw new IOException("显影引擎尚未就绪");
+        out.meta = new JSONObject(currentRenderer.inspectRaw(file.getAbsolutePath()));
+      }
       out.raw = out.meta.optBoolean("raw");
       if (out.raw) {
         if (longEdge == 0) throw new IOException("RAW 原尺寸由本地解码器直接导出");
-        out.bitmap = renderer.rawPreview(file.getAbsolutePath(), longEdge);
+        SpectralRenderer currentRenderer = renderer;
+        if (currentRenderer == null) throw new IOException("显影引擎尚未就绪");
+        out.bitmap = currentRenderer.rawPreview(file.getAbsolutePath(), longEdge);
         out.width = out.meta.getInt("width");
         out.height = out.meta.getInt("height");
       } else {
@@ -7041,8 +7166,11 @@ public final class MainActivity extends Activity {
 
   /** Batch rendering needs metadata, not a second decoded source bitmap. */
   private JSONObject readPhotoMetadata(File file) throws IOException, JSONException {
-    if (!PhotoFormats.isRaster(file))
-      return new JSONObject(NativeEngine.inspectRaw(file.getAbsolutePath()));
+    if (!PhotoFormats.isRaster(file)) {
+      SpectralRenderer currentRenderer = renderer;
+      if (currentRenderer == null) throw new IOException("显影引擎尚未就绪");
+      return new JSONObject(currentRenderer.inspectRaw(file.getAbsolutePath()));
+    }
     JSONObject meta = new JSONObject();
     readRasterMetadata(file, meta);
     return meta;
@@ -7056,8 +7184,16 @@ public final class MainActivity extends Activity {
           "make", exif.getAttribute(androidx.exifinterface.media.ExifInterface.TAG_MAKE));
       meta.put(
           "model", exif.getAttribute(androidx.exifinterface.media.ExifInterface.TAG_MODEL));
+      String lens = exif.getAttribute(androidx.exifinterface.media.ExifInterface.TAG_LENS_MODEL);
+      if (lens != null && !lens.isEmpty()) meta.put("lens_model", lens);
       String date =
           exif.getAttribute(androidx.exifinterface.media.ExifInterface.TAG_DATETIME_ORIGINAL);
+      if (date == null || date.isEmpty()) {
+        date = exif.getAttribute(androidx.exifinterface.media.ExifInterface.TAG_DATETIME_DIGITIZED);
+      }
+      if (date == null || date.isEmpty()) {
+        date = exif.getAttribute(androidx.exifinterface.media.ExifInterface.TAG_DATETIME);
+      }
       if (date != null) {
         try {
           meta.put(
@@ -7067,10 +7203,15 @@ public final class MainActivity extends Activity {
           // A malformed date does not invalidate the other EXIF fields.
         }
       }
-      meta.put(
-          "iso",
+      double iso =
           exif.getAttributeDouble(
-              androidx.exifinterface.media.ExifInterface.TAG_ISO_SPEED_RATINGS, 0));
+              androidx.exifinterface.media.ExifInterface.TAG_ISO_SPEED_RATINGS, 0);
+      if (iso <= 0) {
+        iso =
+            exif.getAttributeDouble(
+                androidx.exifinterface.media.ExifInterface.TAG_RECOMMENDED_EXPOSURE_INDEX, 0);
+      }
+      meta.put("iso", iso);
       meta.put(
           "aperture",
           exif.getAttributeDouble(androidx.exifinterface.media.ExifInterface.TAG_F_NUMBER, 0));
@@ -7106,21 +7247,27 @@ public final class MainActivity extends Activity {
       Bitmaps.release(developed);
       developed = null;
     }
-    if (compared != null) {
+    if (compared != null && compared != source && compared != cachedCompareBitmap) {
       Bitmaps.release(compared);
-      compared = null;
     }
+    compared = null;
+    clearCompareCache();
     setPreviewAnalysis(null);
     source = image.bitmap;
-    if (syncHomeHero && homeHero != null) {
-      boolean changed = homeImages.bind(homeHero, image.file, null, null, true);
-      if (changed
-          || homeHero.getDrawable() == null
-          || (homeHero.getDrawable() instanceof BitmapDrawable shown
-              && shown.getBitmap() == previous)) {
-        homeHero.setImageBitmap(source);
+    if (homeHero != null) {
+      if (syncHomeHero) {
+        boolean changed = homeImages.bind(homeHero, image.file, null, null, true);
+        if (changed
+            || homeHero.getDrawable() == null
+            || (homeHero.getDrawable() instanceof BitmapDrawable shown
+                && shown.getBitmap() == previous)) {
+          homeHero.setImageBitmap(source);
+        }
+        homeImages.loadVisible();
+      } else if (homeHero.getDrawable() instanceof BitmapDrawable shown
+          && shown.getBitmap() == previous) {
+        homeHero.setImageDrawable(null);
       }
-      homeImages.loadVisible();
     }
     sourceFile = image.file;
     sourceMetadata = image.meta;
@@ -7139,7 +7286,7 @@ public final class MainActivity extends Activity {
   }
 
   private LoadedPhoto loadDemo() throws IOException {
-    File f = new File(getCacheDir(), "demo.jpg");
+    File f = new File(getFilesDir(), "demo.jpg");
     try (InputStream in = getAssets().open("demo.jpg");
         OutputStream out = new FileOutputStream(f)) {
       copy(in, out);
@@ -7239,7 +7386,9 @@ public final class MainActivity extends Activity {
   }
 
   private void importPhotosBatch(List<GalleryPhotos.Photo> photos) {
-    if (exporting || batchImportRunning || photos == null || photos.isEmpty()) return;
+    if (exporting || batchImportRunning || activeImport != null || photos == null || photos.isEmpty()) {
+      return;
+    }
     if (photos.size() > MAX_BATCH_IMPORT) {
       showNotice("每次最多导入 " + MAX_BATCH_IMPORT + " 张，已选取前 " + MAX_BATCH_IMPORT + " 张");
       photos = new ArrayList<>(photos.subList(0, MAX_BATCH_IMPORT));
@@ -7254,18 +7403,20 @@ public final class MainActivity extends Activity {
     batchSelection.clear();
     refreshHistory();
     startHomeImportProgress(queue.size());
-    worker.execute(() -> runBatchImport(queue, generation, defaults));
+    importWorker.execute(() -> runBatchImport(queue, generation, defaults));
   }
 
   private String pristineParamsJson() {
     JSONObject previous = settings;
     String previousCategory = filmCategory;
-    settings = new JSONObject();
-    defaults();
-    String result = settings.toString();
-    settings = previous;
-    filmCategory = previousCategory;
-    return result;
+    try {
+      settings = new JSONObject();
+      defaults();
+      return settings.toString();
+    } finally {
+      settings = previous;
+      filmCategory = previousCategory;
+    }
   }
 
   private void runBatchImport(
@@ -7287,6 +7438,8 @@ public final class MainActivity extends Activity {
       try {
         job = new PhotoImportJob(getFilesDir(), pristineParams);
         activeImport = job;
+        final PhotoImportJob watchedJob = job;
+        ui(() -> watchImport(watchedJob));
         readProviderMetadata(selected, job);
         job.check();
         job.stage("打开相册照片");
@@ -7409,6 +7562,7 @@ public final class MainActivity extends Activity {
     } catch (android.os.OperationCanceledException error) {
       throw error;
     } catch (IOException | RuntimeException error) {
+      job.check();
       first = asIOException(error);
       android.util.Log.w("SpektraLensAndroid", "AssetFileDescriptor read failed; retrying stream", error);
     }
@@ -7444,6 +7598,9 @@ public final class MainActivity extends Activity {
         job.check();
         out.write(buffer, 0, n);
         job.copied += n;
+        if (job.copied > 512L * 1024 * 1024) {
+          throw new IOException("照片文件过大，超过 512 MB 上限");
+        }
         job.lastProgress = SystemClock.elapsedRealtime();
         if (job.lastProgress - lastProgressPost >= 100) {
           lastProgressPost = job.lastProgress;
@@ -7559,6 +7716,10 @@ public final class MainActivity extends Activity {
   }
 
   private void cancelBatchImport() {
+    cancelBatchImport("已取消导入");
+  }
+
+  private void cancelBatchImport(String notice) {
     if (!batchImportRunning) return;
     ++batchImportGeneration;
     batchImportRunning = false;
@@ -7568,7 +7729,7 @@ public final class MainActivity extends Activity {
     if (job != null) job.cancel();
     resetHomeImportButton();
     setHomeImportHint(idleHomeHint());
-    showNotice("已取消导入");
+    showNotice(notice);
   }
 
   private android.graphics.drawable.Drawable tintedButtonIcon(int resId, int sizeDp, int color) {
@@ -8015,7 +8176,9 @@ public final class MainActivity extends Activity {
   private void handleShare(Intent intent) {
     if (Intent.ACTION_SEND.equals(intent.getAction())) {
       Uri uri = intent.getParcelableExtra(Intent.EXTRA_STREAM);
-      if (uri != null) main.post(() -> importUri(uri));
+      if (uri != null && ContentResolver.SCHEME_CONTENT.equals(uri.getScheme())) {
+        main.post(() -> importUri(uri));
+      }
     }
   }
 
@@ -8025,6 +8188,7 @@ public final class MainActivity extends Activity {
 
   private void importUri(Uri uri, String initialSettings) {
     if (exporting || destroyed) return;
+    if (batchImportRunning) cancelBatchImport("已切换为单张导入");
     if (activeImport != null) cancelImport("已取消上一次导入");
     final PhotoImportJob job;
     try {
@@ -8136,16 +8300,47 @@ public final class MainActivity extends Activity {
               new File(new File(getFilesDir(), "thumbnails"), id + ".jpg").delete();
               return;
             }
+            JSONObject importedSettings;
+            try {
+              importedSettings =
+                  new JSONObject(job.initialSettings == null ? "{}" : job.initialSettings);
+            } catch (JSONException ex) {
+              importedSettings = new JSONObject();
+            }
+            JSONObject previousSettings = settings;
+            String previousCategory = filmCategory;
+            try {
+              settings = importedSettings;
+              defaults();
+            } finally {
+              importedSettings = settings;
+              settings = previousSettings;
+              filmCategory = previousCategory;
+            }
+            String importedParams = importedSettings.toString();
+            Frame importedFrame =
+                new Frame(id, job.name, original.getAbsolutePath(), importedParams);
+            importedFrame.edited = job.initialSettings != null;
+            importedFrame.importedAt = nextRecentTimestamp();
+            importedFrame.formatLabel = importedFormat;
+            importedFrame.fileSize = importedFileSize;
+            library.add(importedFrame);
+            sortLibrary();
+            if (!writeLibrary()) {
+              library.remove(importedFrame);
+              Bitmaps.release(loaded.bitmap);
+              original.delete();
+              new File(new File(getFilesDir(), "thumbnails"), id + ".jpg").delete();
+              activeImport = null;
+              for (View v : controls) v.setEnabled(true);
+              showNotice("导入失败，无法保存照片记录");
+              return;
+            }
             writeImportDiagnostic(job, "completed", null);
             activeImport = null;
             for (View v : controls) v.setEnabled(true);
             saveActiveFrame();
-            try {
-              settings = new JSONObject(job.initialSettings == null ? "{}" : job.initialSettings);
-            } catch (JSONException ex) {
-              settings = new JSONObject();
-            }
-            defaults();
+            settings = importedSettings;
             filmCategory = categoryForStockId(settings.optString("film_stock"));
             if (job.initialSettings == null) {
               selectedTab = 0;
@@ -8159,21 +8354,6 @@ public final class MainActivity extends Activity {
             adopt(loaded);
             filename = job.name;
             activeId = id;
-            Frame importedFrame =
-                new Frame(id, filename, original.getAbsolutePath(), settings.toString());
-            importedFrame.edited = job.initialSettings != null;
-            importedFrame.importedAt = nextRecentTimestamp();
-            importedFrame.formatLabel = importedFormat;
-            importedFrame.fileSize = importedFileSize;
-            library.add(importedFrame);
-            sortLibrary();
-            if (!writeLibrary()) {
-              library.remove(importedFrame);
-              original.delete();
-              new File(new File(getFilesDir(), "thumbnails"), id + ".jpg").delete();
-              showNotice("导入失败，无法保存照片记录");
-              return;
-            }
             syncHeroLook();
             undoStack.clear();
             redoStack.clear();
@@ -8218,14 +8398,20 @@ public final class MainActivity extends Activity {
     long now = SystemClock.elapsedRealtime();
     if (job.expired(now)) {
       writeImportDiagnostic(job, "timeout", job.phase + "阶段长时间没有进展");
-      cancelImport(job.phase + "超时 · 可重新选择照片");
+      if (batchImportRunning) {
+        cancelBatchImport(job.phase + "超时 · 已终止批量导入");
+      } else {
+        cancelImport(job.phase + "超时 · 可重新选择照片");
+      }
       return;
     }
-    String bytes =
-        job.copied > 0 ? String.format(Locale.US, " · %.1f MB", job.copied / 1048576.0) : "";
-    if (job.total > 0 && job.copied > 0)
-      bytes += String.format(Locale.US, " / %.1f MB", job.total / 1048576.0);
-    setStatus(job.phase + bytes + " · " + ((now - job.started) / 1000) + " 秒", true);
+    if (!batchImportRunning) {
+      String bytes =
+          job.copied > 0 ? String.format(Locale.US, " · %.1f MB", job.copied / 1048576.0) : "";
+      if (job.total > 0 && job.copied > 0)
+        bytes += String.format(Locale.US, " / %.1f MB", job.total / 1048576.0);
+      setStatus(job.phase + bytes + " · " + ((now - job.started) / 1000) + " 秒", true);
+    }
     writeImportDiagnostic(job, "running", null);
     main.postDelayed(() -> watchImport(job), 1000);
   }
@@ -8487,35 +8673,28 @@ public final class MainActivity extends Activity {
 
   private void loadLibrary() {
     activeId = prefs.getString("activeId", "demo");
-    File file = new File(getFilesDir(), "library.json");
-    if (file.exists())
-      try (InputStream in = new FileInputStream(file);
-          ByteArrayOutputStream out = new ByteArrayOutputStream()) {
-        copy(in, out);
-        JSONArray list = new JSONArray(out.toString("UTF-8"));
-        for (int i = 0; i < list.length(); i++) {
-          JSONObject j = list.getJSONObject(i);
+    HashSet<String> loadedIds = new HashSet<>();
+    LibraryRepository.load(
+        getFilesDir(),
+        pristineParamsJson(),
+        (slice, original) -> {
+          JSONObject j = new JSONObject(slice);
           String id = j.getString("id");
-          File original = new File(new File(getFilesDir(), "photos"), id + ".img");
-          if (original.exists()) {
-            Frame frame =
-                new Frame(
-                    id, j.getString("name"), original.getAbsolutePath(), j.getString("params"));
-            frame.favorite = j.optBoolean("favorite", false);
-            frame.sourceTimestamp =
-                j.optLong("sourceTimestamp", Math.max(0, original.lastModified()));
-            frame.importedAt = j.optLong("importedAt", Math.max(0, original.lastModified()));
-            frame.lastSavedAt = j.optLong("lastSavedAt", 0);
-            frame.sourceMediaId = j.optString("sourceMediaId", "");
-            frame.edited = j.has("edited") ? j.optBoolean("edited", true) : true;
-            frame.formatLabel = j.optString("formatLabel", "");
-            frame.fileSize = j.optLong("fileSize", -1);
-            library.add(frame);
-          }
-        }
-      } catch (Exception ex) {
-        android.util.Log.e("SpektraLensAndroid", "Read library", ex);
-      }
+          Frame frame =
+              new Frame(
+                  id, j.getString("name"), original.getAbsolutePath(), j.getString("params"));
+          frame.favorite = j.optBoolean("favorite", false);
+          frame.sourceTimestamp =
+              j.optLong("sourceTimestamp", Math.max(0, original.lastModified()));
+          frame.importedAt = j.optLong("importedAt", Math.max(0, original.lastModified()));
+          frame.lastSavedAt = j.optLong("lastSavedAt", 0);
+          frame.sourceMediaId = j.optString("sourceMediaId", "");
+          frame.edited = j.has("edited") ? j.optBoolean("edited", true) : true;
+          frame.formatLabel = j.optString("formatLabel", "");
+          frame.fileSize = j.optLong("fileSize", -1);
+          library.add(frame);
+        },
+        loadedIds);
     sortLibrary();
     Frame frame = findFrame(activeId);
     if (frame != null)
@@ -8586,7 +8765,7 @@ public final class MainActivity extends Activity {
   }
 
   private boolean writeLibrary() {
-    return writeLibrary(librarySnapshot(), ++libraryWriteVersion);
+    return writeLibrary(librarySnapshot(), ++libraryWriteVersion, true);
   }
 
   private JSONArray librarySnapshot() {
@@ -8614,22 +8793,20 @@ public final class MainActivity extends Activity {
     return list;
   }
 
-  private boolean writeLibrary(JSONArray list, long version) {
+  private boolean writeLibrary(JSONArray list, long version, boolean syncFd) {
     synchronized (libraryFileLock) {
       if (version < libraryWrittenVersion) return true;
       try {
-        File temp = new File(getFilesDir(), "library.pending");
-        try (FileOutputStream out = new FileOutputStream(temp)) {
-          out.write(list.toString().getBytes(StandardCharsets.UTF_8));
-          out.getFD().sync();
-        }
-        if (!temp.renameTo(new File(getFilesDir(), "library.json")))
-          throw new IOException("Cannot write library");
+        byte[] data = list.toString().getBytes(StandardCharsets.UTF_8);
+        LibraryRepository.writeAtomicWithBackup(
+            LibraryRepository.primaryFile(getFilesDir()),
+            LibraryRepository.backupFile(getFilesDir()),
+            data,
+            syncFd);
         libraryWrittenVersion = version;
         return true;
       } catch (Exception ex) {
         android.util.Log.e("SpektraLensAndroid", "Save library", ex);
-        new File(getFilesDir(), "library.pending").delete();
         return false;
       }
     }
@@ -8651,7 +8828,7 @@ public final class MainActivity extends Activity {
                 () -> {
                   boolean ok = false;
                   try {
-                    ok = writeLibrary(snapshot, version);
+                    ok = writeLibrary(snapshot, version, true);
                   } finally {
                     libraryWritesPending.decrementAndGet();
                   }
@@ -8678,7 +8855,7 @@ public final class MainActivity extends Activity {
     JSONArray snapshot = librarySnapshot();
     long version = ++libraryWriteVersion;
     libraryDirty = false;
-    if (!writeLibrary(snapshot, version)) {
+    if (!writeLibrary(snapshot, version, false)) {
       libraryDirty = true;
       showNotice("编辑记录保存失败，请检查剩余空间", true);
     }
@@ -8694,8 +8871,10 @@ public final class MainActivity extends Activity {
             Math.max(1, Math.round(image.getWidth() * scale)),
             Math.max(1, Math.round(image.getHeight() * scale)),
             true);
-    try (OutputStream out = new FileOutputStream(new File(dir, id + ".jpg"))) {
-      small.compress(Bitmap.CompressFormat.JPEG, 85, out);
+    try {
+      LibraryRepository.writeFileAtomic(
+          new File(dir, id + ".jpg"),
+          out -> small.compress(Bitmap.CompressFormat.JPEG, 85, out));
     } finally {
       if (small != image) Bitmaps.release(small);
     }
@@ -9083,6 +9262,7 @@ public final class MainActivity extends Activity {
 
   private void removeSelectedPhotos() {
     if (exporting) return;
+    ++homeExportGeneration;
     ArrayList<Frame> targets = new ArrayList<>();
     for (String id : new ArrayList<>(manageSelection)) {
       Frame frame = findFrame(id);
@@ -9749,6 +9929,7 @@ public final class MainActivity extends Activity {
             "删除",
             (d, n) -> {
               if (exporting) return;
+              ++homeExportGeneration;
               int index = library.indexOf(frame);
               if (index < 0) return;
               library.remove(index);
@@ -9818,6 +9999,7 @@ public final class MainActivity extends Activity {
 
   private void openFrame(Frame frame, String initialSettings, boolean preserveView) {
     if (exporting || !ready) return;
+    ++homeExportGeneration;
     long openedAt = SystemClock.elapsedRealtime();
     boolean enteredFromHome = homeScreen.getVisibility() == View.VISIBLE;
     String entryParams = frame.params;
@@ -9855,7 +10037,7 @@ public final class MainActivity extends Activity {
     }
     saveActiveFrame();
     Frame outgoing = editorHasChanges() ? findFrame(editorBaselineId) : null;
-    if (outgoing != null && activeId.equals(outgoing.id)) saveRecentEdit(outgoing);
+    if (outgoing != null && activeId.equals(outgoing.id) && !saveRecentEdit(outgoing)) return;
     // 切走前把当前照片的显影小图也落盘；回到首页时多张照片各自带回自己的效果。
     saveDevelopedLook();
     int ticket = ++revision;
@@ -10142,12 +10324,29 @@ public final class MainActivity extends Activity {
     exportSheet =
         new ExportSheet(
             this, dimensions, outputWidth, outputHeight, developed,
-            options -> {
-              if (sourceFile != selectedSource || editRevision != selectedEditRevision) {
-                showNotice("照片已更新，请重新打开导出面板");
-                return false;
+            ExportOptions.hdrSupported(Build.VERSION.SDK_INT),
+            !positiveFilm() && !monochromeFilm(), hdrExport, hdrHeic,
+            new ExportSheet.Listener() {
+              @Override
+              public boolean export(ExportOptions options) {
+                if (sourceFile != selectedSource || editRevision != selectedEditRevision) {
+                  showNotice("照片已更新，请重新打开导出面板");
+                  return false;
+                }
+                return MainActivity.this.export(options);
               }
-              return export(options);
+
+              @Override
+              public void onHdrChanged(boolean enabled) {
+                hdrExport = enabled;
+                prefs.edit().putBoolean(HDR_EXPORT_PREF, enabled).apply();
+              }
+
+              @Override
+              public void onHdrContainerChanged(boolean heic) {
+                hdrHeic = heic;
+                prefs.edit().putBoolean(HDR_HEIC_PREF, heic).apply();
+              }
             });
     exportSheet.setOnDismissListener(dialog -> styleExportButtonForSheet(false));
     styleExportButtonForSheet(true);
@@ -10191,7 +10390,7 @@ public final class MainActivity extends Activity {
   private String sha256(File file) throws Exception {
     java.security.MessageDigest digest = java.security.MessageDigest.getInstance("SHA-256");
     try (InputStream in = new FileInputStream(file)) {
-      byte[] b = new byte[65536];
+      byte[] b = new byte[262144];
       int n;
       while ((n = in.read(b)) != -1) digest.update(b, 0, n);
     }
@@ -10223,6 +10422,10 @@ public final class MainActivity extends Activity {
 
   private boolean export(ExportOptions options) {
     if (exporting || sourceFile == null) return false;
+    if (options.isHdrHeic()) {
+      showNotice("Apple 兼容 HEIC 正在接入，暂不可用", true);
+      return false;
+    }
     int mode = options.mode;
     final String exportEdits;
     try {
@@ -10251,7 +10454,8 @@ public final class MainActivity extends Activity {
     final int requestedEdge = options.maxLongEdge;
     final int[] requestedSize = ExportOptions.scaledSize(width, height, requestedEdge);
     final int renderWidth = requestedSize[0], renderHeight = requestedSize[1];
-    String format = mode == 1 ? "png" : mode == 2 ? "tiff" : "jpeg";
+    final boolean hdr = options.isHdr() && UltraHdrWriter.supported();
+    String format = hdr ? "hdr" : mode == 1 ? "png" : mode == 2 ? "tiff" : "jpeg";
     ExportTrace trace = new ExportTrace(this);
     trace.put("source_name", name);
     trace.put("source_bytes", original.length());
@@ -10259,16 +10463,31 @@ public final class MainActivity extends Activity {
     trace.put("source_height", height);
     trace.put("source_raw", raw);
     trace.put("render_long_edge", Math.max(renderWidth, renderHeight));
-    trace.put("format", format);
+    trace.put("format", hdr ? "hdr-jpeg" : format);
+    trace.put("hdr", hdr);
+    trace.put("film_stock", settings.optString("film_stock"));
+    trace.put("positive_film", positiveFilm());
+    trace.put("monochrome_film", monochromeFilm());
+    trace.put("hdr_film_supported", !positiveFilm() && !monochromeFilm());
     if (options.isJpeg()) trace.put("jpeg_quality", options.jpegQuality);
     final ExportSheet sheet = exportSheet;
     worker.execute(
         () -> {
           Uri uri = null;
-          File cache = null;
+          File cache = null, hdrSdr = null, hdrGain = null, hdrExif = null, hdrUltra = null;
           Future<String> sourceHash = null, outputHash = null;
+          final SpectralRenderer activeRenderer = renderer;
+          if (activeRenderer == null) {
+            ui(
+                () -> {
+                  if (sheet != null) sheet.failExport();
+                  lock(false);
+                });
+            report("导出未完成", new IOException("显影引擎尚未就绪"));
+            return;
+          }
           try {
-            trace.put("backend_before", renderer.backend());
+            trace.put("backend_before", activeRenderer.backend());
             trace.phase("open_ms", "读取原文件");
             android.app.ActivityManager.MemoryInfo memory =
                 new android.app.ActivityManager.MemoryInfo();
@@ -10276,21 +10495,38 @@ public final class MainActivity extends Activity {
                 .getMemoryInfo(memory);
             JSONObject plan = new JSONObject(NativeEngine.dimensions(renderWidth, renderHeight, edits));
             int plannedWidth = plan.getInt("width"), plannedHeight = plan.getInt("height");
-            long estimate = ExportOptions.estimateBytes(renderWidth, renderHeight, plannedWidth, plannedHeight);
+            long estimate =
+                options.isHdr()
+                    ? ExportOptions.estimateBytesHdr(
+                        renderWidth, renderHeight, plannedWidth, plannedHeight)
+                    : ExportOptions.estimateBytes(
+                        renderWidth, renderHeight, plannedWidth, plannedHeight);
             if (estimate > memory.availMem * .85)
               throw new ExportMemoryException(
                   estimate, memory.availMem,
                   ExportOptions.safeLongEdge(renderWidth, renderHeight, memory.availMem, estimate));
+            if (options.isHdr()) {
+              Runtime rt = Runtime.getRuntime();
+              long heapAvail = Math.max(0L, rt.maxMemory() - (rt.totalMemory() - rt.freeMemory()));
+              long hdrHeapNeed = ExportOptions.estimateHdrJavaHeapBytes(plannedWidth, plannedHeight);
+              if (hdrHeapNeed > heapAvail * .85) {
+                throw new ExportMemoryException(
+                    hdrHeapNeed,
+                    heapAvail,
+                    ExportOptions.safeHdrJavaHeapLongEdge(
+                        renderWidth, renderHeight, plannedWidth, plannedHeight, heapAvail));
+              }
+            }
             if (requestedEdge > 0 && sheet != null) {
               ui(() -> sheet.setOutputSize(
                   "较小尺寸 · " + plannedWidth + " × " + plannedHeight, plannedWidth, plannedHeight));
             }
-            renderer.closeImage();
+            activeRenderer.closeImage();
             openedSource = null;
             thumbSource = null;
-            if (raw) renderer.openRaw(original.getAbsolutePath(), openParams(p), requestedEdge);
+            if (raw) activeRenderer.openRaw(original.getAbsolutePath(), openParams(p), requestedEdge);
             else {
-              renderer.openFile(original.getAbsolutePath(), openParams(p), requestedEdge);
+              activeRenderer.openFile(original.getAbsolutePath(), openParams(p), requestedEdge);
             }
             // Decode is done; hash the source while the spectral full render runs.
             sourceHash = exportIo.submit(() -> sha256(original));
@@ -10319,7 +10555,6 @@ public final class MainActivity extends Activity {
                 for (File f : stale) if (f.lastModified() < cutoff) f.delete();
               }
             }
-            cache = new File(getCacheDir(), base + ext);
             trace.phase(
                 "develop_encode_ms", requestedEdge > 0 ? "按较小尺寸显影与编码" : "原尺寸显影与编码");
             ui(
@@ -10332,25 +10567,14 @@ public final class MainActivity extends Activity {
                 () -> {
                   if (sheet != null) sheet.setProgress(0.82f, creepMs);
                 });
-            JSONObject dimensions =
-                new JSONObject(renderer.exportImage(p, edits, cache.getAbsolutePath(), format));
-            final File exported = cache;
-            outputHash = exportIo.submit(() -> sha256(exported));
-            trace.put("backend_after", renderer.backend());
-            trace.put("fallback_reason", renderer.fallbackReason());
-            trace.put("native_timings", dimensions.optJSONObject("timings"));
-            trace.put("output_width", dimensions.getInt("width"));
-            trace.put("output_height", dimensions.getInt("height"));
-            trace.put("output_bytes", cache.length());
-            float afterRender = mode == 3 ? 0.90f : 0.86f;
-            ui(
-                () -> {
-                  if (sheet != null) sheet.setProgress(afterRender, 250);
-                });
-            trace.phase("gallery_ms", "写入相册");
-            ui(() -> setStatus(mode == 3 ? "正在准备分享…" : "正在写入相册…", true));
-            if (!cache.isFile() || cache.length() == 0) throw new IOException("导出没有生成有效文件");
-            if (mode != 3) {
+
+            JSONObject dimensions = null;
+            boolean directMediaStore = false;
+            boolean hdrGainmapPresent = true;
+            String outputSha256 = null;
+            long outputBytes = 0;
+
+            if (mode != 3 && !hdr) {
               ContentValues v = new ContentValues();
               v.put(MediaStore.Images.Media.DISPLAY_NAME, base + ext);
               v.put(MediaStore.Images.Media.MIME_TYPE, mime);
@@ -10360,30 +10584,257 @@ public final class MainActivity extends Activity {
               v.put(MediaStore.Images.Media.IS_PENDING, 1);
               uri = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, v);
               if (uri == null) throw new IOException("无法创建相册条目");
-              try (OutputStream out = getContentResolver().openOutputStream(uri);
-                  InputStream in = new FileInputStream(cache)) {
-                if (out == null) throw new IOException("无法写入相册");
-                long total = Math.max(1, cache.length());
-                long[] last = {0};
-                copy(
-                    in,
-                    out,
-                    copied -> {
-                      if (copied - last[0] >= 262144 || copied >= total) {
-                        last[0] = copied;
-                        float fraction =
-                            0.86f + 0.10f * Math.min(1f, copied / (float) total);
-                        ui(
-                            () -> {
-                              if (sheet != null) sheet.setProgress(fraction);
-                            });
-                      }
-                    });
+              try (ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(uri, "rw")) {
+                if (pfd != null) {
+                  dimensions =
+                      new JSONObject(activeRenderer.exportImageFd(p, edits, pfd, format));
+                  directMediaStore = true;
+                  String inlineHash = dimensions.optString("output_sha256", "");
+                  if (!inlineHash.isEmpty()) outputSha256 = inlineHash;
+                  outputBytes = dimensions.optLong("output_bytes", 0L);
+                }
+              } catch (FileNotFoundException | SecurityException | IllegalArgumentException fdErr) {
+                android.util.Log.w(
+                    "SpektraLensAndroid",
+                    "MediaStore rw FD unavailable; falling back to temp staging file",
+                    fdErr);
+              } catch (IllegalStateException fdStateErr) {
+                String msg = String.valueOf(fdStateErr.getMessage());
+                if (msg.contains("unseekable")
+                    || msg.contains("ftruncate")
+                    || msg.contains("lseek")
+                    || msg.contains("Missing output FD")
+                    || msg.contains("Bad file descriptor")) {
+                  android.util.Log.w(
+                      "SpektraLensAndroid",
+                      "MediaStore FD not seekable; falling back to temp staging file",
+                      fdStateErr);
+                } else {
+                  throw fdStateErr;
+                }
               }
-              v.clear();
-              v.put(MediaStore.Images.Media.IS_PENDING, 0);
-              getContentResolver().update(uri, v, null, null);
             }
+
+            if (!directMediaStore) {
+              cache = new File(getCacheDir(), base + ext);
+              if (hdr) {
+                hdrSdr = new File(cache.getAbsolutePath() + ".sdr.rgb8");
+                hdrGain = new File(cache.getAbsolutePath() + ".gainmap.gray8");
+                hdrExif = new File(cache.getAbsolutePath() + ".exif.bin");
+              }
+              dimensions =
+                  new JSONObject(
+                      activeRenderer.exportImage(p, edits, cache.getAbsolutePath(), format));
+            }
+
+            String backendAfter = activeRenderer.backend();
+            String fallbackReason = activeRenderer.fallbackReason();
+            String rendererCapabilities = activeRenderer.capabilities();
+
+            if (hdr) {
+              trace.put("gainmap_ratio_max", dimensions.optDouble("gainmap_ratio_max", 0));
+              trace.put("gainmap_width", dimensions.optInt("gainmap_width", 0));
+              trace.put("gainmap_height", dimensions.optInt("gainmap_height", 0));
+              hdrSdr = new File(dimensions.getString("sdr_path"));
+              hdrGain = new File(dimensions.getString("gainmap_path"));
+              String exifPath = dimensions.optString("exif_path", "");
+              hdrExif = exifPath.isEmpty() ? null : new File(exifPath);
+              // Release the renderer session's full-res negative/GPU buffers before
+              // decoding/allocating the Bitmap layers in the editor process.
+              try {
+                activeRenderer.closeImage();
+              } catch (RuntimeException ex) {
+                android.util.Log.w("SpektraLensAndroid", "Renderer close before HDR encode", ex);
+              }
+              openedSource = null;
+              thumbSource = null;
+              int outW = dimensions.getInt("width");
+              int outH = dimensions.getInt("height");
+              int gainW = dimensions.getInt("gainmap_width");
+              int gainH = dimensions.getInt("gainmap_height");
+              float ratioMax = (float) dimensions.getDouble("gainmap_ratio_max");
+              if (mode == 3) {
+                hdrUltra = new File(getCacheDir(), base + "-hdr.jpg");
+                try {
+                  hdrGainmapPresent =
+                      UltraHdrWriter.write(
+                          hdrSdr,
+                          outW,
+                          outH,
+                          hdrGain,
+                          gainW,
+                          gainH,
+                          hdrExif,
+                          hdrUltra,
+                          ratioMax,
+                          options.jpegQuality);
+                } catch (OutOfMemoryError oom) {
+                  throw toHdrMemoryException(renderWidth, renderHeight, outW, outH, oom);
+                }
+                deleteTempFile(hdrSdr);
+                hdrSdr = null;
+                deleteTempFile(hdrGain);
+                hdrGain = null;
+                deleteTempFile(hdrExif);
+                hdrExif = null;
+                if (cache != null && cache.length() == 0) deleteTempFile(cache);
+                cache = hdrUltra;
+                outputBytes = cache.length();
+              } else {
+                trace.phase("gallery_ms", "写入相册");
+                ui(() -> setStatus("正在编码并写入相册…", true));
+                ContentValues v = new ContentValues();
+                v.put(MediaStore.Images.Media.DISPLAY_NAME, base + ext);
+                v.put(MediaStore.Images.Media.MIME_TYPE, mime);
+                v.put(
+                    MediaStore.Images.Media.RELATIVE_PATH,
+                    "Pictures/" + getString(R.string.app_name));
+                v.put(MediaStore.Images.Media.IS_PENDING, 1);
+                uri = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, v);
+                if (uri == null) throw new IOException("无法创建相册条目");
+                try {
+                  java.security.MessageDigest sha =
+                      java.security.MessageDigest.getInstance("SHA-256");
+                  long[] written = {0};
+                  try (OutputStream rawOut = getContentResolver().openOutputStream(uri)) {
+                    if (rawOut == null) throw new IOException("无法写入相册");
+                    try (OutputStream out =
+                        new BufferedOutputStream(
+                            new FilterOutputStream(new java.security.DigestOutputStream(rawOut, sha)) {
+                              @Override
+                              public void write(byte[] b, int off, int len) throws IOException {
+                                out.write(b, off, len);
+                                written[0] += len;
+                              }
+
+                              @Override
+                              public void write(int b) throws IOException {
+                                out.write(b);
+                                written[0]++;
+                              }
+                            },
+                            262144)) {
+                      hdrGainmapPresent =
+                          UltraHdrWriter.write(
+                              hdrSdr,
+                              outW,
+                              outH,
+                              hdrGain,
+                              gainW,
+                              gainH,
+                              hdrExif,
+                              out,
+                              getCacheDir(),
+                              ratioMax,
+                              options.jpegQuality);
+                    }
+                  }
+                  outputBytes = written[0];
+                  outputSha256 = toHex(sha.digest());
+                } catch (OutOfMemoryError oom) {
+                  try {
+                    getContentResolver().delete(uri, null, null);
+                  } catch (Exception ignoredCleanup) {
+                  }
+                  uri = null;
+                  throw toHdrMemoryException(renderWidth, renderHeight, outW, outH, oom);
+                } finally {
+                  deleteTempFile(hdrSdr);
+                  hdrSdr = null;
+                  deleteTempFile(hdrGain);
+                  hdrGain = null;
+                  deleteTempFile(hdrExif);
+                  hdrExif = null;
+                  if (cache != null) deleteTempFile(cache);
+                  cache = null;
+                }
+              }
+              trace.put("gainmap_present", hdrGainmapPresent);
+            } else if (!directMediaStore) {
+              if (cache == null || !cache.isFile() || cache.length() == 0) {
+                throw new IOException("导出没有生成有效文件");
+              }
+              outputBytes = cache.length();
+            }
+
+            if (mode == 3) {
+              final File exported = cache;
+              outputHash = exportIo.submit(() -> sha256(exported));
+            }
+
+            trace.put("backend_after", backendAfter);
+            trace.put("fallback_reason", fallbackReason);
+            trace.put("native_timings", dimensions.optJSONObject("timings"));
+            trace.put("output_width", dimensions.getInt("width"));
+            trace.put("output_height", dimensions.getInt("height"));
+            trace.put("output_bytes", outputBytes);
+            float afterRender = mode == 3 ? 0.90f : 0.86f;
+            ui(
+                () -> {
+                  if (sheet != null) sheet.setProgress(afterRender, 250);
+                });
+
+            if (mode != 3) {
+              if (!hdr && !directMediaStore) {
+                trace.phase("gallery_ms", "写入相册");
+                ui(() -> setStatus("正在写入相册…", true));
+                if (uri == null) {
+                  ContentValues v = new ContentValues();
+                  v.put(MediaStore.Images.Media.DISPLAY_NAME, base + ext);
+                  v.put(MediaStore.Images.Media.MIME_TYPE, mime);
+                  v.put(
+                      MediaStore.Images.Media.RELATIVE_PATH,
+                      "Pictures/" + getString(R.string.app_name));
+                  v.put(MediaStore.Images.Media.IS_PENDING, 1);
+                  uri =
+                      getContentResolver()
+                          .insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, v);
+                  if (uri == null) throw new IOException("无法创建相册条目");
+                }
+                try (OutputStream out = getContentResolver().openOutputStream(uri);
+                    InputStream in = new FileInputStream(cache)) {
+                  if (out == null) throw new IOException("无法写入相册");
+                  long total = Math.max(1, cache.length());
+                  long[] last = {0};
+                  outputSha256 =
+                      copyAndHash(
+                          in,
+                          out,
+                          copied -> {
+                            if (copied - last[0] >= 262144 || copied >= total) {
+                              last[0] = copied;
+                              float fraction =
+                                  0.86f + 0.10f * Math.min(1f, copied / (float) total);
+                              ui(
+                                  () -> {
+                                    if (sheet != null) sheet.setProgress(fraction);
+                                  });
+                            }
+                          });
+                }
+              }
+              if (outputBytes <= 0 && uri != null) {
+                try (android.content.res.AssetFileDescriptor statFd =
+                    getContentResolver().openAssetFileDescriptor(uri, "r")) {
+                  if (statFd != null && statFd.getLength() > 0) outputBytes = statFd.getLength();
+                } catch (Exception ignoredSize) {
+                }
+              }
+              if (outputBytes <= 0) throw new IOException("导出没有生成有效文件");
+              ContentValues publishValues = new ContentValues();
+              publishValues.put(MediaStore.Images.Media.IS_PENDING, 0);
+              int published = getContentResolver().update(uri, publishValues, null, null);
+              if (published <= 0) throw new IOException("相册未能确认保存导出文件");
+              // Publication succeeded; never allow later bookkeeping failures to delete the photo.
+              uri = null;
+            } else {
+              trace.phase("gallery_ms", "正在准备分享");
+              ui(() -> setStatus("正在准备分享…", true));
+              if (cache == null || !cache.isFile() || cache.length() == 0) {
+                throw new IOException("导出没有生成有效文件");
+              }
+            }
+
             trace.phase("verification_record_ms", "校验并保存导出记录");
             ui(
                 () -> {
@@ -10411,34 +10862,50 @@ public final class MainActivity extends Activity {
             recipe.put("color_space", "sRGB");
             recipe.put("bits_per_channel", mode == 1 || mode == 2 ? 16 : 8);
             if (options.isJpeg()) recipe.put("jpeg_quality", options.jpegQuality);
+            if (hdr) {
+              recipe.put("hdr", hdrGainmapPresent);
+              recipe.put("gainmap_ratio_max", dimensions.optDouble("gainmap_ratio_max", 0));
+            }
             recipe.put("backend", "native-vulkan");
-            recipe.put("renderer_mode", renderer.backend());
-            recipe.put("fallback_reason", renderer.fallbackReason());
+            recipe.put("renderer_mode", backendAfter);
+            recipe.put("fallback_reason", fallbackReason);
             recipe.put("native_timings", dimensions.optJSONObject("timings"));
-            recipe.put("renderer_capabilities", new JSONObject(renderer.capabilities()));
+            recipe.put("renderer_capabilities", new JSONObject(rendererCapabilities));
             recipe.put("export", base + ext);
             recipe.put(
-                "output_sha256", outputHash == null ? sha256(cache) : awaitHash(outputHash));
+                "output_sha256",
+                outputSha256 != null
+                    ? outputSha256
+                    : (outputHash == null ? sha256(cache) : awaitHash(outputHash)));
             recipe.put("presentation_model", "scan-side borders and date");
-            File records = new File(getFilesDir(), "exports");
-            if (!records.exists() && !records.mkdirs()) throw new IOException("无法保存导出记录");
-            byte[] record = recipe.toString(2).getBytes(StandardCharsets.UTF_8);
-            try (FileOutputStream out = new FileOutputStream(new File(records, base + ".json"))) {
-              out.write(record);
-              out.getFD().sync();
-            }
-            try (FileOutputStream out =
-                new FileOutputStream(new File(getFilesDir(), "last_export.json"))) {
-              out.write(record);
-              out.getFD().sync();
+            try {
+              File records = new File(getFilesDir(), "exports");
+              if (!records.exists() && !records.mkdirs()) throw new IOException("无法保存导出记录");
+              byte[] record = recipe.toString(2).getBytes(StandardCharsets.UTF_8);
+              LibraryRepository.writeFileAtomic(
+                  new File(records, base + ".json"),
+                  out -> {
+                    out.write(record);
+                    return true;
+                  });
+              LibraryRepository.writeFileAtomic(
+                  new File(getFilesDir(), "last_export.json"),
+                  out -> {
+                    out.write(record);
+                    return true;
+                  });
+              pruneExportRecords(records, 200);
+            } catch (Exception recordError) {
+              android.util.Log.w("SpektraLensAndroid", "Save export record failed", recordError);
             }
             trace.finish(null);
             android.util.Log.i("SpektraLensAndroid", "Export complete: " + recipe);
             String label = dimensions.getInt("width") + " × " + dimensions.getInt("height");
             File sharedFile = cache;
-            String fileSize = android.text.format.Formatter.formatShortFileSize(this, cache.length());
-            // MediaStore already owns the copied photo; delete the large cache staging file.
-            if (mode != 3 && cache != null) cache.delete();
+            String fileSize = android.text.format.Formatter.formatShortFileSize(this, outputBytes);
+            final boolean hdrSavedWithGainmap = !hdr || hdrGainmapPresent;
+            // MediaStore already owns the photo; delete any staging cache file.
+            if (mode != 3 && cache != null) deleteTempFile(cache);
             ui(
                 () -> {
                   if (sheet != null) sheet.finishExport();
@@ -10454,8 +10921,20 @@ public final class MainActivity extends Activity {
                     share.putExtra(Intent.EXTRA_STREAM, shared);
                     share.setClipData(ClipData.newRawUri("照片", shared));
                     share.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                    startActivity(Intent.createChooser(share, "分享显影照片"));
-                  } else
+                    try {
+                      startActivity(Intent.createChooser(share, "分享显影照片"));
+                    } catch (ActivityNotFoundException noShareApp) {
+                      showNotice("未找到可分享的应用", true);
+                    }
+                  } else {
+                    String formatLabel =
+                        hdr ? (hdrSavedWithGainmap ? "HDR JPEG" : "JPEG") : format.toUpperCase(Locale.US);
+                    String extraNote =
+                        mode == 2
+                            ? "TIFF 为 16 位文件；部分相册不显示其缩略图，可从文件管理器打开。\n\n"
+                            : (!hdrSavedWithGainmap
+                                ? "注意：当前系统未写入 HDR 增益层，已按标准 sRGB JPEG 保存。\n\n"
+                                : "");
                     new Haptics.DialogBuilder(this)
                         .setTitle("已保存到相册")
                         .setMessage(
@@ -10464,20 +10943,30 @@ public final class MainActivity extends Activity {
                                 + "\n"
                                 + label
                                 + " · sRGB · "
-                                + format.toUpperCase(Locale.US)
+                                + formatLabel
                                 + " · "
                                 + fileSize
                                 + "\n\n"
-                                + (mode == 2 ? "TIFF 为 16 位文件；部分相册不显示其缩略图，可从文件管理器打开。\n\n" : "")
+                                + extraNote
                                 + "包含本次调色、片边与日期。导出配方已保存在本机编辑记录中。")
                         .setNegativeButton("回到首页", (dialog, which) -> showHome(true))
                         .setPositiveButton(
                             "再编辑一张", (dialog, which) -> importPhoto(exportedSettings))
                         .show();
+                  }
                 });
           } catch (ExportMemoryException memoryError) {
-            trace.put("backend_after", renderer.backend());
+            SpectralRenderer errRenderer = renderer;
+            if (errRenderer != null) trace.put("backend_after", errRenderer.backend());
             trace.finish(memoryError);
+            if (uri != null) {
+              try {
+                getContentResolver().delete(uri, null, null);
+              } catch (Exception ignoredCleanup) {
+              }
+            }
+            if (hdrUltra != null && hdrUltra != cache) deleteTempFile(hdrUltra);
+            deleteTempFile(cache);
             ui(
                 () -> {
                   if (sheet != null) sheet.failExport();
@@ -10486,11 +10975,20 @@ public final class MainActivity extends Activity {
                   promptReducedExport(memoryError, options);
                 });
           } catch (Throwable ex) {
-            trace.put("backend_after", renderer.backend());
-            trace.put("fallback_reason", renderer.fallbackReason());
+            SpectralRenderer errRenderer = renderer;
+            if (errRenderer != null) {
+              trace.put("backend_after", errRenderer.backend());
+              trace.put("fallback_reason", errRenderer.fallbackReason());
+            }
             trace.finish(ex);
-            if (uri != null) getContentResolver().delete(uri, null, null);
-            if (cache != null) cache.delete();
+            if (uri != null) {
+              try {
+                getContentResolver().delete(uri, null, null);
+              } catch (Exception ignoredCleanup) {
+              }
+            }
+            if (hdrUltra != null && hdrUltra != cache) deleteTempFile(hdrUltra);
+            deleteTempFile(cache);
             ui(
                 () -> {
                   if (sheet != null) sheet.failExport();
@@ -10498,8 +10996,12 @@ public final class MainActivity extends Activity {
                 });
             report("导出未完成", ex);
           } finally {
+            deleteTempFile(hdrSdr);
+            deleteTempFile(hdrGain);
+            deleteTempFile(hdrExif);
             try {
-              renderer.closeImage();
+              SpectralRenderer cleanupRenderer = renderer;
+              if (cleanupRenderer != null) cleanupRenderer.closeImage();
             } catch (RuntimeException ex) {
               android.util.Log.w("SpektraLensAndroid", "Renderer already closed", ex);
             }
@@ -10508,6 +11010,39 @@ public final class MainActivity extends Activity {
           }
         });
     return true;
+  }
+
+  private ExportMemoryException toHdrMemoryException(
+      int renderWidth, int renderHeight, int plannedWidth, int plannedHeight, OutOfMemoryError oom) {
+    android.app.ActivityManager.MemoryInfo mi = new android.app.ActivityManager.MemoryInfo();
+    ((android.app.ActivityManager) getSystemService(ACTIVITY_SERVICE)).getMemoryInfo(mi);
+    long need = ExportOptions.estimateBytesHdr(renderWidth, renderHeight, plannedWidth, plannedHeight);
+    ExportMemoryException ex =
+        new ExportMemoryException(
+            need,
+            mi.availMem,
+            ExportOptions.safeLongEdge(renderWidth, renderHeight, mi.availMem, need));
+    ex.initCause(oom);
+    return ex;
+  }
+
+  private static String toHex(byte[] bytes) {
+    StringBuilder sb = new StringBuilder(bytes.length * 2);
+    for (byte b : bytes) sb.append(String.format(Locale.US, "%02x", b & 255));
+    return sb.toString();
+  }
+
+  private static void pruneExportRecords(File recordsDir, int keepNewest) {
+    File[] files = recordsDir.listFiles((dir, name) -> name.endsWith(".json"));
+    if (files == null || files.length <= keepNewest) return;
+    Arrays.sort(files, Comparator.comparingLong(File::lastModified).reversed());
+    for (int i = keepNewest; i < files.length; i++) {
+      files[i].delete();
+    }
+  }
+
+  private static void deleteTempFile(File file) {
+    if (file != null && file.exists() && !file.delete()) file.deleteOnExit();
   }
 
   private void promptReducedExport(ExportMemoryException memory, ExportOptions options) {
@@ -10546,7 +11081,13 @@ public final class MainActivity extends Activity {
               if (exportSheet != null)
                 exportSheet.retryExport(options.mode == ExportOptions.SHARE_JPEG);
               boolean started =
-                  export(new ExportOptions(options.mode, options.jpegQuality, memory.safeEdge));
+                  export(
+                      new ExportOptions(
+                          options.mode,
+                          options.jpegQuality,
+                          memory.safeEdge,
+                          options.hdr,
+                          options.hdrContainer));
               if (!started && exportSheet != null) exportSheet.failExport();
             })
         .show();
@@ -10624,7 +11165,13 @@ public final class MainActivity extends Activity {
               () -> updates.checkInBackground(),
               this::onDiskCacheCleared,
               bootStateIo,
-              this::switchTheme);
+              this::switchTheme,
+              () -> !exporting && activeImport == null && !batchImportRunning,
+              () -> {
+                if (filmDiskCache != null) filmDiskCache.clear();
+                if (edgeDiskCache != null) edgeDiskCache.clear();
+                if (homeImages != null) homeImages.clearDiskCacheSync();
+              });
       settingsPage = page;
       homeTabHost.addView(page, new FrameLayout.LayoutParams(-1, -1));
     }
@@ -10645,7 +11192,11 @@ public final class MainActivity extends Activity {
     edgeThumbs.clear();
     edgeThumbPrints.clear();
     edgeFailed.clear();
-    if (homeImages != null) homeImages.clearMemoryCache();
+    if (filmDiskCache != null) filmDiskCache.clear();
+    if (edgeDiskCache != null) edgeDiskCache.clear();
+    if (homeImages != null) {
+      homeImages.clearMemoryCache();
+    }
   }
 
   /** Live in-place Darkroom Black / Studio Silver switch without restarting SpectralRenderer. */
@@ -10817,6 +11368,20 @@ public final class MainActivity extends Activity {
   public void onTrimMemory(int level) {
     super.onTrimMemory(level);
     clearImportedEditorPreview();
+    if (level >= TRIM_MEMORY_RUNNING_LOW) {
+      ++thumbGeneration;
+      for (ImageView view : thumbTargets.values()) view.setImageDrawable(null);
+      filmThumbs.clear();
+      clearCompareCache();
+      edgeBasePrint = "";
+      Bitmaps.release(edgeBaseBitmap);
+      edgeBaseBitmap = null;
+      edgeThumbs.clear();
+      edgeThumbPrints.clear();
+      if (homeImages != null) homeImages.clearMemoryCache();
+      if (editorStrip != null) editorStrip.trimMemory();
+      if (lightTablePage != null) lightTablePage.trimMemory();
+    }
   }
 
   @Override

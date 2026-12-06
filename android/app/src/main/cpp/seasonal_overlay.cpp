@@ -7,13 +7,16 @@
 #include "stb_image.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -111,6 +114,34 @@ OverlayCache &overlay_cache() {
     return cache;
 }
 
+struct Gamma22Luts {
+    static constexpr int kSize = 4096;
+    std::array<float, kSize + 1> srgb_to_lin{};
+    std::array<float, kSize + 1> lin_to_srgb{};
+
+    Gamma22Luts() {
+        for (int i = 0; i <= kSize; ++i) {
+            const float x = float(i) / float(kSize);
+            srgb_to_lin[i] = std::pow(x, 2.2f);
+            lin_to_srgb[i] = std::pow(x, 1.f / 2.2f);
+        }
+    }
+
+    static float sample(const std::array<float, kSize + 1> &table, float t) {
+        if (t <= 0.f) return 0.f;
+        if (t >= 1.f) return 1.f;
+        const float pos = t * float(kSize);
+        const int idx = std::min(int(pos), kSize - 1);
+        const float frac = pos - float(idx);
+        return table[idx] + (table[idx + 1] - table[idx]) * frac;
+    }
+};
+
+const Gamma22Luts &gamma22_luts() {
+    static const Gamma22Luts luts;
+    return luts;
+}
+
 template <typename Fn>
 void run_rows(uint32_t rows, uint32_t width, Fn fn) {
     const unsigned cores = std::thread::hardware_concurrency();
@@ -119,17 +150,36 @@ void run_rows(uint32_t rows, uint32_t width, Fn fn) {
         for (uint32_t y = 0; y < rows; ++y) fn(y);
         return;
     }
-    const uint32_t thread_count = std::min(workers, rows);
+    const uint32_t count = std::min(workers, rows);
+    std::atomic<uint32_t> next{0};
+    std::exception_ptr first_error;
+    std::mutex error_mu;
+    auto work = [&] {
+        constexpr uint32_t kChunk = 16;
+        try {
+            for (;;) {
+                const uint32_t y0 = next.fetch_add(kChunk, std::memory_order_relaxed);
+                if (y0 >= rows) return;
+                const uint32_t y1 = std::min(rows, y0 + kChunk);
+                for (uint32_t y = y0; y < y1; ++y) fn(y);
+            }
+        } catch (...) {
+            std::lock_guard<std::mutex> lock(error_mu);
+            if (!first_error) first_error = std::current_exception();
+        }
+    };
     std::vector<std::thread> pool;
-    pool.reserve(thread_count);
-    for (uint32_t t = 0; t < thread_count; ++t) {
-        const uint32_t begin = uint32_t((uint64_t(rows) * t) / thread_count);
-        const uint32_t end = uint32_t((uint64_t(rows) * (t + 1)) / thread_count);
-        pool.emplace_back([begin, end, &fn]() {
-            for (uint32_t y = begin; y < end; ++y) fn(y);
-        });
+    pool.reserve(count - 1);
+    for (uint32_t i = 1; i < count; ++i) {
+        try {
+            pool.emplace_back(work);
+        } catch (const std::system_error &) {
+            break;
+        }
     }
+    work();
     for (auto &th : pool) th.join();
+    if (first_error) std::rethrow_exception(first_error);
 }
 
 } // namespace
@@ -156,6 +206,7 @@ void SeasonalOverlay::apply(Image16 &image, uint32_t left, uint32_t top, uint32_
     if (!baked || baked->width <= 0 || baked->height <= 0 || baked->rgb.empty()) return;
 
     const auto &lut = inverse_compand_lut();
+    const auto &gamma_luts = gamma22_luts();
     const int bw = baked->width;
     const int bh = baked->height;
     const uint8_t *src_rgb = baked->rgb.data();
@@ -171,7 +222,6 @@ void SeasonalOverlay::apply(Image16 &image, uint32_t left, uint32_t top, uint32_
     const float spill_strength = spec->spill_strength;
     constexpr float kKappa = 0.84f;
     constexpr float kInv65535 = 1.f / 65535.f;
-    constexpr float kInv22 = 1.f / 2.2f;
 
     run_rows(height, width, [&](uint32_t row) {
         const float v = (float(row) + 0.5f - oy) * inv_map_h;
@@ -226,7 +276,7 @@ void SeasonalOverlay::apply(Image16 &image, uint32_t left, uint32_t top, uint32_
             float et[3];
             for (int c = 0; c < 3; ++c) {
                 const float s = std::clamp(float(px[c]) * kInv65535, 0.f, 1.f);
-                const float l = std::pow(s, 2.2f);
+                const float l = Gamma22Luts::sample(gamma_luts.srgb_to_lin, s);
                 ls[c] = l;
                 const float es = l / (1.f - kKappa * std::min(l, 0.905f));
                 et[c] = es + em[c];
@@ -259,7 +309,7 @@ void SeasonalOverlay::apply(Image16 &image, uint32_t left, uint32_t top, uint32_
 
             for (int c = 0; c < 3; ++c) {
                 const float lo = std::clamp(et[c] / (1.f + kKappa * et[c]), 0.f, 1.f);
-                const float out_srgb = std::pow(lo, kInv22);
+                const float out_srgb = Gamma22Luts::sample(gamma_luts.lin_to_srgb, lo);
                 px[c] = uint16_t(std::lround(std::clamp(out_srgb, 0.f, 1.f) * 65535.f));
             }
         }

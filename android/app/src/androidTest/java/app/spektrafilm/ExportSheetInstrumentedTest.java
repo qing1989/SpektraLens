@@ -33,6 +33,10 @@ public final class ExportSheetInstrumentedTest
   }
 
   private void open() {
+    open(false);
+  }
+
+  private void open(boolean hdrEnabled) {
     MainActivity activity = getActivity();
     main(
         () -> {
@@ -40,7 +44,7 @@ public final class ExportSheetInstrumentedTest
           preview.eraseColor(0xff7990aa);
           sheet =
               new ExportSheet(
-                  activity, "6000 × 4000", 6000, 4000, preview,
+                  activity, "6000 × 4000", 6000, 4000, preview, true, true, hdrEnabled, false,
                   options -> {
                     selected.set(options);
                     submissions.incrementAndGet();
@@ -158,5 +162,16 @@ public final class ExportSheetInstrumentedTest
       int space = button.getWidth() - button.getPaddingLeft() - button.getPaddingRight();
       assertTrue(tag, space + 1 >= button.getPaint().measureText(button.getText().toString()));
     }
+  }
+
+  public void testHdrSwitchLockedDuringExportAndRestoredOnFailure() {
+    open(true);
+    assertTrue(view("export.hdr.switch").isEnabled());
+    main(() -> view("export.save").performClick());
+    assertFalse("HDR switch must be disabled while exporting", view("export.hdr.switch").isEnabled());
+    assertEquals("HDR · JPEG · 推荐", ((TextView) view("export.progress.meta")).getText().toString());
+    main(sheet::failExport);
+    assertTrue("HDR switch must re-enable after export failure", view("export.hdr.switch").isEnabled());
+    main(sheet::dismiss);
   }
 }

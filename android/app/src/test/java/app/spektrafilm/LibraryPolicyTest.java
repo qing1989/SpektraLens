@@ -3,8 +3,10 @@
 package app.spektrafilm;
 
 public final class LibraryPolicyTest {
-  public static void main(String[] args) {
+  public static void main(String[] args) throws Exception {
     EditClipboardPolicyTest.main(args);
     PhotoFormatPolicyTest.main(args);
+    CanonicalJsonAndLibraryRepositoryTest.main(args);
+    TiffDecoderTest.main(args);
   }
 }

@@ -158,6 +158,10 @@ final class UpdateController {
 
   private void download(UpdateManifest manifest) {
     if (busy || closed) return;
+    if (!hasActiveNetwork()) {
+      message("无网络连接", "当前未连接网络，请联网后再试。");
+      return;
+    }
     if (wifiOnly() && !onWifi()) {
       showDialog(
           new Haptics.DialogBuilder(activity)
@@ -272,12 +276,21 @@ final class UpdateController {
   }
 
   void resume() {
+    if (busy || closed) return;
     String hash = pending().getString("sha256", null);
     if (hash == null) return;
     String name = pending().getString("file", "");
+    if (!name.matches("[0-9a-f-]{36}\\.apk")) {
+      pending().edit().clear().apply();
+      return;
+    }
+    File pendingFile = new File(activity.getCacheDir(), "updates/" + name);
+    if (!pendingFile.isFile()) {
+      pending().edit().clear().apply();
+      return;
+    }
     pending().edit().clear().apply();
-    if (!name.matches("[0-9a-f-]{36}\\.apk")) return;
-    updateFile = new File(activity.getCacheDir(), "updates/" + name);
+    updateFile = pendingFile;
     if (activity.getPackageManager().canRequestPackageInstalls()) { install(hash); return; }
     // Retry reuses the verified package instead of asking for another 22 MB download;
     // declining removes it so no unreferenced APK is left behind in the cache.
@@ -300,6 +313,15 @@ final class UpdateController {
       int id = -1;
       try {
         if (!UpdateManifest.verify(apk(), hash)) throw new IOException("SHA-256 mismatch before install");
+        PackageManager packages = activity.getPackageManager();
+        PackageInfo candidate =
+            Build.VERSION.SDK_INT >= 33
+                ? packages.getPackageArchiveInfo(
+                    apk().getAbsolutePath(), PackageManager.PackageInfoFlags.of(0))
+                : packages.getPackageArchiveInfo(apk().getAbsolutePath(), 0);
+        if (candidate == null || !activity.getPackageName().equals(candidate.packageName)) {
+          throw new IOException("Unexpected package name in update APK");
+        }
         PackageInstaller.SessionParams params = new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL);
         params.setAppPackageName(activity.getPackageName());
         params.setSize(apk().length());
@@ -314,18 +336,9 @@ final class UpdateController {
             }
             session.fsync(out);
           }
-          Intent callback = new Intent(activity, UpdateInstallActivity.class);
-          PackageManager packages = activity.getPackageManager();
-          PackageInfo candidate =
-              Build.VERSION.SDK_INT >= 33
-                  ? packages.getPackageArchiveInfo(
-                      apk().getAbsolutePath(), PackageManager.PackageInfoFlags.of(0))
-                  : packages.getPackageArchiveInfo(apk().getAbsolutePath(), 0);
-          if (candidate != null) {
-            callback
-                .putExtra(EXTRA_STARTING_VERSION_CODE, code)
-                .putExtra(EXTRA_TARGET_VERSION_CODE, candidate.getLongVersionCode());
-          }
+          Intent callback = new Intent(activity, UpdateInstallActivity.class)
+              .putExtra(EXTRA_STARTING_VERSION_CODE, code)
+              .putExtra(EXTRA_TARGET_VERSION_CODE, candidate.getLongVersionCode());
           int flags = PendingIntent.FLAG_UPDATE_CURRENT;
           if (Build.VERSION.SDK_INT >= 31) flags |= PendingIntent.FLAG_MUTABLE;
           android.os.Bundle callbackOptions = null;
@@ -354,10 +367,16 @@ final class UpdateController {
         .getBoolean("wifi_only_updates", true);
   }
 
+  private boolean hasActiveNetwork() {
+    ConnectivityManager manager =
+        (ConnectivityManager) activity.getSystemService(Context.CONNECTIVITY_SERVICE);
+    return manager != null && manager.getActiveNetwork() != null;
+  }
+
   private boolean onWifi() {
     ConnectivityManager manager =
         (ConnectivityManager) activity.getSystemService(Context.CONNECTIVITY_SERVICE);
-    if (manager == null) return false;
+    if (manager == null || manager.getActiveNetwork() == null) return false;
     // "Only on Wi-Fi" exists to avoid mobile data. Treat any non-metered network as
     // allowed so Wi-Fi behind a VPN or a wired network is not blocked by mistake.
     return !manager.isActiveNetworkMetered();

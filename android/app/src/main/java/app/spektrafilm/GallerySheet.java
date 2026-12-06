@@ -46,6 +46,7 @@ final class GallerySheet extends Dialog {
   private GalleryPaging paging;
   private boolean closed, loading, albumPanelOpen, fullScan, rawOnly;
   private String albumId = "", loadError = "";
+  private int publishedVisibleCount;
   private LinearLayout root;
   private FloatingSheetHost sheetHost;
   private GridView grid;
@@ -77,7 +78,7 @@ final class GallerySheet extends Dialog {
   private final BaseAdapter adapter =
       new BaseAdapter() {
         public int getCount() {
-          return visible.size();
+          return Math.min(publishedVisibleCount, visible.size());
         }
 
         public Object getItem(int position) {
@@ -320,6 +321,22 @@ final class GallerySheet extends Dialog {
     grid.setClipToPadding(false);
     grid.setSelector(new ColorDrawable(Color.TRANSPARENT));
     grid.setAdapter(adapter);
+    grid.setOnScrollListener(
+        new AbsListView.OnScrollListener() {
+          @Override
+          public void onScrollStateChanged(AbsListView view, int scrollState) {}
+
+          @Override
+          public void onScroll(
+              AbsListView view, int firstVisibleItem, int visibleItemCount, int totalItemCount) {
+            if (publishedVisibleCount < visible.size()
+                && (firstVisibleItem + visibleItemCount)
+                    >= publishedVisibleCount - Math.max(8, grid.getNumColumns() * 2)) {
+              publishedVisibleCount = visible.size();
+              adapter.notifyDataSetChanged();
+            }
+          }
+        });
     updateGridContentDescription(initialCols);
     grid.setOnItemClickListener(
         (parent, view, position, id) -> {
@@ -333,7 +350,7 @@ final class GallerySheet extends Dialog {
             } else selected.put(key, photo);
           }
           updateSelectionUi();
-          adapter.notifyDataSetChanged();
+          updateVisibleSelection();
         });
     photosPanel.addView(grid, new FrameLayout.LayoutParams(-1, -1));
     empty = column();
@@ -494,21 +511,62 @@ final class GallerySheet extends Dialog {
 
   private void acceptPage(CancellationSignal signal, GalleryPhotos.Page result) {
     if (closed || signal.isCanceled() || querySignal != signal || paging == null) return;
-    ArrayList<GalleryPhotos.Photo> merged = new ArrayList<>(phone);
     int added = 0;
+    boolean needsSort = false;
+    ArrayList<GalleryPhotos.Photo> freshlyAdded = null;
     for (GalleryPhotos.Photo photo : result.photos)
       if (seenKeys.add(photo.key())) {
-        merged.add(photo);
+        if (!needsSort && !phone.isEmpty()) {
+          GalleryPhotos.Photo tail = phone.get(phone.size() - 1);
+          if (GalleryPhotos.NEWEST_FIRST.compare(tail, photo) > 0) needsSort = true;
+        }
+        phone.add(photo);
+        if (freshlyAdded == null) freshlyAdded = new ArrayList<>();
+        freshlyAdded.add(photo);
         added++;
       }
-    merged.sort(GalleryPhotos.NEWEST_FIRST);
-    phone = merged;
+    if (needsSort) phone.sort(GalleryPhotos.NEWEST_FIRST);
+    boolean wasLoading = loading;
     loading = false;
-    if (added > 0 || phone.isEmpty()) filter(false);
     int next =
         result.complete
             ? GalleryPaging.DONE
             : paging.accept(result.rows, result.photos.size(), added);
+
+    boolean canIncremental =
+        !wasLoading
+            && !needsSort
+            && !visible.isEmpty()
+            && !albumPanelOpen
+            && empty.getChildCount() <= 2;
+    if (canIncremental) {
+      if (freshlyAdded != null) {
+        int prevVisible = visible.size();
+        for (GalleryPhotos.Photo p : freshlyAdded) {
+          if ((albumId.isEmpty() || albumId.equals(p.albumId)) && (!rawOnly || isRaw(p))) {
+            visible.add(p);
+          }
+        }
+        if (visible.size() > prevVisible) {
+          int lastPos = grid.getLastVisiblePosition();
+          boolean nearTail =
+              lastPos < 0 || lastPos >= prevVisible - Math.max(4, grid.getNumColumns() * 2);
+          if (nearTail
+              || next != GalleryPaging.MORE
+              || visible.size() - publishedVisibleCount >= 1600) {
+            publishedVisibleCount = visible.size();
+            adapter.notifyDataSetChanged();
+          }
+        }
+      }
+      if (next != GalleryPaging.MORE && publishedVisibleCount < visible.size()) {
+        publishedVisibleCount = visible.size();
+        adapter.notifyDataSetChanged();
+      }
+    } else if (added > 0 || phone.isEmpty() || wasLoading) {
+      filter(false);
+    }
+
     if (fullScan) return; // The whole library was read in one pass; nothing follows.
     if (next == GalleryPaging.MORE) loadPage();
     else if (next == GalleryPaging.FULL_SCAN) {
@@ -567,10 +625,25 @@ final class GallerySheet extends Dialog {
     else if (rawOnly)
       emptyText.setText(loadError.isEmpty() ? "这个相册还没有 RAW 照片" : loadError);
     else emptyText.setText(loadError.isEmpty() ? "这个相册还没有可用照片" : loadError);
+    publishedVisibleCount = visible.size();
     adapter.notifyDataSetChanged();
     if (albumPanelOpen) populateAlbumRows();
     updateSelectionUi();
     if (scrollToTop) grid.setSelection(0);
+  }
+
+  private void updateVisibleSelection() {
+    if (grid == null) return;
+    int first = grid.getFirstVisiblePosition();
+    int count = grid.getChildCount();
+    for (int i = 0; i < count; i++) {
+      int pos = first + i;
+      if (pos < 0 || pos >= visible.size()) continue;
+      View child = grid.getChildAt(i);
+      if (child instanceof Tile tile) {
+        tile.updateSelection(selectionOrder(visible.get(pos).key()));
+      }
+    }
   }
 
   private void updateSelectionUi() {
@@ -702,6 +775,7 @@ final class GallerySheet extends Dialog {
     if (name.endsWith(".heic")) return "HEIC";
     if (name.endsWith(".heif") || name.endsWith(".hif")) return "HEIF";
     if (name.endsWith(".png")) return "PNG";
+    if (name.endsWith(".tif") || name.endsWith(".tiff")) return "TIFF";
     if (name.endsWith(".webp")) return "WEBP";
     if (name.endsWith(".jpg") || name.endsWith(".jpeg")) return "JPG";
     return PhotoFormatPolicy.isRaw(photo.name, photo.mime) ? "RAW" : "";
@@ -712,6 +786,7 @@ final class GallerySheet extends Dialog {
     final TextView orderBadge, formatBadge;
     final View scrim;
     final RippleDrawable selectedForeground, unselectedForeground;
+    GalleryPhotos.Photo boundPhoto;
     boolean foregroundSelected;
     CancellationSignal signal;
     Future<?> future;
@@ -772,24 +847,13 @@ final class GallerySheet extends Dialog {
     }
 
     void bind(GalleryPhotos.Photo photo, int order) {
-      boolean isSelected = order > 0;
+      this.boundPhoto = photo;
       String key = photo.key();
       boolean same = key.equals(image.getTag());
-      setContentDescription(
-          (isSelected ? "已选择第 " + order + " 张，" : "")
-              + photo.name
-              + "，点击"
-              + (isSelected ? "取消选择" : "选择"));
-      scrim.setVisibility(isSelected ? View.VISIBLE : View.GONE);
-      orderBadge.setVisibility(isSelected ? View.VISIBLE : View.GONE);
-      if (isSelected) orderBadge.setText(String.valueOf(order));
       String fmt = formatBadgeText(photo);
       formatBadge.setVisibility(fmt.isEmpty() ? View.GONE : View.VISIBLE);
       if (!fmt.isEmpty()) formatBadge.setText(fmt);
-      if (isSelected != foregroundSelected) {
-        foregroundSelected = isSelected;
-        setForeground(isSelected ? selectedForeground : unselectedForeground);
-      }
+      updateSelection(order);
       if (same) {
         Bitmap hit = cache.get(key);
         if (hit != null) {
@@ -803,6 +867,24 @@ final class GallerySheet extends Dialog {
         image.setImageBitmap(null);
       }
       startLoad(photo, key);
+    }
+
+    void updateSelection(int order) {
+      boolean isSelected = order > 0;
+      if (boundPhoto != null) {
+        setContentDescription(
+            (isSelected ? "已选择第 " + order + " 张，" : "")
+                + boundPhoto.name
+                + "，点击"
+                + (isSelected ? "取消选择" : "选择"));
+      }
+      scrim.setVisibility(isSelected ? View.VISIBLE : View.GONE);
+      orderBadge.setVisibility(isSelected ? View.VISIBLE : View.GONE);
+      if (isSelected) orderBadge.setText(String.valueOf(order));
+      if (isSelected != foregroundSelected) {
+        foregroundSelected = isSelected;
+        setForeground(isSelected ? selectedForeground : unselectedForeground);
+      }
     }
 
     private void cancelLoad() {
@@ -840,7 +922,7 @@ final class GallerySheet extends Dialog {
                         activity
                             .getContentResolver()
                             .loadThumbnail(photo.uri, new Size(side, side), request);
-                  } else {
+                  } else if (photo.thumbnail != null && photo.thumbnail.isFile()) {
                     BitmapFactory.Options options = new BitmapFactory.Options();
                     options.inJustDecodeBounds = true;
                     BitmapFactory.decodeFile(photo.thumbnail.getAbsolutePath(), options);
@@ -848,6 +930,7 @@ final class GallerySheet extends Dialog {
                     while (Math.max(options.outWidth, options.outHeight) / options.inSampleSize
                         > 480) options.inSampleSize *= 2;
                     options.inJustDecodeBounds = false;
+                    options.inPreferredConfig = Bitmap.Config.RGB_565;
                     request.throwIfCanceled();
                     loaded = BitmapFactory.decodeFile(photo.thumbnail.getAbsolutePath(), options);
                   }
@@ -857,11 +940,17 @@ final class GallerySheet extends Dialog {
                 main.post(
                     () -> {
                       thumbnailSignals.remove(request);
-                      if (signal != request) return;
+                      if (signal != request) {
+                        Bitmaps.release(bitmap);
+                        return;
+                      }
                       signal = null;
                       future = null;
                       loading = false;
-                      if (closed || request.isCanceled() || bitmap == null) return;
+                      if (closed || request.isCanceled() || bitmap == null) {
+                        Bitmaps.release(bitmap);
+                        return;
+                      }
                       cache.put(key, bitmap);
                       if (key.equals(image.getTag())) image.setImageBitmap(bitmap);
                     });

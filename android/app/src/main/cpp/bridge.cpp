@@ -6,6 +6,8 @@
 #include "raw_adapter.hpp"
 #include "spektrafilm/spk_engine.h"
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <android/bitmap.h>
 #include <cmath>
@@ -15,9 +17,16 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <system_error>
+#include <thread>
 #include <vector>
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 namespace {
+constexpr double kHdrHeadroomStops = 1.4;
+const double kHdrRatioMax = std::pow(2.0, kHdrHeadroomStops);
 std::mutex g_resources_mutex;
 std::string g_resources;
 void remember_resources(const std::string &path) {
@@ -243,15 +252,44 @@ jobject bitmap(JNIEnv *e, const uint16_t *src, uint32_t w, uint32_t h, uint32_t 
         throw std::runtime_error("Cannot write preview");
     for (uint32_t y = 0; y < h; y++) {
         auto row = static_cast<uint8_t *>(pixels) + y * info.stride;
-        for (uint32_t x = 0; x < w; x++) {
-            const auto *rgba = src + (size_t(y) * stride + x) * 4;
-            const uint32_t alpha = has_alpha ? rgba[3] : 65535;
-            // Android's ARGB_8888 Canvas bitmaps store premultiplied colour.
-            for (int k = 0; k < 3; k++) {
-                const uint32_t premul = alpha == 65535 ? rgba[k] : (rgba[k] * alpha + 32767) / 65535;
-                row[x * 4 + k] = uint8_t((premul + 128) / 257);
+        uint32_t x = 0;
+        if (!has_alpha) {
+#if defined(__ARM_NEON) || defined(__aarch64__)
+            const uint16x8_t bias = vdupq_n_u16(128);
+            const uint8x8_t alpha255 = vdup_n_u8(255);
+            for (; x + 8 <= w; x += 8) {
+                const uint16x8x4_t px = vld4q_u16(src + (size_t(y) * stride + x) * 4);
+                auto conv = [&](uint16x8_t v) {
+                    const uint16x8_t t = vqaddq_u16(v, bias);
+                    return vshrn_n_u16(vsubq_u16(t, vshrq_n_u16(t, 8)), 8);
+                };
+                uint8x8x4_t dst;
+                dst.val[0] = conv(px.val[0]);
+                dst.val[1] = conv(px.val[1]);
+                dst.val[2] = conv(px.val[2]);
+                dst.val[3] = alpha255;
+                vst4_u8(row + x * 4, dst);
             }
-            row[x * 4 + 3] = uint8_t((alpha + 128) / 257);
+#endif
+            for (; x < w; x++) {
+                const auto *rgba = src + (size_t(y) * stride + x) * 4;
+                for (int k = 0; k < 3; k++) {
+                    const uint32_t t = uint32_t(rgba[k]) + 128u;
+                    row[x * 4 + k] = uint8_t((t - (t >> 8)) >> 8);
+                }
+                row[x * 4 + 3] = 255;
+            }
+        } else {
+            for (; x < w; x++) {
+                const auto *rgba = src + (size_t(y) * stride + x) * 4;
+                const uint32_t alpha = rgba[3];
+                // Android's ARGB_8888 Canvas bitmaps store premultiplied colour.
+                for (int k = 0; k < 3; k++) {
+                    const uint32_t premul = alpha == 65535 ? rgba[k] : (rgba[k] * alpha + 32767) / 65535;
+                    row[x * 4 + k] = uint8_t((premul + 128) / 257);
+                }
+                row[x * 4 + 3] = uint8_t((alpha + 128) / 257);
+            }
         }
     }
     AndroidBitmap_unlockPixels(e, out);
@@ -269,6 +307,17 @@ bool is_monochrome_params(const std::string &p, const spk::Json &edits) {
         if (pj.at("print_stock").as_string() == "ilford_multigrade_iv_rc") return true;
     }
     return false;
+}
+// Directly scanned positives have no paper EDR; monochrome has no colour EDR.
+// Both still get a highlight-only gain map from the edited SDR (see
+// apply_edits_hdr), so the exported file is usable HDR without pretending the
+// engine produced extra highlight detail.
+bool needs_synthetic_highlight(const std::string &p, const spk::Json &edits) {
+    if (is_monochrome_params(p, edits)) return true;
+    spk::Json pj;
+    std::string error;
+    return spk::Json::parse(p, pj, error) && pj.is_object() &&
+           pj.at("scan_film").as_bool();
 }
 mobile::Image16 render_edit(Context *c, const std::string &p, const spk::Json &edits, bool full,
                           spk::Json *timings = nullptr, bool transparent_frame = false,
@@ -318,6 +367,85 @@ mobile::Image16 render_edit(Context *c, const std::string &p, const spk::Json &e
         return out;
     } catch (...) {
         spk_result_free(&result);
+        throw;
+    }
+}
+inline float srgb_to_lin(float v) {
+    return v <= .04045f ? v / 12.92f : std::pow((v + .055f) / 1.055f, 2.4f);
+}
+
+// A cheap luminance-ratio sample of the print pair before editing. If this stays
+// at 1.0 while HDR is on, the engine's headroom did not reach the print, not
+// the Ultra HDR encoder.
+void put_pair_stats(const spk_result &sdr, const spk_result &hdr, spk::Json *timings) {
+    if (!timings || !sdr.rgba16 || !hdr.rgba16 || !sdr.width || !sdr.height) return;
+    constexpr float inv65535 = 1.f / 65535.f;
+    double maximum = 1.0, sum = 0.0;
+    size_t count = 0;
+    for (uint32_t y = 0; y < sdr.height; y += 8) {
+        const uint16_t *sr = sdr.rgba16 + size_t(y) * sdr.row_stride_px * 4;
+        const uint16_t *hr = hdr.rgba16 + size_t(y) * hdr.row_stride_px * 4;
+        for (uint32_t x = 0; x < sdr.width; x += 8) {
+            const uint16_t *sp = sr + size_t(x) * 4;
+            const uint16_t *hp = hr + size_t(x) * 4;
+            const float s_lin[3] = {
+                srgb_to_lin(sp[0] * inv65535),
+                srgb_to_lin(sp[1] * inv65535),
+                srgb_to_lin(sp[2] * inv65535),
+            };
+            const float s_y = s_lin[0] * .2126f + s_lin[1] * .7152f + s_lin[2] * .0722f;
+            if (s_y < .02f) continue;
+            const float h_y = (hp[0] * .2126f + hp[1] * .7152f + hp[2] * .0722f) * inv65535 * 4.f;
+            if (h_y <= s_y + .002f) continue;
+            const double ratio = std::clamp(double(h_y) / double(s_y), 1.0, kHdrRatioMax);
+            maximum = std::max(maximum, ratio);
+            sum += ratio;
+            ++count;
+        }
+    }
+    if (!count) return;
+    timings->set("pair_ratio_max", spk::Json(maximum));
+    timings->set("pair_ratio_mean", spk::Json(sum / double(count)));
+    timings->set("pair_ratio_samples", spk::Json(double(count)));
+}
+
+mobile::HdrExportResult render_edit_hdr(Context *c, const std::string &p, const spk::Json &edits,
+                                        spk::Json *timings) {
+    c->clear_preview();
+    set_params(c, p);
+    const bool monochrome = is_monochrome_params(p, edits);
+    const bool synthetic = needs_synthetic_highlight(p, edits);
+    const mobile::FoliageGateMap *gate = monochrome ? nullptr : &c->foliage_gate;
+    spk_result s{}, h{};
+    try {
+        auto start = Clock::now();
+        if (synthetic) {
+            check(c, spk_reprint(c->session, "full", &s));
+        } else {
+            check(c, spk_reprint_pair(c->session, "full", kHdrHeadroomStops, &s, &h));
+            if (h.rgba16 &&
+                (s.width != h.width || s.height != h.height || s.row_stride_px != h.row_stride_px))
+                throw std::runtime_error("HDR pair dimensions differ");
+        }
+        const uint16_t *hdr_ptr = (!synthetic && h.rgba16) ? h.rgba16 : nullptr;
+        if (timings) {
+            timings->set("spectral_ms", spk::Json(elapsed_ms(start)));
+            timings->set("reprint", spk::Json(s.reprint != 0));
+            timings->set("negative_cached", spk::Json(s.negative_was_cached != 0));
+            timings->set("pair_synthetic", spk::Json(synthetic || !hdr_ptr));
+            if (hdr_ptr) put_pair_stats(s, h, timings);
+        }
+        start = Clock::now();
+        auto out = mobile::apply_edits_hdr_gainmap(
+            s.rgba16, hdr_ptr, s.width, s.height, s.row_stride_px, edits,
+            kHdrRatioMax, false, gate, c->resources, synthetic);
+        if (timings) timings->set("edits_ms", spk::Json(elapsed_ms(start)));
+        spk_result_free(&s);
+        spk_result_free(&h);
+        return out;
+    } catch (...) {
+        spk_result_free(&s);
+        spk_result_free(&h);
         throw;
     }
 }
@@ -435,14 +563,69 @@ Java_app_spektrafilm_NativeEngine_open(JNIEnv *e, jclass, jlong p, jobject sourc
             info.format != ANDROID_BITMAP_FORMAT_RGBA_8888)
             throw std::runtime_error("Input must be RGBA8888 sRGB");
         std::vector<float> rgb(size_t(info.width) * info.height * 3);
+        static const auto kByteToFloat = [] {
+            std::array<float, 256> lut{};
+            for (int i = 0; i < 256; ++i) lut[i] = float(i) / 255.f;
+            return lut;
+        }();
         void *pixels = nullptr;
         if (AndroidBitmap_lockPixels(e, source, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS)
             throw std::runtime_error("Cannot read input");
-        for (uint32_t y = 0; y < info.height; y++) {
-            auto row = static_cast<uint8_t *>(pixels) + y * info.stride;
-            for (uint32_t x = 0; x < info.width; x++)
-                for (int k = 0; k < 3; k++)
-                    rgb[(size_t(y) * info.width + x) * 3 + k] = row[x * 4 + k] / 255.f;
+        auto convert_row = [&](uint32_t y) {
+            const auto *row = static_cast<const uint8_t *>(pixels) + size_t(y) * info.stride;
+            float *dst = &rgb[size_t(y) * info.width * 3];
+            uint32_t x = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+            const float32x4_t inv255_v = vdupq_n_f32(255.f);
+            for (; x + 8 <= info.width; x += 8) {
+                const uint8x8x4_t px = vld4_u8(row + x * 4);
+                const uint16x8_t r16 = vmovl_u8(px.val[0]);
+                const uint16x8_t g16 = vmovl_u8(px.val[1]);
+                const uint16x8_t b16 = vmovl_u8(px.val[2]);
+                float32x4x3_t lo;
+                lo.val[0] = vdivq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(r16))), inv255_v);
+                lo.val[1] = vdivq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(g16))), inv255_v);
+                lo.val[2] = vdivq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(b16))), inv255_v);
+                vst3q_f32(dst + x * 3, lo);
+                float32x4x3_t hi;
+                hi.val[0] = vdivq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(r16))), inv255_v);
+                hi.val[1] = vdivq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(g16))), inv255_v);
+                hi.val[2] = vdivq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(b16))), inv255_v);
+                vst3q_f32(dst + (x + 4) * 3, hi);
+            }
+#endif
+            for (; x < info.width; x++) {
+                dst[x * 3 + 0] = kByteToFloat[row[x * 4 + 0]];
+                dst[x * 3 + 1] = kByteToFloat[row[x * 4 + 1]];
+                dst[x * 3 + 2] = kByteToFloat[row[x * 4 + 2]];
+            }
+        };
+        const unsigned cores = std::thread::hardware_concurrency();
+        const uint32_t workers = std::min<uint32_t>(8, cores ? cores : 1);
+        if (uint64_t(info.width) * info.height >= 2000000ull && workers > 1 && info.height >= 64) {
+            std::atomic<uint32_t> next{0};
+            auto work = [&] {
+                constexpr uint32_t kChunk = 16;
+                for (;;) {
+                    const uint32_t y0 = next.fetch_add(kChunk, std::memory_order_relaxed);
+                    if (y0 >= info.height) return;
+                    const uint32_t y1 = std::min<uint32_t>(info.height, y0 + kChunk);
+                    for (uint32_t y = y0; y < y1; ++y) convert_row(y);
+                }
+            };
+            std::vector<std::thread> pool;
+            const uint32_t count = std::min<uint32_t>(workers, info.height);
+            for (uint32_t i = 1; i < count; ++i) {
+                try {
+                    pool.emplace_back(work);
+                } catch (const std::system_error &) {
+                    break;
+                }
+            }
+            work();
+            for (auto &th : pool) th.join();
+        } else {
+            for (uint32_t y = 0; y < info.height; y++) convert_row(y);
         }
         AndroidBitmap_unlockPixels(e, source);
         open_rgb(c, rgb.data(), info.width, info.height, utf(e, params), false);
@@ -527,6 +710,68 @@ Java_app_spektrafilm_NativeEngine_dimensions(JNIEnv *e, jclass, jint w, jint h, 
         return nullptr;
     }
 }
+namespace {
+std::string export_sdr_result(Context *c, const std::string &p_str, const spk::Json &j,
+                              const std::string &format_name, const std::string *path, int fd,
+                              spk::Json &timings) {
+    uint32_t out_w = 0, out_h = 0;
+    std::string sha_hex;
+    uint64_t out_bytes = 0;
+    const mobile::FoliageGateMap *gate =
+        is_monochrome_params(p_str, j) ? nullptr : &c->foliage_gate;
+    if (mobile::is_identity_edits(j, gate)) {
+        c->clear_preview();
+        auto start = Clock::now();
+        set_params(c, p_str);
+        timings.set("set_params_ms", spk::Json(elapsed_ms(start)));
+        spk_result rendered{};
+        struct ResultGuard {
+            spk_result *r;
+            ~ResultGuard() { spk_result_free(r); }
+        } guard{&rendered};
+        start = Clock::now();
+        check(c, spk_reprint(c->session, "full", &rendered));
+        timings.set("spectral_ms", spk::Json(elapsed_ms(start)));
+        timings.set("reprint", spk::Json(rendered.reprint != 0));
+        timings.set("negative_cached", spk::Json(rendered.negative_was_cached != 0));
+        timings.set("edits_ms", spk::Json(0.0));
+        start = Clock::now();
+        if (path) {
+            mobile::write_image_strided(rendered.rgba16, rendered.width, rendered.height,
+                                        rendered.row_stride_px, *path, format_name,
+                                        c->resources, j);
+        } else {
+            mobile::write_image_strided_fd(rendered.rgba16, rendered.width, rendered.height,
+                                           rendered.row_stride_px, fd, format_name,
+                                           c->resources, j, &sha_hex, &out_bytes);
+        }
+        timings.set("encode_write_ms", spk::Json(elapsed_ms(start)));
+        out_w = rendered.width;
+        out_h = rendered.height;
+    } else {
+        auto im = render_edit(c, p_str, j, true, &timings);
+        auto start = Clock::now();
+        if (path) {
+            mobile::write_image(im, *path, format_name, c->resources, j);
+        } else {
+            mobile::write_image_strided_fd(im.rgba.data(), im.width, im.height, im.width,
+                                           fd, format_name, c->resources, j,
+                                           &sha_hex, &out_bytes);
+        }
+        timings.set("encode_write_ms", spk::Json(elapsed_ms(start)));
+        out_w = im.width;
+        out_h = im.height;
+    }
+    auto result = mobile::output_dimensions(out_w, out_h, spk::Json::object());
+    if (!path) {
+        result.set("output_sha256", spk::Json(sha_hex));
+        result.set("output_bytes", spk::Json(double(out_bytes)));
+    }
+    result.set("timings", std::move(timings));
+    return result.dump();
+}
+}  // namespace
+
 extern "C" JNIEXPORT jstring JNICALL
 Java_app_spektrafilm_NativeEngine_exportImage(JNIEnv *e, jclass, jlong p, jstring params,
                                               jstring edits, jstring path, jstring format) {
@@ -534,13 +779,49 @@ Java_app_spektrafilm_NativeEngine_exportImage(JNIEnv *e, jclass, jlong p, jstrin
         auto c = ctx(p);
         auto j = json(utf(e, edits));
         auto timings = spk::Json::object();
-        auto im = render_edit(c, utf(e, params), j, true, &timings);
-        auto start = Clock::now();
-        mobile::write_image(im, utf(e, path), utf(e, format), c->resources, j);
-        timings.set("encode_write_ms", spk::Json(elapsed_ms(start)));
-        auto result = mobile::output_dimensions(im.width, im.height, spk::Json::object());
-        result.set("timings", std::move(timings));
-        return e->NewStringUTF(result.dump().c_str());
+        const std::string format_name = utf(e, format);
+        if (format_name == "hdr") {
+            auto hdr = render_edit_hdr(c, utf(e, params), j, &timings);
+            auto start = Clock::now();
+            const std::string target = utf(e, path);
+            const std::string sdr_path = target + ".sdr.rgb8";
+            const std::string gain_path = target + ".gainmap.gray8";
+            const std::string exif_path = target + ".exif.bin";
+            mobile::write_hdr_layers(hdr, sdr_path, gain_path, exif_path, j);
+            timings.set("encode_write_ms", spk::Json(elapsed_ms(start)));
+            auto result = spk::Json::object();
+            result.set("width", spk::Json(double(hdr.sdr.width)));
+            result.set("height", spk::Json(double(hdr.sdr.height)));
+            result.set("sdr_path", spk::Json(sdr_path));
+            result.set("gainmap_path", spk::Json(gain_path));
+            result.set("exif_path", spk::Json(exif_path));
+            result.set("gainmap_ratio_max", spk::Json(kHdrRatioMax));
+            result.set("gainmap_width", spk::Json(double(hdr.gain_width)));
+            result.set("gainmap_height", spk::Json(double(hdr.gain_height)));
+            result.set("timings", std::move(timings));
+            return e->NewStringUTF(result.dump().c_str());
+        }
+        const std::string p_str = utf(e, params);
+        const std::string target = utf(e, path);
+        return e->NewStringUTF(
+            export_sdr_result(c, p_str, j, format_name, &target, -1, timings).c_str());
+    } catch (const std::exception &ex) {
+        fail(e, ex.what());
+        return nullptr;
+    }
+}
+extern "C" JNIEXPORT jstring JNICALL
+Java_app_spektrafilm_NativeEngine_exportImageFd(JNIEnv *e, jclass, jlong p, jstring params,
+                                                jstring edits, jint fd, jstring format) {
+    try {
+        auto c = ctx(p);
+        auto j = json(utf(e, edits));
+        auto timings = spk::Json::object();
+        const std::string format_name = utf(e, format);
+        if (format_name == "hdr") throw std::runtime_error("FD export does not accept HDR format");
+        const std::string p_str = utf(e, params);
+        return e->NewStringUTF(
+            export_sdr_result(c, p_str, j, format_name, nullptr, int(fd), timings).c_str());
     } catch (const std::exception &ex) {
         fail(e, ex.what());
         return nullptr;

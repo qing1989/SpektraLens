@@ -97,6 +97,13 @@ public final class UpdateManifest {
               case 'n': c = '\n'; break; case 'r': c = '\r'; break; case 't': c = '\t'; break;
               case 'u':
                 if (pos + 4 > text.length()) throw new IllegalArgumentException("unicode");
+                for (int k = 0; k < 4; k++) {
+                  char hx = text.charAt(pos + k);
+                  boolean hex = (hx >= '0' && hx <= '9')
+                      || (hx >= 'a' && hx <= 'f')
+                      || (hx >= 'A' && hx <= 'F');
+                  if (!hex) throw new IllegalArgumentException("unicode");
+                }
                 c = (char) Integer.parseInt(text.substring(pos, pos + 4), 16); pos += 4; break;
               default: throw new IllegalArgumentException("escape");
             }

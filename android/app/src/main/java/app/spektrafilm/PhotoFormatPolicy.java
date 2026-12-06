@@ -10,11 +10,14 @@ final class PhotoFormatPolicy {
   private static final String RAW_EXT_GROUP =
       "dng|rw2|arw|cr2|cr3|nef|nrw|raf|orf|pef|srw|3fr|iiq|sr2|srf|raw|gpr|dcr|kdc|mrw|x3f|erf";
   private static final Pattern SUPPORTED_EXTENSION =
-      Pattern.compile(".*\\.(?:jpe?g|png|heic|heif|" + RAW_EXT_GROUP + ")$", Pattern.CASE_INSENSITIVE);
+      Pattern.compile(
+          ".*\\.(?:jpe?g|png|heic|heif|hif|tiff?|" + RAW_EXT_GROUP + ")$",
+          Pattern.CASE_INSENSITIVE);
   private static final Pattern RAW_EXTENSION =
       Pattern.compile(".*\\.(" + RAW_EXT_GROUP + ")$", Pattern.CASE_INSENSITIVE);
+  // Real non-empty alphabetic extensions (excludes pure numeric segments like trip.2026).
   private static final Pattern ANY_EXTENSION =
-      Pattern.compile(".*\\.[a-z0-9]{2,6}$", Pattern.CASE_INSENSITIVE);
+      Pattern.compile(".*\\.(?=[a-z0-9]{2,6}$)(?=.*[a-z])[a-z0-9]+$", Pattern.CASE_INSENSITIVE);
 
   private PhotoFormatPolicy() {}
 
@@ -25,6 +28,7 @@ final class PhotoFormatPolicy {
     String normalizedMime = mime == null ? "" : mime.toLowerCase(Locale.ROOT);
     if (normalizedMime.equals("image/jpeg")
         || normalizedMime.equals("image/png")
+        || normalizedMime.equals("image/tiff")
         || normalizedMime.equals("image/heic")
         || normalizedMime.equals("image/heif")
         || isRawMime(normalizedMime)) return true;

@@ -15,6 +15,7 @@ public final class PhotoFormatPolicyTest {
         new String[] {
           "image/jpeg",
           "image/png",
+          "image/tiff",
           "image/heic",
           "image/heif",
           "image/x-adobe-dng",
@@ -35,6 +36,10 @@ public final class PhotoFormatPolicyTest {
           "photo.png",
           "photo.HEIC",
           "photo.heif",
+          "IMG_001.HIF",
+          "photo.hif",
+          "export.tif",
+          "export.TIFF",
           "photo.DNG",
           "P1151055.RW2",
           "DSC001.ARW",
@@ -56,6 +61,7 @@ public final class PhotoFormatPolicyTest {
     }
     check("RW2".equals(PhotoFormatPolicy.rawBadge("P1151055.RW2")), "RW2 badge");
     check(!PhotoFormatPolicy.isRaw("photo.JPG", "image/jpeg"), "JPG is not RAW");
+    check(!PhotoFormatPolicy.isRaw("export.tiff", "image/tiff"), "TIFF is not RAW");
     check(PhotoFormatPolicy.isRaw("photo", "image/x-panasonic-rw2"), "RAW MIME without extension");
     for (String mime : new String[] {"video/mp4", "image/gif", "image/webp", "image/avif"})
       check(!PhotoFormatPolicy.supported("photo", mime), "rejected MIME " + mime);
@@ -68,6 +74,12 @@ public final class PhotoFormatPolicyTest {
     check(
         !PhotoFormatPolicy.supported("document.pdf", "application/octet-stream"),
         "non-photo document rejected");
+    check(
+        PhotoFormatPolicy.supported("trip.2026", "image/jpeg"),
+        "numeric suffix must fall through to supported MIME");
+    check(
+        !PhotoFormatPolicy.supported("trip.2026", "application/octet-stream"),
+        "numeric suffix with generic MIME rejected");
     System.out.println("PhotoFormatPolicy: " + checks + " checks passed");
   }
 }

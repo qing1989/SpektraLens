@@ -49,6 +49,9 @@ public final class NativeEngine {
   public static native String exportImage(
       long engine, String params, String edits, String path, String format);
 
+  public static native String exportImageFd(
+      long engine, String params, String edits, int fd, String format);
+
   public static native void closeImage(long engine);
 
   public static native void destroy(long engine);

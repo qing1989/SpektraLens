@@ -79,6 +79,31 @@ final class HomePhotoImages implements AutoCloseable {
     memoryCache.evictAll();
   }
 
+  void clearDiskCache() {
+    try {
+      io.execute(this::wipeDiskCacheFiles);
+    } catch (RejectedExecutionException ignored) {
+    }
+  }
+
+  void clearDiskCacheSync() {
+    try {
+      io.submit(this::wipeDiskCacheFiles).get();
+    } catch (InterruptedException ex) {
+      Thread.currentThread().interrupt();
+    } catch (Exception ignored) {
+      wipeDiskCacheFiles();
+    }
+  }
+
+  private void wipeDiskCacheFiles() {
+    File[] files = cache.listFiles();
+    if (files == null) return;
+    for (File file : files) {
+      if (!file.getName().endsWith(".pending")) file.delete();
+    }
+  }
+
   /**
    * Returns a live, GC-managed bitmap already shown on Home or cached in memory for {@code frameId}
    * / {@code original} so editor entry transitions can display the incoming photo immediately
@@ -244,6 +269,7 @@ final class HomePhotoImages implements AutoCloseable {
 
   private static final class Request {
     final Item item;
+    final File developed;
     final int width, height;
     final long imageVersion;
     final String memoryKey;
@@ -254,6 +280,7 @@ final class HomePhotoImages implements AutoCloseable {
 
     Request(Item item, int width, int height, SpectralRenderer renderer, String memoryKey) {
       this.item = item;
+      this.developed = preferredLook(item.developed);
       this.imageVersion = item.imageVersion;
       this.width = width;
       this.height = height;
@@ -637,7 +664,7 @@ final class HomePhotoImages implements AutoCloseable {
     // 编辑过的底片优先显示显影后的样子：1024px 小图直接按视图尺寸居中裁切（面积平均降
     // 采样，和原片路径同一套几何），再进 JPEG 缓存，滚动回来即时显示。没有或读不出来，
     // 回落原片解码，行为与从前完全一致。
-    File developed = preferredLook(item.developed);
+    File developed = request.developed;
     if (developed != null && developed.isFile()) {
       String lookKey =
           "developed-"
@@ -694,36 +721,53 @@ final class HomePhotoImages implements AutoCloseable {
     }
     if (!request.current) return null;
     Bitmap image;
-    JSONObject raw =
-        original != null && !PhotoFormats.isRaster(original)
-            ? new JSONObject(NativeEngine.inspectRaw(original.getAbsolutePath()))
-            : null;
-    if (raw != null && raw.optBoolean("raw")) {
+    if (original != null && !PhotoFormats.isRaster(original)) {
       if (request.renderer == null) {
         request.waitingForRaw = true;
         return null;
       }
-      int w = Math.max(1, raw.getInt("width")), h = Math.max(1, raw.getInt("height"));
-      double coverScale = Math.max(request.width / (double) w, request.height / (double) h);
-      // The renderer also caches its latest RAW decode for editing. Keep that preview at 1024
-      // pixels or more when generating a small home card.
-      int edge = Math.max(1024, (int) Math.ceil(Math.min(3072, Math.max(w, h) * coverScale * 2)));
-      Future<Bitmap> future =
+      Future<Object> future =
           rawWorker.submit(
-              () ->
-                  request.current
-                      ? request.renderer.rawPreview(original.getAbsolutePath(), edge)
-                      : null);
-      Bitmap rawImage;
+              () -> {
+                if (!request.current) return null;
+                JSONObject raw =
+                    new JSONObject(request.renderer.inspectRaw(original.getAbsolutePath()));
+                if (!raw.optBoolean("raw")) return Boolean.FALSE;
+                int w = Math.max(1, raw.getInt("width"));
+                int h = Math.max(1, raw.getInt("height"));
+                double coverScale =
+                    Math.max(request.width / (double) w, request.height / (double) h);
+                // The renderer also caches its latest RAW decode for editing. Keep that preview at
+                // 1024 pixels or more when generating a small home card.
+                int edge =
+                    Math.max(
+                        1024, (int) Math.ceil(Math.min(3072, Math.max(w, h) * coverScale * 2)));
+                return request.current
+                    ? request.renderer.rawPreview(original.getAbsolutePath(), edge)
+                    : null;
+              });
+      Object rawResult;
       try {
-        rawImage = future.get();
+        rawResult = future.get();
       } catch (InterruptedException ex) {
         future.cancel(false);
         Thread.currentThread().interrupt();
         return null;
       }
-      if (rawImage == null) return null;
-      image = HomeImageDecoder.crop(rawImage, request.width, request.height);
+      if (rawResult == Boolean.FALSE) {
+        if (TiffDecoder.isTiffMagic(original)) {
+          RasterDecoder.Result decoded =
+              RasterDecoder.decode(original, Math.max(request.width, request.height) * 2);
+          image = HomeImageDecoder.crop(decoded.bitmap, request.width, request.height);
+        } else {
+          ImageDecoder.Source source = ImageDecoder.createSource(original);
+          image = HomeImageDecoder.decode(source, request.width, request.height);
+        }
+      } else if (rawResult instanceof Bitmap) {
+        image = HomeImageDecoder.crop((Bitmap) rawResult, request.width, request.height);
+      } else {
+        return null;
+      }
     } else {
       ImageDecoder.Source source =
           original == null

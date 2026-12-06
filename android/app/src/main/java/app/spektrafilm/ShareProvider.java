@@ -41,9 +41,22 @@ public final class ShareProvider extends ContentProvider {
       Uri uri, String[] projection, String selection, String[] selectionArgs, String sortOrder) {
     try {
       File f = file(uri);
-      MatrixCursor c =
-          new MatrixCursor(new String[] {OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE});
-      c.addRow(new Object[] {f.getName(), f.length()});
+      if (!f.isFile()) return null;
+      String[] columns =
+          projection != null && projection.length > 0
+              ? projection
+              : new String[] {OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE};
+      MatrixCursor c = new MatrixCursor(columns);
+      Object[] row = new Object[columns.length];
+      for (int i = 0; i < columns.length; i++) {
+        String col = columns[i];
+        if (OpenableColumns.DISPLAY_NAME.equals(col)) row[i] = f.getName();
+        else if (OpenableColumns.SIZE.equals(col)) row[i] = f.length();
+        else if ("_data".equals(col)) row[i] = null;
+        else if ("mime_type".equals(col)) row[i] = getType(uri);
+        else row[i] = null;
+      }
+      c.addRow(row);
       return c;
     } catch (FileNotFoundException ex) {
       return null;

@@ -1,0 +1,392 @@
+diff --git a/engine/include/spektrafilm/spk_engine.h b/engine/include/spektrafilm/spk_engine.h
+index 568896a..706c6ed 100644
+--- a/engine/include/spektrafilm/spk_engine.h
++++ b/engine/include/spektrafilm/spk_engine.h
+@@ -249,6 +249,13 @@ spk_status spk_overscan_geometry(spk_session* session, char** out_json);
+ /* Tiers are the three API-SPEC §6 names: "live", "preview", "full". */
+ spk_status spk_reprint(spk_session* session, const char* tier, spk_result* out);
+ spk_status spk_render(spk_session* session, const char* tier, spk_result* out);
++/* SDR + HDR pair from one negative: `sdr` is the shipping SDR print, `hdr` is
++ * the same print with `headroom_stops` of extended highlight range. The HDR
++ * layer is LINEAR extended sRGB scaled by 1/4 into the rgba16 carrier (the
++ * app multiplies by 4); `headroom_stops == 0` returns an HDR layer equal to
++ * the SDR print. Requires EDR-calibrated print profiles, like `spk_reprint`. */
++spk_status spk_reprint_pair(spk_session* session, const char* tier, double headroom_stops,
++                            spk_result* sdr, spk_result* hdr);
+ 
+ /* --- the baked print+scan LUTs ----------------------------------------
+  *
+diff --git a/engine/src/core/params.cpp b/engine/src/core/params.cpp
+index dc17089..79431d8 100644
+--- a/engine/src/core/params.cpp
++++ b/engine/src/core/params.cpp
+@@ -34,7 +34,8 @@ bool is_live(const char* name) {
+         std::strcmp(name, "strip_budget_bytes") == 0) return true;
+     return std::strcmp(name, "print_exposure") == 0 || std::strcmp(name, "m_filter_shift") == 0 ||
+            std::strcmp(name, "y_filter_shift") == 0 || std::strcmp(name, "preflash_exposure") == 0 ||
+-           std::strcmp(name, "filter_shift_scale") == 0;
++           std::strcmp(name, "filter_shift_scale") == 0 ||
++           std::strcmp(name, "output_headroom_stops") == 0;
+ }
+ 
+ const SchemaField kFields[] = {
+@@ -80,6 +81,9 @@ const SchemaField kFields[] = {
+     {"scanner_lens_blur",        "scanner.lens_blur",                     F, PRINT, true, 0.0, 20.0, false},
+     {"output_color_space",       "io.output_color_space",                 S, PRINT, false, 0, 0, false},
+     {"output_cctf_encoding",     "io.output_cctf_encoding",               B, PRINT, false, 0, 0, false},
++    // HDR print headroom. A print-layer value, so a reprint reuses the negative;
++    // 0 is the SDR print and must stay byte-identical.
++    {"output_headroom_stops",    "io.output_headroom_stops",              F, PRINT, true, 0.0, 2.0, true},
+     {"scan_film",                "io.scan_film",                          B, PRINT, false, 0, 0, false},
+     {"extended_dynamic_range",   "print_render.edr_enabled",              B, PRINT, false, 0, 0, false},
+     // RFC-020 §4's striped execution -- three fields, and the split is the
+@@ -229,6 +233,7 @@ const SchemaField* find_field(const std::string& name) {
+ // error here and a test failure there, never a silently ignored slider.
+ 
+ double* float_slot(Params& p, const std::string& path) {
++    if (path == "io.output_headroom_stops") return &p.io.output_headroom_stops;
+     if (path == "camera.exposure_compensation_ev") return &p.camera.exposure_compensation_ev;
+     if (path == "camera.film_format_mm") return &p.camera.film_format_mm;
+     if (path == "camera.lens_blur_um") return &p.camera.lens_blur_um;
+diff --git a/engine/src/core/params.hpp b/engine/src/core/params.hpp
+index b6d490b..de511ee 100644
+--- a/engine/src/core/params.hpp
++++ b/engine/src/core/params.hpp
+@@ -419,6 +419,9 @@ struct IOParams {
+     /// the frontend reads it rather than assuming it.
+     std::string output_color_space = "ProPhoto RGB";
+     bool output_cctf_encoding = true;
++    /// Stops of print headroom allocated above reference white for HDR output.
++    /// 0 keeps the SDR print byte-identical; print layer, live.
++    double output_headroom_stops = 0.0;
+     GamutCompressSpec input_gamut_compress = GamutCompressSpec::input_default();
+     GamutCompressSpec output_gamut_compress = GamutCompressSpec::output_default();
+     bool crop = false;
+diff --git a/engine/src/pipeline/engine.cpp b/engine/src/pipeline/engine.cpp
+index 37f5108..3029e98 100644
+--- a/engine/src/pipeline/engine.cpp
++++ b/engine/src/pipeline/engine.cpp
+@@ -1345,6 +1345,82 @@ spk_status spk_render(spk_session* session, const char* tier, spk_result* out) {
+     return render_tier(session, tier, /*use_reprint=*/false, out);
+ }
+ 
++spk_status spk_reprint_pair(spk_session* session, const char* tier_name, double headroom_stops,
++                            spk_result* sdr, spk_result* hdr) {
++    if (!session || !sdr || !hdr) { g_error = "session or result is null"; return SPK_ERR_INVALID_ARG; }
++    const Tier* tier = find_tier(tier_name);
++    if (!tier) {
++        g_error = std::string("unknown tier '") + (tier_name ? tier_name : "(null)") +
++                  "'; expected live, preview or full";
++        return SPK_ERR_INVALID_ARG;
++    }
++    std::lock_guard<std::mutex> guard(session->lock);
++    g_error.clear();
++    std::memset(sdr, 0, sizeof *sdr);
++    std::memset(hdr, 0, sizeof *hdr);
++
++    gpu::Gpu* gpu = session->engine->gpu;
++    const auto started = std::chrono::steady_clock::now();
++    session->progress = Progress{};
++    session->progress.progress_id = "p" + std::to_string(next_id());
++    session->progress.detailed = std::getenv("SPEKTRAFILM_NODE_TIMINGS") != nullptr;
++    gpu->begin_frame();
++    session->progress.memory_pressure_critical = gpu->take_critical_pressure();
++
++    std::string error;
++    Image negative, sdr_image, hdr_image;
++    const bool had_negative = session->tiers[tier->name].has_negative;
++    bool ok = true;
++    Image tier_source;
++    ok = tier_image(session, *tier, tier_source, error);
++    if (ok)
++        session->pipeline->set_source_long_edge(std::max(tier_source.h, tier_source.w),
++                                                std::max(session->source.h, session->source.w));
++    if (ok) ok = negative_for(session, *tier, &session->progress, negative, error);
++    if (ok) {
++        const spk_session::TierState& state = session->tiers[tier->name];
++        ok = session->pipeline->set_overscan_frame(state.overscan_frame_w, state.overscan_frame_h,
++                                                   error);
++    }
++    // Run the shared print stages once and fork only `print_output` for SDR vs
++    // HDR (linear extended sRGB, scaled by 1/4 to fit rgba16).
++    if (ok) {
++        ok = session->pipeline->run_print_pair(
++            negative, headroom_stops, sdr_image, hdr_image,
++            session->params.settings.striped, &session->progress, error);
++    }
++    negative = Image{};
++    if (ok) ok = materialise(session, sdr_image, sdr, error);
++    sdr_image = Image{};
++    if (ok && hdr_image.buf) {
++        ok = session->pipeline->scale(hdr_image, 0.25, error);
++        if (ok) ok = materialise(session, hdr_image, hdr, error);
++    }
++    hdr_image = Image{};
++    gpu->end_frame();
++
++    if (!ok) {
++        if (sdr->texture) spk_result_free(sdr);
++        if (hdr->texture) spk_result_free(hdr);
++        g_error = error;
++        return error == "render cancelled" ? SPK_ERR_CANCELLED : SPK_ERR_GPU;
++    }
++    const double elapsed = std::chrono::duration<double, std::milli>(
++        std::chrono::steady_clock::now() - started).count();
++    sdr->elapsed_ms = elapsed;
++    sdr->reprint = had_negative ? 1 : 0;
++    sdr->negative_was_cached = had_negative ? 1 : 0;
++    std::snprintf(sdr->progress_id, sizeof sdr->progress_id, "%s",
++                  session->progress.progress_id.c_str());
++    hdr->elapsed_ms = elapsed;
++    hdr->reprint = sdr->reprint;
++    hdr->negative_was_cached = sdr->negative_was_cached;
++    std::snprintf(hdr->progress_id, sizeof hdr->progress_id, "%s",
++                  session->progress.progress_id.c_str());
++    session->progress.done = true;
++    return SPK_OK;
++}
++
+ }  // extern "C"
+ 
+ // The LUT methods' helpers, outside the C block: they take and return C++
+diff --git a/engine/src/pipeline/pipeline.cpp b/engine/src/pipeline/pipeline.cpp
+index 9c7033f..94c4fde 100644
+--- a/engine/src/pipeline/pipeline.cpp
++++ b/engine/src/pipeline/pipeline.cpp
+@@ -393,6 +393,9 @@ bool Pipeline::build(const Params& params, std::string& error) {
+         baked_.edr_lut = gpu_->upload_persistent_f32(edr.target_log2_y.data(),
+                                                      edr.target_log2_y.size(), error);
+         if (!baked_.edr_params || !baked_.edr_lut) return false;
++        // HDR headroom: build the extended highlight table only when headroom > 0
++        // and EDR is active. At 0 stops the SDR path never reads it.
++        if (params_.io.output_headroom_stops > 0.0 && !ensure_headroom_lut(error)) return false;
+     }
+ 
+     // --- CAM16-UCS ---------------------------------------------------------
+@@ -507,6 +510,16 @@ bool Pipeline::matmul3(const Image& x, const gpu::BufferRef& m, Image& out, std:
+                           {x.c * 4u, 0u, 0u, x.c * 4u}, x, x.pixels(), error);
+ }
+ 
++bool Pipeline::scale(Image& image, double factor, std::string& error) {
++    const float values[9] = {float(factor), 0, 0, 0, float(factor), 0, 0, 0, float(factor)};
++    gpu::BufferRef matrix = gpu_->upload(values, sizeof values, error);
++    if (!matrix) return false;
++    Image out;
++    if (!matmul3(image, matrix, out, error)) return false;
++    image = out;
++    return true;
++}
++
+ bool Pipeline::spectral(const Image& cmy, const gpu::BufferRef& chd, const gpu::BufferRef& base,
+                         const gpu::BufferRef& ixs, const double gain[3], const double offset[3],
+                         bool log_out, size_t n_lambda, Image& out, std::string& error) {
+@@ -1765,11 +1778,15 @@ bool Pipeline::node_edr(const Image& in, Image& out, std::string& error) {
+     if (!params_.print_render.edr_enabled || params_.io.scan_film) { out = in; return true; }
+     Timer t(this, "scanning.edr");
+     if (!baked_.edr_params || !baked_.edr_lut) { error = "EDR calibration is not available"; return false; }
++    const gpu::BufferRef& lut =
++        params_.io.output_headroom_stops > 0.0 && baked_.edr_lut_headroom
++            ? baked_.edr_lut_headroom
++            : baked_.edr_lut;
+     if (!alloc_like(in, out, error)) return false;
+     const uint32_t n[1] = {uint32_t(in.pixels())};
+     return dispatch_plane("spk_edr",
+                           {gpu::Arg::buf(in.buf), gpu::Arg::buf(baked_.edr_params),
+-                           gpu::Arg::buf(baked_.edr_lut), gpu::Arg::inline_bytes(n, 1),
++                           gpu::Arg::buf(lut), gpu::Arg::inline_bytes(n, 1),
+                            gpu::Arg::buf(out.buf)},
+                           {in.c * 4u, 0u, 0u, 0u, in.c * 4u}, in, in.pixels(), error);
+ }
+@@ -2380,6 +2397,37 @@ bool Pipeline::run_film_striped(const Image& in, Image& out, Progress* progress,
+     return true;
+ }
+ 
++bool Pipeline::edr_active() const {
++    return params_.print_render.edr_enabled && !params_.io.scan_film && !di_active_ &&
++           params_.print.data.edr_tone_map.available();
++}
++
++bool Pipeline::ensure_headroom_lut(std::string& error) {
++    const double stops = params_.io.output_headroom_stops;
++    if (stops <= 0.0 || !edr_active()) return true;
++    if (baked_.edr_lut_headroom && baked_.edr_lut_headroom_stops == stops) return true;
++    const EdrToneMap& edr = params_.print.data.edr_tone_map;
++    if (!edr.available()) {
++        error = "print profile '" + params_.print.info.stock + "' has no calibrated EDR tone map";
++        return false;
++    }
++    std::vector<double> hdr(edr.target_log2_y.size());
++    const double lo = std::log2(std::max(edr.shoulder_y, 1e-6));
++    const double hi = edr.target_log2_y.back();
++    const double span = hi - lo;
++    for (size_t i = 0; i < hdr.size(); ++i) {
++        double w = span > 0.0 ? (edr.target_log2_y[i] - lo) / span : 0.0;
++        w = std::clamp(w, 0.0, 1.0);
++        w = w * w * (3.0 - 2.0 * w);
++        hdr[i] = edr.target_log2_y[i] + stops * w;
++    }
++    gpu::BufferRef uploaded = gpu_->upload_persistent_f32(hdr.data(), hdr.size(), error);
++    if (!uploaded) return false;
++    baked_.edr_lut_headroom = std::move(uploaded);
++    baked_.edr_lut_headroom_stops = stops;
++    return true;
++}
++
+ bool Pipeline::print_prefix(std::string& error) {
+     // The enlarger's cheap constants are re-derived on every print run,
+     // because `print_exposure` and the two filter shifts are live-mutable: the
+@@ -2392,6 +2439,9 @@ bool Pipeline::print_prefix(std::string& error) {
+     // draw it replaces, so the sequence is unchanged.
+     const GlareParams& glare = params_.print_render.glare;
+     print_seed_ = (glare.active && glare.percent * glare.amount > 0.0) ? fresh_seed() : 0u;
++    if (params_.io.output_headroom_stops > 0.0 && edr_active() && !ensure_headroom_lut(error)) {
++        return false;
++    }
+     return true;
+ }
+ 
+@@ -2453,6 +2503,103 @@ bool Pipeline::run_print_striped(const Image& cmy, Image& out, Progress* progres
+     return true;
+ }
+ 
++bool Pipeline::run_print_pair(const Image& cmy, double headroom_stops, Image& sdr_out,
++                              Image& hdr_out, bool striped, Progress* progress,
++                              std::string& error) {
++    if (!built_) { error = "pipeline was not built"; return false; }
++    if (pixel_size_um_ <= 0.0) {
++        error = "run_print_pair was called before any run_film, so the film's pixel pitch is unknown";
++        return false;
++    }
++    const double saved_stops = params_.io.output_headroom_stops;
++    const bool saved_cctf = params_.io.output_cctf_encoding;
++    struct Guard {
++        Pipeline* self;
++        double stops;
++        bool cctf;
++        ~Guard() {
++            self->params_.io.output_headroom_stops = stops;
++            self->params_.io.output_cctf_encoding = cctf;
++            self->release_contrast_mask();
++            self->progress_ = nullptr;
++        }
++    } guard{this, saved_stops, saved_cctf};
++
++    progress_ = progress;
++    const double clamped_stops = std::max(0.0, headroom_stops);
++    params_.io.output_headroom_stops = clamped_stops;
++    if (!print_prefix(error)) return false;
++    if (!prepare_contrast_mask(cmy, error)) return false;
++
++    Chain shared;
++    shared.cur = cmy;
++    Progress::StripRun report;
++    std::vector<StripSpan> plan;
++    if (striped) {
++        report.stage = "print";
++        plan = strip_plan(cmy.h);
++        if (!run_stages_striped(kPrintStages, kPrintStageCount - 1, shared, plan, report, error)) {
++            return false;
++        }
++    } else {
++        for (size_t i = 0; i + 1 < kPrintStageCount; ++i) {
++            Chain next;
++            if (!(this->*kPrintStages[i].run)(shared, next, error)) return false;
++            shared = next;
++        }
++    }
++    release_contrast_mask();
++
++    // Fork only the final output stage (`print_output`) so spectral print, glare,
++    // gamut compression and scanner finishing are identical and paid once.
++    Chain sdr_chain = shared;
++    params_.io.output_headroom_stops = 0.0;
++    params_.io.output_cctf_encoding = true;
++    if (striped) {
++        if (!run_stages_striped(&kPrintStages[kPrintStageCount - 1], 1, sdr_chain, plan, report,
++                                error)) {
++            return false;
++        }
++    } else {
++        Chain next;
++        if (!print_output(shared, next, error)) return false;
++        sdr_chain = next;
++    }
++
++    Chain hdr_chain;
++    if (di_active_) {
++        hdr_chain.cur = Image{};
++    } else if (!edr_active()) {
++        // Without calibrated paper EDR (`scan_film` or monochrome), `print_output`
++        // with linear output is a pure identity over `shared.cur`.
++        hdr_chain.cur = shared.cur;
++    } else {
++        params_.io.output_headroom_stops = clamped_stops;
++        params_.io.output_cctf_encoding = false;
++        if (striped) {
++            hdr_chain = shared;
++            Progress::StripRun hdr_report;
++            hdr_report.stage = "print_hdr";
++            hdr_report.plan = plan;
++            if (!run_stages_striped(&kPrintStages[kPrintStageCount - 1], 1, hdr_chain, plan,
++                                    hdr_report, error)) {
++                return false;
++            }
++        } else {
++            if (!print_output(shared, hdr_chain, error)) return false;
++        }
++    }
++    shared = Chain{};
++
++    sdr_out = std::move(sdr_chain.cur);
++    hdr_out = std::move(hdr_chain.cur);
++    if (progress_) {
++        if (striped) progress_->strips.push_back(std::move(report));
++        progress_->done = true;
++    }
++    return true;
++}
++
+ #undef SPK_NODE
+ 
+ }  // namespace spk
+diff --git a/engine/src/pipeline/pipeline.hpp b/engine/src/pipeline/pipeline.hpp
+index 74d3fd7..db0581d 100644
+--- a/engine/src/pipeline/pipeline.hpp
++++ b/engine/src/pipeline/pipeline.hpp
+@@ -375,6 +375,18 @@ public:
+     // exposed alike; empty (a standalone pipeline, `warm_up`) meters the
+     // input as the reference does.
+     void set_auto_exposure_ev(std::optional<double> ev) { injected_ev_ = ev; }
++
++    // HDR export: allocate `stops` of print headroom above reference white.
++    // 0 is the shipping SDR print and must stay byte-identical.
++    void set_output_headroom(double stops) { params_.io.output_headroom_stops = stops; }
++    void set_output_cctf(bool encode) { params_.io.output_cctf_encoding = encode; }
++    // Shared-prefix SDR + HDR print pass from one negative: runs the heavy
++    // print stages once, then forks only `print_output` for SDR vs HDR.
++    bool run_print_pair(const Image& cmy, double headroom_stops, Image& sdr_out, Image& hdr_out,
++                        bool striped, Progress* progress, std::string& error);
++    // Multiply a linear image in place (identity * factor); used to pack HDR
++    // headroom into the 0..1 rgba16 carrier at a known scale.
++    bool scale(Image& image, double factor, std::string& error);
+     // What the node applied in the last `run_film`; empty with the meter off.
+     std::optional<double> last_auto_exposure_ev() const { return last_ae_ev_; }
+ 
+@@ -598,6 +610,8 @@ private:
+     /// constants, which are host constants rather than pixels, and its segment
+     /// is dimension-preserving from end to end -- so the strips cut the
+     /// negative's own rows.
++    bool edr_active() const;
++    bool ensure_headroom_lut(std::string& error);
+     bool print_prefix(std::string& error);
+     bool print_segment(const Image& cmy, Image& out, std::string& error);
+ 
+@@ -780,6 +794,8 @@ private:
+         gpu::BufferRef output_matrix;
+         gpu::BufferRef edr_params;
+         gpu::BufferRef edr_lut;
++        gpu::BufferRef edr_lut_headroom;
++        double edr_lut_headroom_stops = 0.0;
+ 
+         gpu::BufferRef cam16_m2x, cam16_m2r, cam16_cmax, cam16_k;
+         size_t cam16_nl = 0, cam16_nh = 0;
