@@ -2513,9 +2513,6 @@ public final class MainActivity extends Activity {
     }
     Bitmaps.release(developed);
     developed = null;
-    if (compared != null && compared != source && compared != cachedCompareBitmap) {
-      Bitmaps.release(compared);
-    }
     compared = null;
     clearCompareCache();
     developedPhotoId = null;
@@ -6965,12 +6962,9 @@ public final class MainActivity extends Activity {
                       () -> {
                         if (ticket != revision) {
                           Bitmaps.release(image);
-                          if (before != input && before != cachedCompareBitmap) {
-                            Bitmaps.release(before);
-                          }
                           return;
                         }
-                        Bitmap old = developed, oldBefore = compared;
+                        Bitmap old = developed;
                         developed = image;
                         developedPhotoId = activeId;
                         developedRecipe = recipeForResult;
@@ -6978,13 +6972,6 @@ public final class MainActivity extends Activity {
                         photo.images(before, image);
                         setPreviewAnalysis(nextAnalysis);
                         if (old != image) Bitmaps.release(old);
-                        if (oldBefore != null
-                            && oldBefore != source
-                            && oldBefore != input
-                            && oldBefore != before
-                            && oldBefore != cachedCompareBitmap) {
-                          Bitmaps.release(oldBefore);
-                        }
                         setStatus(
                             String.format(
                                 Locale.CHINA,
@@ -7166,12 +7153,15 @@ public final class MainActivity extends Activity {
 
   /** Batch rendering needs metadata, not a second decoded source bitmap. */
   private JSONObject readPhotoMetadata(File file) throws IOException, JSONException {
+    JSONObject meta;
     if (!PhotoFormats.isRaster(file)) {
       SpectralRenderer currentRenderer = renderer;
       if (currentRenderer == null) throw new IOException("显影引擎尚未就绪");
-      return new JSONObject(currentRenderer.inspectRaw(file.getAbsolutePath()));
+      meta = new JSONObject(currentRenderer.inspectRaw(file.getAbsolutePath()));
+      if (meta.optBoolean("raw")) return meta;
+    } else {
+      meta = new JSONObject();
     }
-    JSONObject meta = new JSONObject();
     readRasterMetadata(file, meta);
     return meta;
   }
@@ -7246,9 +7236,6 @@ public final class MainActivity extends Activity {
     if (developed != null) {
       Bitmaps.release(developed);
       developed = null;
-    }
-    if (compared != null && compared != source && compared != cachedCompareBitmap) {
-      Bitmaps.release(compared);
     }
     compared = null;
     clearCompareCache();
@@ -10604,7 +10591,10 @@ public final class MainActivity extends Activity {
                     || msg.contains("ftruncate")
                     || msg.contains("lseek")
                     || msg.contains("Missing output FD")
-                    || msg.contains("Bad file descriptor")) {
+                    || msg.contains("Bad file descriptor")
+                    || msg.contains("invalid output file descriptor")
+                    || msg.contains("cannot duplicate output file descriptor")
+                    || msg.contains("cannot open output stream")) {
                   android.util.Log.w(
                       "SpektraLensAndroid",
                       "MediaStore FD not seekable; falling back to temp staging file",
@@ -10876,7 +10866,9 @@ public final class MainActivity extends Activity {
                 "output_sha256",
                 outputSha256 != null
                     ? outputSha256
-                    : (outputHash == null ? sha256(cache) : awaitHash(outputHash)));
+                    : (outputHash != null
+                        ? awaitHash(outputHash)
+                        : (cache != null ? sha256(cache) : "")));
             recipe.put("presentation_model", "scan-side borders and date");
             try {
               File records = new File(getFilesDir(), "exports");
@@ -11387,6 +11379,8 @@ public final class MainActivity extends Activity {
   @Override
   protected void onDestroy() {
     clearImportedEditorPreview();
+    compared = null;
+    clearCompareCache();
     setPreviewAnalysis(null);
     main.removeCallbacks(edgeRefreshRunnable);
     Bitmaps.release(edgeBaseBitmap);

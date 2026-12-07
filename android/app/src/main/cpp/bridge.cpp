@@ -575,7 +575,7 @@ Java_app_spektrafilm_NativeEngine_open(JNIEnv *e, jclass, jlong p, jobject sourc
             const auto *row = static_cast<const uint8_t *>(pixels) + size_t(y) * info.stride;
             float *dst = &rgb[size_t(y) * info.width * 3];
             uint32_t x = 0;
-#if defined(__ARM_NEON) || defined(__aarch64__)
+#if defined(__aarch64__)
             const float32x4_t inv255_v = vdupq_n_f32(255.f);
             for (; x + 8 <= info.width; x += 8) {
                 const uint8x8x4_t px = vld4_u8(row + x * 4);
