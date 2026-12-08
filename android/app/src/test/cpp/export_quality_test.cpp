@@ -1624,6 +1624,156 @@ void check_fast_codecs(const std::filesystem::path &directory, const std::string
         check(out.rgba[0] < plain_corner, "Corner vignette darkening did not apply");
     }
 
+
+    // 6. Contrast must preserve shadow/highlight detail (soft rolloff, not hard clip).
+    {
+        auto edits = spk::Json::object();
+        edits.set("grade_contrast", spk::Json(30.0));
+        std::vector<uint16_t> shadow(size_t(10) * 4);
+        for (uint32_t x = 0; x < 10; ++x) {
+            const float f = 0.02f + 0.07f * float(x) / 9.f;
+            const uint16_t q = uint16_t(std::lround(f * 65535.f));
+            shadow[size_t(x) * 4 + 0] = shadow[size_t(x) * 4 + 1] = shadow[size_t(x) * 4 + 2] = q;
+            shadow[size_t(x) * 4 + 3] = 65535;
+        }
+        const auto s_out = mobile::apply_edits(shadow.data(), 10, 1, 10, edits);
+        check(s_out.rgba[0] > 0, "Contrast flattened the deepest shadow to pure black");
+        for (uint32_t x = 1; x < 10; ++x)
+            check(s_out.rgba[size_t(x) * 4] > s_out.rgba[size_t(x - 1) * 4],
+                  "Contrast collapsed the shadow ramp (detail lost)");
+        std::vector<uint16_t> hi(size_t(10) * 4);
+        for (uint32_t x = 0; x < 10; ++x) {
+            const float f = 0.90f + 0.09f * float(x) / 9.f;
+            const uint16_t q = uint16_t(std::lround(f * 65535.f));
+            hi[size_t(x) * 4 + 0] = hi[size_t(x) * 4 + 1] = hi[size_t(x) * 4 + 2] = q;
+            hi[size_t(x) * 4 + 3] = 65535;
+        }
+        const auto h_out = mobile::apply_edits(hi.data(), 10, 1, 10, edits);
+        check(h_out.rgba[size_t(9) * 4] < 65535, "Contrast flattened the brightest highlight to pure white");
+        for (uint32_t x = 1; x < 10; ++x)
+            check(h_out.rgba[size_t(x) * 4] > h_out.rgba[size_t(x - 1) * 4],
+                  "Contrast collapsed the highlight ramp (detail lost)");
+        auto neutral = spk::Json::object();
+        neutral.set("grade_contrast", spk::Json(0.0));
+        check(mobile::apply_edits(shadow.data(), 10, 1, 10, neutral).rgba == shadow,
+              "Neutral contrast must be identity");
+    }
+    // 7. Positive exposure, white balance, saturation, zone luminance and vignette
+    // must roll into a shoulder instead of clipping a channel to the ceiling.
+    {
+        auto one = [](const char *key, double value) {
+            auto j = spk::Json::object();
+            j.set(key, spk::Json(value));
+            return j;
+        };
+        auto ramp = [](uint32_t n, float lo, float hi) {
+            std::vector<uint16_t> px(size_t(n) * 4);
+            for (uint32_t i = 0; i < n; ++i) {
+                float f = lo + (hi - lo) * (i / float(n - 1));
+                uint16_t q = uint16_t(std::lround(f * 65535.f));
+                px[size_t(i) * 4 + 0] = px[size_t(i) * 4 + 1] = px[size_t(i) * 4 + 2] = q;
+                px[size_t(i) * 4 + 3] = 65535;
+            }
+            return px;
+        };
+        auto levels = [](const std::vector<uint16_t> &rgba, uint32_t n) {
+            uint32_t count = 0;
+            uint16_t prev = 0;
+            for (uint32_t i = 0; i < n; ++i) {
+                uint16_t q = rgba[size_t(i) * 4];
+                if (i == 0 || q != prev) ++count;
+                prev = q;
+            }
+            return count;
+        };
+        auto highlights = ramp(16, .90f, .99f);
+        auto exp_out = mobile::apply_edits(highlights.data(), 16, 1, 16, one("grade_exposure", .5));
+        check(exp_out.rgba[15 * 4] < 65535, "Exposure +0.5 EV clipped the highlight ramp");
+        check(levels(exp_out.rgba, 16) >= 8, "Exposure +0.5 EV collapsed the highlight ramp");
+        auto wb_out =
+            mobile::apply_edits(highlights.data(), 16, 1, 16, one("grade_temperature", 30.0));
+        check(wb_out.rgba[15 * 4] < 65535, "Temperature +30 clipped the highlight ramp");
+        check(levels(wb_out.rgba, 16) >= 8, "Temperature +30 collapsed the highlight ramp");
+        std::vector<uint16_t> colour(32 * 4);
+        for (uint32_t i = 0; i < 32; ++i) {
+            float t = (i + 1) / 32.f;
+            colour[size_t(i) * 4 + 0] = uint16_t(std::lround(.60f * t * 65535.f));
+            colour[size_t(i) * 4 + 1] = uint16_t(std::lround(.30f * t * 65535.f));
+            colour[size_t(i) * 4 + 2] = uint16_t(std::lround(.15f * t * 65535.f));
+            colour[size_t(i) * 4 + 3] = 65535;
+        }
+        auto sat_out =
+            mobile::apply_edits(colour.data(), 32, 1, 32, one("grade_saturation", 50.0));
+        for (uint32_t i = 0; i < 32; ++i)
+            for (int k = 0; k < 3; ++k)
+                check(sat_out.rgba[size_t(i) * 4 + k] < 65535,
+                      "Saturation +50 clipped a colour channel");
+        auto bright = ramp(31, .70f, .95f);
+        auto bal_out = mobile::apply_edits(bright.data(), 31, 1, 31,
+                                           one("balance_master_luminance", 100.0));
+        for (uint32_t i = 0; i < 31; ++i)
+            check(bal_out.rgba[size_t(i) * 4] < 65535, "Zone luminance +100 clipped the ramp");
+        const uint32_t side = 101;
+        std::vector<uint16_t> field(size_t(side) * side * 4);
+        for (size_t i = 0; i < size_t(side) * side; ++i) {
+            field[i * 4 + 0] = field[i * 4 + 1] = field[i * 4 + 2] =
+                uint16_t(std::lround(.9f * 65535.f));
+            field[i * 4 + 3] = 65535;
+        }
+        auto vig_out =
+            mobile::apply_edits(field.data(), side, side, side, one("grade_vignette", 100.0));
+        check(vig_out.rgba[0] < 65535, "Positive vignette clipped the bright corner");
+        check(vig_out.rgba[0] > vig_out.rgba[(size_t(side / 2) * side + side / 2) * 4],
+              "Positive vignette did not brighten the corner");
+    }
+    // 8. Max contrast combined with positive gain must not leave a grey ceiling.
+    {
+        auto combo = [](double contrast, double exposure) {
+            auto j = spk::Json::object();
+            j.set("grade_contrast", spk::Json(contrast));
+            j.set("grade_exposure", spk::Json(exposure));
+            return j;
+        };
+        std::vector<uint16_t> hi(size_t(16) * 4);
+        for (uint32_t i = 0; i < 16; ++i) {
+            float f = .90f + .09f * (i / 15.f);
+            uint16_t q = uint16_t(std::lround(f * 65535.f));
+            hi[size_t(i) * 4 + 0] = hi[size_t(i) * 4 + 1] = hi[size_t(i) * 4 + 2] = q;
+            hi[size_t(i) * 4 + 3] = 65535;
+        }
+        auto run = [&](const spk::Json &edits) {
+            return mobile::apply_edits(hi.data(), 16, 1, 16, edits);
+        };
+        // +2 EV gains 1.88x and pushes 0.90-0.99 past 1.6, leaving only a few
+        // codes under the shoulder. A level count would fail a correct exposure,
+        // so those steps only require a white top and no reversal.
+        struct ExposureCase {
+            double ev;
+            bool keep_levels;
+        };
+        const ExposureCase cases[] = {{.5, true}, {1, true}, {2, false}, {5, false}};
+        for (const ExposureCase &c : cases) {
+            auto out = run(combo(50, c.ev));
+            check(out.rgba[15 * 4] > 64000,
+                  "Contrast +50 with positive EV left a grey highlight ceiling");
+            uint32_t levels = 0;
+            for (uint32_t i = 0; i < 16; ++i) {
+                if (i == 0 || out.rgba[size_t(i) * 4] != out.rgba[size_t(i - 1) * 4]) ++levels;
+                if (i)
+                    check(out.rgba[size_t(i) * 4] >= out.rgba[size_t(i - 1) * 4],
+                          "Contrast plus exposure reversed the highlight ramp");
+            }
+            // 8 is half the 16-step ramp. +0.5 and +1 EV keep all 16 today
+            // (163 and 52 codes) while the old clip kept one, so half the steps
+            // leaves 2x headroom for float/NEON rounding yet still fails a
+            // collapsed band.
+            if (c.keep_levels)
+                check(levels >= 8, "Contrast +50 up to +1 EV collapsed the highlight ramp");
+            std::vector<uint16_t> white(4, 65535);
+            auto white_out = mobile::apply_edits(white.data(), 1, 1, 1, combo(50, c.ev));
+            check(white_out.rgba[0] > 64000, "Pure white turned grey under contrast + exposure");
+        }
+    }
     std::cout << "Fast parallel codecs, identity predicate, strided output and Grade LUT checks passed\n";
 }
 
