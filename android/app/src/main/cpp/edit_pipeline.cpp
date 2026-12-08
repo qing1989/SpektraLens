@@ -611,10 +611,50 @@ struct Curve {
     }
 };
 
+// Film-like contrast that preserves detail: keeps the pivot and midtone slope but
+// tapers the push to zero at black and white, so shadows/highlights compress
+// instead of hard-clipping. Identity when mul == 1.
+float soft_contrast(float x, float mul, float pivot) {
+    if (x <= 0.f) return 0.f;
+    if (x >= 1.f) return x;
+    const float u = sat(x <= pivot ? .5f * x / pivot : .5f + .5f * (x - pivot) / (1 - pivot));
+    const float a = std::pow(u, mul), b = std::pow(1 - u, mul);
+    const float s = a / (a + b);
+    return s <= .5f ? 2 * s * pivot : pivot + (2 * s - 1) * (1 - pivot);
+}
+// Common-factor highlight shoulder. Used while a positive gain is active, so a
+// neutral grade keeps the film's native highlight placement byte for byte.
+float highlight_shoulder(float x, float knee) {
+    if (x <= knee) return x;
+    const float span = 1.f - knee;
+    const float over = x - knee;
+    return knee + span * over / (over + span);
+}
+void roll_highlights(float c[3], float knee) {
+    const float m = std::max({c[0], c[1], c[2]});
+    if (m <= knee) return;
+    const float scale = highlight_shoulder(m, knee) / m;
+    for (int k = 0; k < 3; k++) c[k] *= scale;
+}
+// Pull chroma toward luma until every channel fits in [0,1]. Hue is kept.
+void limit_chroma(float c[3]) {
+    const float mx = std::max({c[0], c[1], c[2]}), mn = std::min({c[0], c[1], c[2]});
+    if (mx <= 1.f && mn >= 0.f) return;
+    const float l = sat(luma(c));
+    float t = 1.f;
+    for (int k = 0; k < 3; k++) {
+        const float d = c[k] - l;
+        if (d > 1e-6f) t = std::min(t, (1.f - l) / d);
+        else if (d < -1e-6f) t = std::min(t, l / -d);
+    }
+    t = sat(t);
+    for (int k = 0; k < 3; k++) c[k] = sat(l + (c[k] - l) * t);
+}
 struct Grade {
     bool enabled = true, curves = false, hsl = false;
     bool has_contrast = false, has_brightness = false, has_sh = false, has_bw = false,
          has_balance = false, has_tone2 = false;
+    bool wb_lift = false, tone_lift = false;
     float wb[3], gain, contrast, brightness, shadows, highlights, black, white, saturation,
         vignette, midpoint;
     float wb_gain[3]{}, contrast_mul = 1.f, brightness_exp = 1.f, inv_bw_span = 1.f;
@@ -633,6 +673,7 @@ struct Grade {
         wb[2] = 1 - temp * .18f + tint * .06f;
         gain = std::pow(2.f, num(j, "grade_exposure", 0, -5, 5) / 2.2f);
         for (int k = 0; k < 3; ++k) wb_gain[k] = wb[k] * gain;
+        wb_lift = gain > 1.f || wb[0] > 1.f || wb[1] > 1.f || wb[2] > 1.f;
         contrast = num(j, "grade_contrast", 0, -50, 50) / 100;
         contrast_mul = 1 + contrast * 1.2f;
         has_contrast = contrast != 0;
@@ -670,6 +711,7 @@ struct Grade {
             }
         }
         has_tone2 = std::fabs(saturation - 1.f) > 1e-6f || has_balance;
+        tone_lift = saturation > 1.f || lum[0] > 0 || lum[1] > 0 || lum[2] > 0 || lum[3] > 0;
         const char *bands[] = {"red",  "orange", "yellow", "green",
                                "cyan", "blue",   "purple", "magenta"};
         for (int i = 0; i < 8; i++) {
@@ -707,14 +749,19 @@ struct Grade {
     void apply(float c[3], float u, float v) const {
         if (!enabled)
             return;
+        float graded[3];
+        for (int k = 0; k < 3; k++) graded[k] = c[k] * wb_gain[k];
+        // Bring any gain overflow back under one before contrast, so the curve
+        // works on a bounded signal and keeps its gradient.
+        if (wb_lift)
+            roll_highlights(graded, .9f);
         for (int k = 0; k < 3; k++) {
-            float v_k = c[k] * wb_gain[k];
             if (has_contrast)
-                v_k = (v_k - .4614f) * contrast_mul + .4614f;
+                graded[k] = soft_contrast(graded[k], contrast_mul, .4614f);
             if (has_brightness)
-                v_k = apply_brightness_lut(v_k);
-            c[k] = v_k;
+                graded[k] = apply_brightness_lut(graded[k]);
         }
+        for (int k = 0; k < 3; k++) c[k] = graded[k];
         if (has_sh) {
             const float pos = sat(tonepos(luma(c))), ws = (1 - pos) * (1 - pos), wh = pos * pos;
             const float wh_lift = highlights > 0 ? smooth(.45f, .95f, pos) : 0.f;
@@ -745,7 +792,12 @@ struct Grade {
                             balance[3][k] * wh;
                     c[k] *= mul;
                 }
+                if (mul > 1.f)
+                    roll_highlights(c, .9f);
             }
+            limit_chroma(c);
+            if (tone_lift)
+                roll_highlights(c, .9f);
         }
         if (hsl) {
             for (int k = 0; k < 3; k++)
@@ -825,6 +877,8 @@ struct Grade {
                 const float scale = 1 + vignette * f * .9f;
                 for (int k = 0; k < 3; k++)
                     c[k] *= scale;
+                if (scale > 1.f)
+                    roll_highlights(c, .9f);
             }
         }
     }

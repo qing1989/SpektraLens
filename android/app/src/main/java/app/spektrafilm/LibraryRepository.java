@@ -169,7 +169,7 @@ final class LibraryRepository {
       byte[] buf = new byte[16384];
       int n;
       while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
-      return out.toString(StandardCharsets.UTF_8);
+      return new String(out.toByteArray(), StandardCharsets.UTF_8);
     }
   }
 
