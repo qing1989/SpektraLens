@@ -1774,6 +1774,59 @@ void check_fast_codecs(const std::filesystem::path &directory, const std::string
             check(white_out.rgba[0] > 64000, "Pure white turned grey under contrast + exposure");
         }
     }
+    // 9. Negative contrast & shadow/highlight detail preservation (zero milky grey veil or premature clipping).
+    {
+        auto eval_ramp = [](const spk::Json &edits) {
+            std::vector<uint16_t> px(256 * 4);
+            for (int v = 0; v < 256; ++v) {
+                uint16_t q = uint16_t(std::lround(v * (65535.0 / 255.0)));
+                px[size_t(v) * 4 + 0] = px[size_t(v) * 4 + 1] = px[size_t(v) * 4 + 2] = q;
+                px[size_t(v) * 4 + 3] = 65535;
+            }
+            return mobile::apply_edits(px.data(), 256, 1, 256, edits);
+        };
+        auto to255 = [](const mobile::Image16 &im, int v) {
+            return im.rgba[size_t(v) * 4] * (255.0 / 65535.0);
+        };
+        auto check_monotonic = [&](const mobile::Image16 &im, const char *name) {
+            for (int v = 1; v < 256; ++v) {
+                check(im.rgba[size_t(v) * 4] >= im.rgba[size_t(v - 1) * 4],
+                      std::string(name) + " lost monotonicity");
+            }
+        };
+
+        auto neg_c = spk::Json::object();
+        neg_c.set("grade_contrast", spk::Json(-50.0));
+        auto nc_out = eval_ramp(neg_c);
+        check_monotonic(nc_out, "Contrast -50");
+        check(to255(nc_out, 0) < 0.5, "Contrast -50 lifted pure black into grey");
+        check(to255(nc_out, 13) <= 26.0, "Contrast -50 washed dark shadows into grey veil");
+        check(to255(nc_out, 245) >= 232.0, "Contrast -50 dulled bright highlights into grey");
+        check(to255(nc_out, 255) > 254.5, "Contrast -50 dropped pure white");
+
+        auto sh_up = spk::Json::object();
+        sh_up.set("grade_shadows", spk::Json(100.0));
+        auto su_out = eval_ramp(sh_up);
+        check_monotonic(su_out, "Shadows +100");
+        check(to255(su_out, 0) < 0.5, "Shadows +100 lifted pure black into grey fog");
+        check(to255(su_out, 15) >= 38.0 && to255(su_out, 15) <= 56.0,
+              "Shadows +100 failed to open deep shadow detail smoothly");
+
+        auto sh_down = spk::Json::object();
+        sh_down.set("grade_shadows", spk::Json(-100.0));
+        auto sd_out = eval_ramp(sh_down);
+        check_monotonic(sd_out, "Shadows -100");
+        check(to255(sd_out, 13) >= 4.0, "Shadows -100 clipped deep shadows to dead black");
+        check(to255(sd_out, 45) < 35.0, "Shadows -100 did not deepen shadows enough");
+
+        auto hi_down = spk::Json::object();
+        hi_down.set("grade_highlights", spk::Json(-100.0));
+        auto hd_out = eval_ramp(hi_down);
+        check_monotonic(hd_out, "Highlights -100");
+        check(to255(hd_out, 210) <= 180.0, "Highlights -100 lost recovery strength");
+        check(to255(hd_out, 255) - to255(hd_out, 225) >= 16.0,
+              "Highlights -100 flattened bright highlight separation");
+    }
     std::cout << "Fast parallel codecs, identity predicate, strided output and Grade LUT checks passed\n";
 }
 

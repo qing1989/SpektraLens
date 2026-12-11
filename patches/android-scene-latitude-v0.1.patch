@@ -1,0 +1,147 @@
+diff --git a/engine/CMakeLists.txt b/engine/CMakeLists.txt
+--- a/engine/CMakeLists.txt
++++ b/engine/CMakeLists.txt
+@@ -114,7 +114,7 @@
+             spk_lognormal_field spk_rng_probe spk_mul spk_glare_add
+             spk_reduce_max spk_boost spk_bw_correct spk_edr spk_cctf_decode
+             spk_zoom_bilinear_mirror spk_geometry_resample_df
+-            spk_lut3d_trilinear spk_di_normalise
++            spk_lut3d_trilinear spk_di_normalise spk_scene_latitude
+             CACHE INTERNAL "")
+         set(vulkan_spirv)
+         file(GLOB vulkan_includes "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/vulkan/*.glsl")
+diff --git a/engine/src/pipeline/engine.cpp b/engine/src/pipeline/engine.cpp
+--- a/engine/src/pipeline/engine.cpp
++++ b/engine/src/pipeline/engine.cpp
+@@ -329,7 +329,7 @@
+         // These upstream effects still require kernels or Apple services that
+         // have not been ported. Defaults stay usable; explicit requests fail.
+         Json unported = Json::array();
+-        for (const char* feature : {"digital_intermediate", "scene_latitude_mapping",
++        for (const char* feature : {"digital_intermediate",
+                                     "contrast_mask", "overscan", "date_imprint"})
+             unported.push(Json(std::string(feature)));
+         backend.set("unsupported_features", std::move(unported));
+diff --git a/engine/src/pipeline/scene_latitude.cpp b/engine/src/pipeline/scene_latitude.cpp
+--- a/engine/src/pipeline/scene_latitude.cpp
++++ b/engine/src/pipeline/scene_latitude.cpp
+@@ -62,10 +62,10 @@
+     gpu::BufferRef p_buf = gpu_->upload(p, sizeof p, error);
+     if (!p_buf || !alloc_like(in, out, error)) return false;
+     const uint32_t n[1] = {uint32_t(in.pixels())};
+-    return gpu_->dispatch("spk_scene_latitude",
+-                          {gpu::Arg::buf(in.buf), gpu::Arg::buf(p_buf), gpu::Arg::inline_bytes(n, 1),
+-                           gpu::Arg::buf(out.buf)},
+-                          in.pixels(), error);
++    return dispatch_plane("spk_scene_latitude",
++                          {gpu::Arg::buf(in.buf), gpu::Arg::buf(p_buf), gpu::Arg::inline_bytes(n, 1),
++                           gpu::Arg::buf(out.buf)},
++                          {in.c * 4u, 0u, 0u, in.c * 4u}, in, in.pixels(), error);
+ }
+ 
+ bool Pipeline::scene_latitude_sample(const Image& in, double ev, std::vector<double>& E,
+diff --git a/engine/src/pipeline/windows_unported.hpp b/engine/src/pipeline/windows_unported.hpp
+--- a/engine/src/pipeline/windows_unported.hpp
++++ b/engine/src/pipeline/windows_unported.hpp
+@@ -8,7 +8,7 @@
+ inline const char* windows_unported_error(bool di, bool latitude, bool mask,
+                                          bool overscan, bool date) {
+     if (di) return "digital intermediate is not implemented by the Windows Vulkan backend yet";
+-    if (latitude) return "scene latitude mapping is not implemented by the Windows Vulkan backend yet";
++    (void)latitude;  // Ported via spk_scene_latitude.comp / .spv on Android Vulkan.
+     if (mask) return "contrast mask is not implemented by the Windows Vulkan backend yet";
+     if (overscan) return "overscan is not implemented by the Windows Vulkan backend yet";
+     if (date) return "date imprint is not implemented by the Windows Vulkan backend yet";
+diff --git a/engine/src/shaders/vulkan/spk_scene_latitude.comp b/engine/src/shaders/vulkan/spk_scene_latitude.comp
+new file mode 100644
+--- /dev/null
++++ b/engine/src/shaders/vulkan/spk_scene_latitude.comp
+@@ -0,0 +1,88 @@
++#version 450
++
++// RFC-023 Scene Latitude Mapping, 1:1 Vulkan port of scene_latitude.metal.
++layout(local_size_x = 256) in;
++layout(set = 0, binding = 0, std430) readonly buffer Input { float value[]; } input_data;
++layout(set = 0, binding = 1, std430) readonly buffer Parameters { float value[]; } p;
++layout(set = 0, binding = 2, std430) readonly buffer Count { uint value[]; } count_data;
++layout(set = 0, binding = 3, std430) writeonly buffer Output { float value[]; } output_data;
++
++layout(push_constant) uniform SpkDispatch {
++    uint base;
++    uint origin;
++    uint read_bias;
++    uint count;
++} spk_pc;
++
++uint spk_global_index() {
++    return spk_pc.base + gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * gl_WorkGroupSize.x) + gl_GlobalInvocationID.x;
++}
++
++uint spk_frame_index() {
++    return spk_pc.origin + spk_pc.base +
++           gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * gl_WorkGroupSize.x) +
++           gl_GlobalInvocationID.x;
++}
++
++float slm_departure(float D, float H, float m) {
++    if (!(D > 0.0)) return 0.0;
++    if (m == 2.0) {
++        float r = sqrt(H * H + D * D);
++        return -(D * D * D) / (r * (H + r));
++    }
++    if (m == 1.0) return -(D * D) / (H + D);
++    return D * (H / pow(pow(H, m) + pow(D, m), 1.0 / m) - 1.0);
++}
++
++void main() {
++    // Dispatch windows may end inside a workgroup. Never touch padding lanes.
++    if (gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * gl_WorkGroupSize.x) + gl_GlobalInvocationID.x >= spk_pc.count) {
++        return;
++    }
++    uint i = spk_global_index();
++    if (i >= count_data.value[0]) return;
++
++    float r = input_data.value[3u * i];
++    float g = input_data.value[3u * i + 1u];
++    float b = input_data.value[3u * i + 2u];
++    float cr = max(r, 0.0), cg = max(g, 0.0), cb = max(b, 0.0);
++
++    float v;
++    uint norm = uint(p.value[6]);
++    if (norm == 1u) {
++        v = p.value[7] * cr + p.value[8] * cg + p.value[9] * cb;
++    } else if (norm == 2u) {
++        v = max(cr, max(cg, cb));
++    } else {
++        float s2 = cr * cr + cg * cg + cb * cb;
++        v = s2 > 0.0 ? (cr * cr * cr + cg * cg * cg + cb * cb * cb) / s2 : 0.0;
++    }
++
++    float k = 1.0;
++    if (v > 0.0 && !(isinf(v) || isnan(v))) {
++        float n_ref = p.value[10];
++        float E = clamp(log2(max(v, n_ref * exp2(-24.0)) / n_ref), -24.0, 24.0);
++        float d = 0.0;
++        float Kh = p.value[0], Hh = p.value[1], Ks = p.value[2], Hs = p.value[3];
++        if (p.value[13] > 0.0) {
++            uint frame_i = spk_frame_index();
++            uint w = uint(p.value[11]), h = uint(p.value[12]);
++            float along = w >= h
++                ? (float(frame_i % w) + 0.5) / float(w)
++                : (float(frame_i / w) + p.value[18] + 0.5) / float(h);
++            if (along >= p.value[13]) {
++                Kh = p.value[14]; Hh = p.value[15]; Ks = p.value[16]; Hs = p.value[17];
++            }
++        }
++        if (Hh > 0.0 && E > Kh) d = slm_departure(E - Kh, Hh, p.value[4]);
++        else if (Hs > 0.0 && E < Ks) d = -slm_departure(Ks - E, Hs, p.value[4]);
++        if (d > 0.0) {
++            float L = p.value[5];
++            d = d * L / sqrt(L * L + d * d);
++        }
++        k = clamp(exp2(d), exp2(-30.0), exp2(30.0));
++    }
++    output_data.value[3u * i] = r * k;
++    output_data.value[3u * i + 1u] = g * k;
++    output_data.value[3u * i + 2u] = b * k;
++}

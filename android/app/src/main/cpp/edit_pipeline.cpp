@@ -611,15 +611,25 @@ struct Curve {
     }
 };
 
-// Film-like contrast that preserves detail: keeps the pivot and midtone slope but
-// tapers the push to zero at black and white, so shadows/highlights compress
-// instead of hard-clipping. Identity when mul == 1.
+// Film-like contrast that preserves detail on BOTH positive and negative pushes:
+// - Positive contrast (mul >= 1): normalized power S-curve anchored at 0 and 1, compressing
+//   shadows/highlights gently instead of hard-clipping.
+// - Negative contrast (mul < 1): bounded inverse-S curve (u + (1 - mul) * sin(2*pi*u) / (2*pi))
+//   with exact midtone slope `mul` and finite endpoint slope (<= 1.60), eliminating both the
+//   linear grey-veil and the infinite-slope near-black washout of fractional powers.
+// Identity when mul == 1.
 float soft_contrast(float x, float mul, float pivot) {
     if (x <= 0.f) return 0.f;
     if (x >= 1.f) return x;
     const float u = sat(x <= pivot ? .5f * x / pivot : .5f + .5f * (x - pivot) / (1 - pivot));
-    const float a = std::pow(u, mul), b = std::pow(1 - u, mul);
-    const float s = a / (a + b);
+    float s;
+    if (mul >= 1.f) {
+        const float a = std::pow(u, mul), b = std::pow(1 - u, mul);
+        s = a / (a + b);
+    } else {
+        const float k = 1.f - mul;
+        s = u + k * std::sin(2.f * pi * u) / (2.f * pi);
+    }
     return s <= .5f ? 2 * s * pivot : pivot + (2 * s - 1) * (1 - pivot);
 }
 // Common-factor highlight shoulder. Used while a positive gain is active, so a
@@ -660,6 +670,7 @@ struct Grade {
     float wb_gain[3]{}, contrast_mul = 1.f, brightness_exp = 1.f, inv_bw_span = 1.f;
     float vignette_lo = 0.f, vignette_lo2 = 0.f, vignette_inv_span = 1.f;
     float balance[4][3]{}, lum[4]{}, hues[8]{}, sats[8]{}, lights[8]{};
+    std::array<float, 4097> contrast_lut{};
     std::array<float, 4097> brightness_lut{};
     Curve rgb, yl, r, g, b;
     explicit Grade(const spk::Json &j)
@@ -677,6 +688,10 @@ struct Grade {
         contrast = num(j, "grade_contrast", 0, -50, 50) / 100;
         contrast_mul = 1 + contrast * 1.2f;
         has_contrast = contrast != 0;
+        if (has_contrast) {
+            for (int i = 0; i <= 4096; ++i)
+                contrast_lut[i] = soft_contrast(float(i) / 4096.f, contrast_mul, .4614f);
+        }
         brightness = num(j, "grade_brightness", 0, -50, 50) / 100;
         brightness_exp = 1 / (1 + brightness * .8f);
         has_brightness = brightness != 0;
@@ -737,6 +752,15 @@ struct Grade {
         return !has_balance;
     }
 
+    float apply_contrast_lut(float x) const {
+        if (x <= 0.f) return 0.f;
+        if (x >= 1.f) return x;
+        const float pos = x * 4096.f;
+        const int idx = std::min(int(pos), 4095);
+        const float frac = pos - float(idx);
+        return contrast_lut[idx] + (contrast_lut[idx + 1] - contrast_lut[idx]) * frac;
+    }
+
     float apply_brightness_lut(float x) const {
         if (x <= 0.f) return 0.f;
         if (x >= 1.f) return std::pow(x, brightness_exp);
@@ -757,7 +781,7 @@ struct Grade {
             roll_highlights(graded, .9f);
         for (int k = 0; k < 3; k++) {
             if (has_contrast)
-                graded[k] = soft_contrast(graded[k], contrast_mul, .4614f);
+                graded[k] = apply_contrast_lut(graded[k]);
             if (has_brightness)
                 graded[k] = apply_brightness_lut(graded[k]);
         }
@@ -765,11 +789,22 @@ struct Grade {
         if (has_sh) {
             const float pos = sat(tonepos(luma(c))), ws = (1 - pos) * (1 - pos), wh = pos * pos;
             const float wh_lift = highlights > 0 ? smooth(.45f, .95f, pos) : 0.f;
+            const float pos2 = pos * pos;
+            const float hi_taper = highlights < 0 ? (1.f - .22f * pos2 * pos2) : 1.f;
             for (int k = 0; k < 3; k++) {
-                c[k] += shadows * .25f * ws * std::max(0.f, 1 - c[k]);
+                if (shadows > 0) {
+                    // Black-anchored shadow lift: pure black (0) stays 0 instead of turning
+                    // milky grey, while shadow detail opens up with preserved saturation.
+                    const float cp = std::max(0.f, c[k]);
+                    const float anchor = cp / (cp + .055f);
+                    c[k] += shadows * .30f * ws * anchor * std::max(0.f, 1 - cp);
+                } else if (shadows < 0) {
+                    // Multiplicative shadow deepening: avoids hard-clipping dark cloth/foliage to 0.
+                    c[k] *= 1.f + shadows * .55f * ws;
+                }
                 c[k] += highlights > 0
                             ? highlights * .78f * wh_lift * std::max(0.f, 1 - c[k])
-                            : highlights * .25f * wh * c[k];
+                            : highlights * .26f * wh * c[k] * hi_taper;
             }
         }
         if (has_bw) {

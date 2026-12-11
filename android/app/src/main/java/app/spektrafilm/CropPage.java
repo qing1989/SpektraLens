@@ -95,48 +95,6 @@ final class CropPage extends LinearLayout {
             initialAngleDeg);
     cropView.setTag("crop.editor");
 
-    // Strictly 50%-centered top bar: 取消 | 裁切 | 完成
-    FrameLayout topBar = new FrameLayout(activity);
-    topBar.setPadding(dp(12), dp(6), dp(12), dp(6));
-
-    TextView cancel = text("取消", AppStyle.TYPE_BODY, AppStyle.MUTED);
-    cancel.setTag("crop.cancel");
-    cancel.setGravity(Gravity.CENTER);
-    cancel.setPadding(dp(12), 0, dp(12), 0);
-    AppStyle.pillAction(cancel, AppStyle.MUTED, Color.TRANSPARENT);
-    AppStyle.setTypeface(cancel, AppStyle.FONT_MEDIUM);
-    cancel.setOnClickListener(v -> listener.onCancel());
-    topBar.addView(
-        cancel, new FrameLayout.LayoutParams(-2, dp(42), Gravity.START | Gravity.CENTER_VERTICAL));
-
-    TextView title = text("裁切", AppStyle.TYPE_TITLE, AppStyle.INK);
-    title.setGravity(Gravity.CENTER);
-    AppStyle.setTypeface(title, AppStyle.FONT_BOLD);
-    title.setAccessibilityHeading(true);
-    FrameLayout.LayoutParams titleParams =
-        new FrameLayout.LayoutParams(-1, dp(42), Gravity.CENTER);
-    titleParams.leftMargin = titleParams.rightMargin = dp(92);
-    topBar.addView(title, titleParams);
-
-    TextView done = text("完成", AppStyle.TYPE_BODY, AppStyle.ON_PRIMARY);
-    done.setTag("crop.done");
-    done.setGravity(Gravity.CENTER);
-    done.setPadding(dp(14), 0, dp(14), 0);
-    AppStyle.action(done, AppStyle.ON_PRIMARY, AppStyle.PRIMARY, 10f);
-    AppStyle.setTypeface(done, AppStyle.FONT_BOLD);
-    done.setOnClickListener(
-        v ->
-            listener.onApply(
-                cropView.value(),
-                cropView.turns(),
-                cropView.flipH(),
-                cropView.flipV(),
-                cropView.angleDeg()));
-    topBar.addView(
-        done, new FrameLayout.LayoutParams(-2, dp(34), Gravity.END | Gravity.CENTER_VERTICAL));
-
-    addView(topBar, new LayoutParams(-1, dp(50)));
-
     // Center crop stage + live output dimensions pill
     FrameLayout stage = new FrameLayout(activity);
     stage.setBackgroundColor(AppStyle.STAGE_BG);
@@ -157,15 +115,16 @@ final class CropPage extends LinearLayout {
 
     addView(stage, new LayoutParams(-1, 0, 1));
 
-    // Bottom Precision Instrument control deck
+    // Bottom Precision Instrument control deck: cancel/confirm dock on top, controls below.
     LinearLayout deck = new LinearLayout(activity);
     deck.setOrientation(VERTICAL);
-    deck.setBackgroundColor(AppStyle.SURFACE);
-    deck.setPadding(dp(16), dp(12), dp(16), dp(18));
+    deck.setBackgroundColor(AppStyle.BG);
+    deck.setPadding(dp(16), dp(8), dp(16), dp(16));
 
     View topHairline = new View(activity);
     topHairline.setBackgroundColor(AppStyle.OUTLINE);
     addView(topHairline, new LayoutParams(-1, Math.max(1, dp(.75f))));
+
 
     // Row 2 control created before Row 1 so resetBtn can reference final ratioRow cleanly.
     ratioRow = new LinearLayout(activity);
@@ -223,9 +182,9 @@ final class CropPage extends LinearLayout {
     View flipBtn = actionChip(R.drawable.ic_crop_flip, "水平翻转", AppStyle.INK, cropView::toggleFlipH);
     View resetBtn =
         actionChip(
-            0,
+            R.drawable.ic_ui_reset,
             "重置构图",
-            AppStyle.MUTED,
+            AppStyle.INK,
             () -> {
               selectedRatioIndex = 0;
               updateRatioChips();
@@ -304,8 +263,59 @@ final class CropPage extends LinearLayout {
     LayoutParams barParams = new LayoutParams(-1, dp(AppStyle.TOUCH_MIN));
     deck.addView(angleBar, barParams);
 
+    // Same position as the editor's 5-tab dock: cancel | 裁切与拉直 | confirm.
+    FrameLayout confirmDock = new FrameLayout(activity);
+    confirmDock.setBackground(
+        AppStyle.shape(activity, AppStyle.EDITOR_TABS_BG, 14f, true));
+    confirmDock.setClipToOutline(true);
+    confirmDock.setPadding(dp(6), dp(4), dp(6), dp(4));
+
+    TextView cancel = text("取消", AppStyle.TYPE_BODY, AppStyle.MUTED);
+    cancel.setTag("crop.cancel");
+    cancel.setGravity(Gravity.CENTER);
+    cancel.setSingleLine(true);
+    AppStyle.setTypeface(cancel, AppStyle.FONT_MEDIUM);
+    cancel.setOnClickListener(v -> listener.onCancel());
+    confirmDock.addView(
+        cancel, new FrameLayout.LayoutParams(-2, dp(44), Gravity.START | Gravity.CENTER_VERTICAL));
+
+    TextView confirmTitle = text("裁切与拉直", AppStyle.TYPE_BODY, AppStyle.INK);
+    confirmTitle.setGravity(Gravity.CENTER);
+    confirmTitle.setSingleLine(true);
+    AppStyle.setTypeface(confirmTitle, AppStyle.FONT_SEMIBOLD);
+    confirmTitle.setAccessibilityHeading(true);
+    FrameLayout.LayoutParams titleParams =
+        new FrameLayout.LayoutParams(-1, dp(44), Gravity.CENTER);
+    titleParams.leftMargin = titleParams.rightMargin = dp(64);
+    confirmDock.addView(confirmTitle, titleParams);
+
+    TextView done = text("完成", AppStyle.TYPE_BODY, AppStyle.ON_PRIMARY);
+    done.setTag("crop.done");
+    done.setGravity(Gravity.CENTER);
+    done.setSingleLine(true);
+    done.setPadding(dp(14), 0, dp(14), 0);
+    AppStyle.action(done, AppStyle.ON_PRIMARY, AppStyle.PRIMARY, 10f);
+    AppStyle.setTypeface(done, AppStyle.FONT_BOLD);
+    done.setOnClickListener(
+        v ->
+            listener.onApply(
+                cropView.value(),
+                cropView.turns(),
+                cropView.flipH(),
+                cropView.flipV(),
+                cropView.angleDeg()));
+    confirmDock.addView(
+        done, new FrameLayout.LayoutParams(-2, dp(36), Gravity.END | Gravity.CENTER_VERTICAL));
+
+    FrameLayout confirmHost = new FrameLayout(activity);
+    confirmHost.addView(confirmDock, new FrameLayout.LayoutParams(-1, dp(52)));
+    LayoutParams confirmHostLp = new LayoutParams(-1, dp(52));
+    confirmHostLp.topMargin = dp(4);
+    confirmHostLp.bottomMargin = dp(10);
+    deck.addView(confirmHost, confirmHostLp);
+
     deckHost = FoldableUi.wrapCenteredMaxWidth(activity, deck, FoldableLayout::cropDeckMaxDp);
-    deckHost.setBackgroundColor(AppStyle.SURFACE);
+    deckHost.setBackgroundColor(AppStyle.BG);
     addView(deckHost, new LayoutParams(-1, -2));
 
     cropView.setOnChangeListener(this::updateDimensions);

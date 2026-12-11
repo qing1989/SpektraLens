@@ -164,6 +164,35 @@ final class CurveEditor extends View {
     return CurveMath.isIdentity(xsBuf, ysBuf, n);
   }
 
+  /** Applies a classic subtle film S-curve (or clears it when the same S is already active). */
+  void toggleFilmSCurve(boolean animate) {
+    float[] prevSnapshot = animate ? captureCurrentSamples() : null;
+    boolean alreadyS =
+        points.size() == 5
+            && Math.abs(points.get(1).y - 0.19f) < 0.03f
+            && Math.abs(points.get(3).y - 0.81f) < 0.03f;
+    points.clear();
+    if (alreadyS) {
+      points.add(new PointF(0f, 0f));
+      points.add(new PointF(1f, 1f));
+    } else {
+      points.add(new PointF(0f, 0f));
+      points.add(new PointF(0.25f, 0.19f));
+      points.add(new PointF(0.50f, 0.50f));
+      points.add(new PointF(0.75f, 0.81f));
+      points.add(new PointF(1f, 1f));
+    }
+    selected = -1;
+    dirty = false;
+    animateActiveState(false);
+    if (animate && prevSnapshot != null) startCurveMorph(prevSnapshot);
+    else {
+      cancelMorphAnim();
+      sampleCurve(currentY);
+      invalidate();
+    }
+  }
+
   int readAnchorSlider(float anchorX) {
     int n = copyPointsToBuffers();
     return CurveMath.readAnchorSlider(xsBuf, ysBuf, n, anchorX);

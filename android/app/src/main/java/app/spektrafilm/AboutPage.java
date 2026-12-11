@@ -257,7 +257,7 @@ final class AboutPage extends LinearLayout {
             + "颗粒、光晕、片边与日期水印属于模拟或呈现效果，日期文字不作为拍摄时间的证明。\n\n"
             + "RAW 使用 LibRaw 解码；编辑预览最长边为 1024 像素，导出重新读取原文件，支持 sRGB JPEG、16 位 PNG 与 16 位 TIFF。"
             + "极大图和高强度效果仍受设备内存、GPU 与系统限制，无法保证所有设备的处理速度与稳定性。"
-            + "当前未开放批量处理和专业输出色域，场景纬度映射未移植。");
+            + "当前未开放批量处理和专业输出色域。");
     statementSection(
         content,
         5,

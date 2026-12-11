@@ -38,8 +38,8 @@ android {
         applicationId testBuild ? 'app.spektrafilm.test' : 'app.spektrafilm'
         minSdk 29
         targetSdk 35
-        versionCode 42
-        versionName '0.7.0'
+        versionCode 43
+        versionName '0.7.2'
         if (testBuild) versionNameSuffix '-test'
         manifestPlaceholders = [
             appLabel: testBuild ? 'SpektraLens Test' : '@string/app_name'
@@ -196,6 +196,23 @@ tasks.register('testFilmStockPolicy', JavaExec) {
     mainClass = 'app.spektrafilm.FilmStockPolicyTest'
 }
 tasks.named('check').configure { dependsOn 'testFilmStockPolicy' }
+
+def sceneLatitudeTestClasses = layout.buildDirectory.dir('scene-latitude-policy-tests')
+tasks.register('compileSceneLatitudePolicyTests', JavaCompile) {
+    source 'src/main/java/app/spektrafilm/SceneLatitudePolicy.java',
+            'src/test/java/app/spektrafilm/SceneLatitudePolicyTest.java'
+    classpath = files()
+    destinationDirectory = sceneLatitudeTestClasses
+    sourceCompatibility = '17'
+    targetCompatibility = '17'
+    options.encoding = 'UTF-8'
+}
+tasks.register('testSceneLatitudePolicy', JavaExec) {
+    dependsOn 'compileSceneLatitudePolicyTests'
+    classpath = files(sceneLatitudeTestClasses)
+    mainClass = 'app.spektrafilm.SceneLatitudePolicyTest'
+}
+tasks.named('check').configure { dependsOn 'testSceneLatitudePolicy' }
 
 def libraryPolicyTestClasses = layout.buildDirectory.dir('library-policy-tests')
 tasks.register('compileLibraryPolicyTests', JavaCompile) {

@@ -537,6 +537,7 @@ struct FilmCardSpec {
 };
 
 constexpr FilmCardSpec kFilmCardSpecs[] = {
+    {"none",                         "ORIGINAL",  "ORIGINAL",      "ORIGINAL",               "DIGITAL / ORIGINAL",     "AUTO", "ORIGINAL", "DIGITAL"},
     {"fujifilm_c200",                "FUJIFILM",  "C200",          "FUJIFILM C200",          "COLOR NEGATIVE / 35MM",  "200",  "NEGATIVE", "C-41"},
     {"fujifilm_pro_400h",            "FUJIFILM",  "PRO 400H",      "FUJIFILM PRO 400H",      "COLOR NEGATIVE / 35MM",  "400",  "NEGATIVE", "C-41"},
     {"fujifilm_xtra_400",            "FUJIFILM",  "X-TRA 400",     "FUJIFILM X-TRA 400",     "COLOR NEGATIVE / 35MM",  "400",  "NEGATIVE", "C-41"},
@@ -909,8 +910,10 @@ void finish_film_card(Image16 &image, const FrameLayout &f, const spk::Json &edi
     std::lock_guard<std::mutex> lock(cache.mutex);
     cache.ensure_font(resources);
     const stbtt_fontinfo *font = cache.font_ready ? &cache.font : nullptr;
-    const CanisterRgba *can = cache.canister(resources, canister_id);
-    if (!can && canister_id != spec.stock_id) can = cache.canister(resources, spec.stock_id);
+    const CanisterRgba *can =
+        stock_id == "none" ? nullptr : cache.canister(resources, canister_id);
+    if (!can && stock_id != "none" && canister_id != spec.stock_id)
+        can = cache.canister(resources, spec.stock_id);
 
     constexpr float kUnifiedCanisterRatio = .078f;
 
@@ -926,9 +929,9 @@ void finish_film_card(Image16 &image, const FrameLayout &f, const spk::Json &edi
 
         const int cy = f.top + f.photo_height + f.bottom / 2;
         const int can_h = std::max(10, int(std::lround(s * kUnifiedCanisterRatio)));
-        const int can_w = blit_canister(image, can, f.left, cy - can_h / 2, can_h, false);
+        const int can_w = can ? blit_canister(image, can, f.left, cy - can_h / 2, can_h, false) : 0;
 
-        const float tx = float(f.left + can_w) + s * .024f;
+        const float tx = can_w > 0 ? (float(f.left + can_w) + s * .024f) : float(f.left);
         const float rx = float(f.left + f.photo_width);
         const float gap = s * .0155f;
         const float max_left_w = std::max(24.f, float(f.photo_width) * .60f - can_w);
@@ -971,18 +974,23 @@ void finish_film_card(Image16 &image, const FrameLayout &f, const spk::Json &edi
                            f.top + s * .010f, s * .0165f, s * .0020f, muted, false,
                            TextAlign::Left);
 
-            // Sleek centered canister in upper sidebar
-            const int can_h = std::max(14, int(std::lround(f.photo_height * .195f)));
-            const int est_w = can && can->height > 0
-                ? std::max(1, int(std::lround(double(can->width) * can_h / double(can->height))))
-                : int(std::lround(can_h * .68f));
-            const int can_x = sx + (side_w - est_w) / 2;
-            const int can_y = f.top + int(std::lround(f.photo_height * .115f));
-            blit_canister(image, can, can_x, can_y, can_h, true);
+            // Sleek centered canister in upper sidebar (omitted for no-film Original mode)
+            const float cx = sx + side_w * .5f;
+            float ny;
+            if (can) {
+                const int can_h = std::max(14, int(std::lround(f.photo_height * .195f)));
+                const int est_w = can->height > 0
+                    ? std::max(1, int(std::lround(double(can->width) * can_h / double(can->height))))
+                    : int(std::lround(can_h * .68f));
+                const int can_x = sx + (side_w - est_w) / 2;
+                const int can_y = f.top + int(std::lround(f.photo_height * .115f));
+                blit_canister(image, can, can_x, can_y, can_h, true);
+                ny = float(can_y + can_h) + f.photo_height * .050f;
+            } else {
+                ny = float(f.top) + f.photo_height * .18f;
+            }
 
             // Centered 2-line stock brand + model (auto-shrunk if long)
-            const float cx = sx + side_w * .5f;
-            const float ny = float(can_y + can_h) + f.photo_height * .050f;
             draw_card_text(image, font, brand, cx, ny,
                            s * .0165f, s * .0022f, muted, false, TextAlign::Center, false,
                            float(side_w));
@@ -1031,9 +1039,9 @@ void finish_film_card(Image16 &image, const FrameLayout &f, const spk::Json &edi
             }
 
             const int can_h = std::max(10, int(std::lround(s * kUnifiedCanisterRatio)));
-            const int can_w = blit_canister(image, can, f.left, cy - can_h / 2, can_h, true);
+            const int can_w = can ? blit_canister(image, can, f.left, cy - can_h / 2, can_h, true) : 0;
 
-            const float tx = float(f.left + can_w) + s * .024f;
+            const float tx = can_w > 0 ? (float(f.left + can_w) + s * .024f) : float(f.left);
             const float rx = float(f.left + f.photo_width);
             const float gap = s * .0155f;
             const float dot_r = std::max(1.5f, s * .0042f);

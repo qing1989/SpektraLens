@@ -14,7 +14,8 @@ ROOT = Path(__file__).resolve().parent.parent
 
 def prepare():
     patches = [ROOT / 'patches/android-gpu-v0.2.3.patch',
-               ROOT / 'patches/android-hdr-v0.1.patch']
+               ROOT / 'patches/android-hdr-v0.1.patch',
+               ROOT / 'patches/android-scene-latitude-v0.1.patch']
     patch = patches[0]
     manifest = ROOT / 'patches/android-gpu-base.json'
     data = json.loads(manifest.read_text())

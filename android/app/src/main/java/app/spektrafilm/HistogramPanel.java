@@ -35,6 +35,7 @@ final class HistogramPanel extends LinearLayout {
   private PreviewAnalysis frame;
   private boolean lumaMode;
   private boolean compact;
+  private boolean floatingOverlay;
   private ValueAnimator expandAnim;
 
   HistogramPanel(Context context) {
@@ -67,7 +68,32 @@ final class HistogramPanel extends LinearLayout {
   }
 
   /** Short panels trim a few dp vertically while keeping the exact same frameless language. */
+  /** Floating compact HUD badge mounted in the top-right corner of the photo stage. */
+  void setFloatingOverlay(boolean floating) {
+    if (floatingOverlay == floating) return;
+    floatingOverlay = floating;
+    if (floating) {
+      android.graphics.drawable.GradientDrawable bg =
+          AppStyle.shape(getContext(), 0xc40a0a0c, 12f, false);
+      bg.setStroke(Math.max(1, dp(0.75f)), 0x26ffffff);
+      setBackground(bg);
+      setClipToOutline(true);
+      setPadding(dp(6), dp(4), dp(6), dp(4));
+      scope.getLayoutParams().height = dp(34);
+      scope.requestLayout();
+    } else {
+      setBackground(null);
+      setClipToOutline(false);
+      setPadding(0, 0, 0, 0);
+      scope.getLayoutParams().height = dp(compact ? 40 : 50);
+      applySpacing();
+      scope.requestLayout();
+    }
+    scope.invalidate();
+  }
+
   void setCompact(boolean nextCompact) {
+    if (floatingOverlay) return;
     if (compact == nextCompact) return;
     compact = nextCompact;
     scope.getLayoutParams().height = dp(compact ? 40 : 50);
@@ -82,11 +108,15 @@ final class HistogramPanel extends LinearLayout {
   /** Sets visibility immediately (used on tab changes / initial build to avoid flicker). */
   void setExpandedImmediate(boolean visible) {
     cancelExpandAnim();
-    ViewGroup.LayoutParams lp = getLayoutParams();
-    if (lp != null && lp.height != ViewGroup.LayoutParams.WRAP_CONTENT) {
-      lp.height = ViewGroup.LayoutParams.WRAP_CONTENT;
-      setLayoutParams(lp);
+    if (!floatingOverlay) {
+      ViewGroup.LayoutParams lp = getLayoutParams();
+      if (lp != null && lp.height != ViewGroup.LayoutParams.WRAP_CONTENT) {
+        lp.height = ViewGroup.LayoutParams.WRAP_CONTENT;
+        setLayoutParams(lp);
+      }
     }
+    setScaleX(1f);
+    setScaleY(1f);
     setAlpha(1f);
     setVisibility(visible ? VISIBLE : GONE);
   }
@@ -97,6 +127,50 @@ final class HistogramPanel extends LinearLayout {
     if (!AppMotion.enabled() || !isAttachedToWindow()) {
       setExpandedImmediate(visible);
       if (progressCallback != null) progressCallback.accept(visible ? 1f : 0f);
+      return;
+    }
+    if (floatingOverlay) {
+      final float startA = getVisibility() == VISIBLE ? getAlpha() : 0f;
+      final float endA = visible ? 1f : 0f;
+      final float startS = getVisibility() == VISIBLE ? getScaleX() : 0.92f;
+      final float endS = visible ? 1f : 0.92f;
+      if (visible && getVisibility() != VISIBLE) {
+        setVisibility(VISIBLE);
+        setAlpha(0f);
+        setScaleX(0.92f);
+        setScaleY(0.92f);
+      }
+      ValueAnimator anim = ValueAnimator.ofFloat(0f, 1f);
+      anim.setDuration(AppMotion.HISTO_TOGGLE_MS);
+      anim.setInterpolator(visible ? AppMotion.PRECISION_OUT : AppMotion.ACCELERATE_OUT);
+      anim.addUpdateListener(
+          a -> {
+            float t = (float) a.getAnimatedValue();
+            setAlpha(startA + (endA - startA) * t);
+            float sc = startS + (endS - startS) * t;
+            setScaleX(sc);
+            setScaleY(sc);
+            if (progressCallback != null) progressCallback.accept(visible ? t : (1f - t));
+          });
+      anim.addListener(
+          new AnimatorListenerAdapter() {
+            private boolean canceled;
+
+            @Override
+            public void onAnimationCancel(Animator animation) {
+              canceled = true;
+            }
+
+            @Override
+            public void onAnimationEnd(Animator animation) {
+              if (expandAnim == animation) expandAnim = null;
+              if (canceled) return;
+              setExpandedImmediate(visible);
+              if (progressCallback != null) progressCallback.accept(visible ? 1f : 0f);
+            }
+          });
+      expandAnim = anim;
+      anim.start();
       return;
     }
     final int fullH = targetHeightPx();
@@ -604,12 +678,12 @@ final class HistogramPanel extends LinearLayout {
       int h = getHeight();
       if (w <= 0 || h <= 0) return;
 
-      boolean light = AppStyle.isLight();
+      boolean light = floatingOverlay ? false : AppStyle.isLight();
       ensureShaders(w, h, light);
 
       float railH = Math.max(1f, dpf(1f));
       float baseline = h - railH;
-      float topPad = dpf(6f);
+      float topPad = dpf(floatingOverlay ? 3f : 6f);
       float amplitude = Math.max(dpf(4f), baseline - topPad);
 
       // 1. Subtle 5-zone exposure vertical hairlines (4 dividers, no horizontal grid clutter).
@@ -640,7 +714,7 @@ final class HistogramPanel extends LinearLayout {
 
       // 4. Silent clipping micro-dots with smooth scale/fade entrance + single halo pulse.
       float dotR = dpf(2.4f);
-      float dotY = dpf(6f);
+      float dotY = dpf(floatingOverlay ? 4f : 6f);
       if (shadowClipProgress > 0.01f) {
         int col = light ? 0xff1c1c22 : 0xffe4e4ec;
         drawClipDot(canvas, dpf(5f), dotY, dotR, col, shadowClipProgress, shadowHaloPulse);

@@ -329,6 +329,7 @@ public final class MainActivity extends Activity {
   private ExportSheet exportSheet;
   private int selectedTab;
   private boolean panelCollapsed;
+  private boolean holdCompareChromeHidden;
   private static final String HISTOGRAM_OPEN_PREF = "histogram_open";
   private static final String HDR_EXPORT_PREF = "hdr_export";
   private static final String HDR_HEIC_PREF = "hdr_heic";
@@ -361,7 +362,14 @@ public final class MainActivity extends Activity {
   private ImageButton undoButton, redoButton, cropButton, compareButton;
   private View cropActiveDot;
   private CropPage cropPage;
-  private TextView resetButton;
+  private ImageButton resetButton;
+  private View wideDivider;
+  private String gradeLightSub = "明暗";
+  private String textureSection = "颗粒光晕";
+  private String textureGrainSub = "颗粒与光晕";
+  private String textureOpticsSub = "胶片光学";
+  private boolean dateFineOpen;
+  private boolean borderAdjustOpen;
   private TextView recentCount;
   /** 上一次渲染历史列表时的内容指纹，用来跳过无意义的重建。 */
   private String historySignature;
@@ -488,6 +496,10 @@ public final class MainActivity extends Activity {
   static final class Stock {
     String id, name, type, target, antihalation;
     boolean monochrome;
+
+    static Stock none() {
+      return new Stock(FilmStockPolicy.NONE, "无", "original", "", "", false);
+    }
 
     Stock(JSONObject j) {
       id = j.optString("stock");
@@ -829,16 +841,42 @@ public final class MainActivity extends Activity {
         which -> restartRenderer(modes[which]));
   }
 
-  /** The unedited-photo default is C200 even when new stocks sort ahead of it. */
+  private static final Stock NO_FILM_STOCK = Stock.none();
+
+  private boolean noFilm() {
+    return FilmStockPolicy.isNone(settings == null ? "" : settings.optString("film_stock"));
+  }
+
+  private Bitmap originalFilmThumb() {
+    if (source != null && !source.isRecycled()) return source;
+    if (openedSource != null && !openedSource.isRecycled()) return openedSource;
+    return null;
+  }
+
+  private void disableFilmOnlyGroup(ViewGroup group) {
+    controls.removeIf(v -> descendant(v, group));
+    group.setAlpha(0.38f);
+    disableControlTree(group);
+  }
+
+  private void disableControlTree(View view) {
+    view.setEnabled(false);
+    view.setClickable(false);
+    if (view instanceof ViewGroup g) {
+      for (int i = 0; i < g.getChildCount(); i++) disableControlTree(g.getChildAt(i));
+    }
+  }
+
+  /** Unedited photos start with no film applied (original photo); reset also returns here. */
   private String defaultFilmStock() {
-    return "fujifilm_c200";
+    return FilmStockPolicy.NONE;
   }
 
   private void defaults() {
     putDefault("film_stock", defaultFilmStock());
     // A null or stale stock id survives has() and would become the literal "null" profile.
     String currentFilm = settings.optString("film_stock");
-    if (findFilmStock(currentFilm) == null) {
+    if (!FilmStockPolicy.isNone(currentFilm) && findFilmStock(currentFilm) == null) {
       String retiredFilm = SeasonalFilmPack.retiredFallbackStock(currentFilm);
       if (retiredFilm != null && find(films, retiredFilm) != null) {
         set("film_stock", retiredFilm);
@@ -852,6 +890,8 @@ public final class MainActivity extends Activity {
     }
     putDefault("print_stock", "kodak_portra_endura");
     putDefault("exposure_compensation_ev", 0);
+    putDefault(SceneLatitudePolicy.KEY_HIGHLIGHT, 0);
+    putDefault(SceneLatitudePolicy.KEY_SHADOW, 0);
     putDefault("print_brightness", 0);
     putDefault("m_filter_shift", 0);
     putDefault("y_filter_shift", 0);
@@ -909,11 +949,15 @@ public final class MainActivity extends Activity {
     try {
       if (k.equals("film_stock")) {
         String stockId = String.valueOf(v);
-        Stock stock = findFilmStock(stockId);
-        filmCategory = categoryForStockId(stockId);
-        if (stock != null
-            && !stockId.equals(settings.optString(k))
-            && find(papers, stock.target) != null) settings.put("print_stock", stock.target);
+        if (FilmStockPolicy.isNone(stockId)) {
+          filmCategory = "全部";
+        } else {
+          Stock stock = findFilmStock(stockId);
+          filmCategory = categoryForStockId(stockId);
+          if (stock != null
+              && !stockId.equals(settings.optString(k))
+              && find(papers, stock.target) != null) settings.put("print_stock", stock.target);
+        }
       }
       if (k.equals("print_stock")) {
         String filmId = resolvedFilmStock(settings);
@@ -1064,22 +1108,85 @@ public final class MainActivity extends Activity {
     editorScreen.setBackgroundColor(BG);
     screens.addView(editorScreen, new FrameLayout.LayoutParams(-1, -1));
     header = horizontal();
-    header.setPadding(dp(12), dp(3), dp(12), dp(3));
+    header.setPadding(dp(8), dp(3), dp(8), dp(3));
     FrameLayout toolbar = new FrameLayout(this);
     add(header, toolbar, -1, 48);
     ImageButton back = iconButton(R.drawable.ic_ui_back, "返回首页", () -> leaveEditor());
+    back.setPadding(dp(8), dp(8), dp(8), dp(8));
     toolbar.addView(
         back,
-        new FrameLayout.LayoutParams(dp(48), dp(44), Gravity.START | Gravity.CENTER_VERTICAL));
-    TextView title = text("照片编辑", AppStyle.TYPE_TITLE, INK);
-    title.setGravity(Gravity.CENTER);
-    AppStyle.setTypeface(title, AppStyle.FONT_BOLD);
-    title.setSingleLine(true);
-    title.setEllipsize(android.text.TextUtils.TruncateAt.END);
-    FrameLayout.LayoutParams titleLayout = new FrameLayout.LayoutParams(-1, dp(40), Gravity.CENTER);
-    // Equal insets reserve the wider action on both sides, so the title stays on the screen axis.
-    titleLayout.leftMargin = titleLayout.rightMargin = dp(94);
-    toolbar.addView(title, titleLayout);
+        new FrameLayout.LayoutParams(dp(44), dp(44), Gravity.START | Gravity.CENTER_VERTICAL));
+
+    // 纯净顶栏：撤销/重做/重置在左，直方图/对比/导出在右，中间完全留给照片。
+    LinearLayout historyActions = horizontal();
+    historyActions.setGravity(Gravity.CENTER_VERTICAL);
+    FrameLayout.LayoutParams historyLp =
+        new FrameLayout.LayoutParams(-2, dp(40), Gravity.START | Gravity.CENTER_VERTICAL);
+    historyLp.leftMargin = dp(46);
+    toolbar.addView(historyActions, historyLp);
+
+    undoButton = iconButton(R.drawable.ic_editor_undo, "撤销", () -> historyStep(false));
+    undoButton.setPadding(dp(6), dp(6), dp(6), dp(6));
+    controls.add(undoButton);
+    historyActions.addView(undoButton, new LinearLayout.LayoutParams(dp(36), dp(40)));
+    redoButton = iconButton(R.drawable.ic_editor_redo, "重做", () -> historyStep(true));
+    redoButton.setPadding(dp(6), dp(6), dp(6), dp(6));
+    controls.add(redoButton);
+    LinearLayout.LayoutParams redoParams = new LinearLayout.LayoutParams(dp(36), dp(40));
+    redoParams.leftMargin = dp(2);
+    historyActions.addView(redoButton, redoParams);
+    resetButton =
+        iconButton(
+            R.drawable.ic_ui_reset,
+            "重置显影参数",
+            () -> {
+              if (editorHasChanges()) reset();
+            });
+    resetButton.setPadding(dp(6), dp(6), dp(6), dp(6));
+    resetButton.setImageTintList(ColorStateList.valueOf(AppStyle.INK));
+    resetButton.setVisibility(View.GONE);
+    controls.add(resetButton);
+    LinearLayout.LayoutParams resetParams = new LinearLayout.LayoutParams(dp(36), dp(40));
+    resetParams.leftMargin = dp(2);
+    historyActions.addView(resetButton, resetParams);
+
+    LinearLayout viewActions = horizontal();
+    viewActions.setGravity(Gravity.CENTER_VERTICAL);
+    FrameLayout.LayoutParams viewLp =
+        new FrameLayout.LayoutParams(-2, dp(40), Gravity.END | Gravity.CENTER_VERTICAL);
+    viewLp.rightMargin = dp(96);
+    toolbar.addView(viewActions, viewLp);
+
+    histogramPanel = new HistogramPanel(this);
+    histogramPanel.setFloatingOverlay(true);
+    histogramPanel.setFrame(previewAnalysis);
+    histogramButton =
+        iconButton(R.drawable.ic_editor_histogram, "直方图", this::toggleHistogram);
+    histogramButton.setPadding(dp(6), dp(6), dp(6), dp(6));
+    histogramButton.setTooltipText("直方图");
+    histogramButton.setImageTintList(AppStyle.accentToggleTint());
+    controls.add(histogramButton);
+    viewActions.addView(histogramButton, new LinearLayout.LayoutParams(dp(36), dp(40)));
+
+    compareButton =
+        iconButton(
+            R.drawable.ic_editor_compare,
+            "对比原图",
+            () -> {
+              comparing = !comparing;
+              updateComparison();
+            });
+    compareButton.setPadding(dp(6), dp(6), dp(6), dp(6));
+    compareButton.setImageTintList(AppStyle.accentToggleTint());
+    controls.add(compareButton);
+    LinearLayout.LayoutParams compareParams = new LinearLayout.LayoutParams(dp(36), dp(40));
+    compareParams.leftMargin = dp(2);
+    viewActions.addView(compareButton, compareParams);
+
+    // 裁切改为底部第 5 个 Tab，顶栏不再保留按钮；旧引用保持 null 由各调用点空判。
+    cropButton = null;
+    cropActiveDot = null;
+
     exportButton = button("显影准备中…", AppStyle.ON_PRIMARY, AppStyle.PRIMARY);
     exportButton.setTextSize(AppStyle.TYPE_LABEL);
     exportButton.setPadding(dp(8), 0, dp(8), 0);
@@ -1100,6 +1207,16 @@ public final class MainActivity extends Activity {
     panelSpacer = new View(this);
     editorBody.addView(previewColumn);
     editorBody.addView(panelSpacer, new LinearLayout.LayoutParams(-1, 0, 1));
+    wideDivider = new View(this);
+    wideDivider.setBackground(
+        new GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            new int[] {0x00000000, 0x1effffff, 0x1effffff, 0x00000000}));
+    wideDivider.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+    wideDivider.setVisibility(View.GONE);
+    LinearLayout.LayoutParams wideDividerLp = new LinearLayout.LayoutParams(Math.max(1, dp(1)), -1);
+    wideDividerLp.setMargins(dp(6), dp(12), dp(2), dp(16));
+    editorBody.addView(wideDivider, wideDividerLp);
     editorBody.addView(toolsColumn);
     // 预览区高度是从编辑区高度推出来的，编辑区一变（旋转、窗口尺寸、系统栏变化）就重算。
     editorBody.addOnLayoutChangeListener(
@@ -1111,6 +1228,7 @@ public final class MainActivity extends Activity {
     previewColumn.addView(photoStage, new LinearLayout.LayoutParams(-1, 0, 1));
     photo = new PhotoView(this);
     photo.setOnClickListener(v -> togglePanelFromPreview());
+    photo.setOnHoldCompareChangeListener(this::setHoldCompareChromeHidden);
     photoStage.addView(photo, new FrameLayout.LayoutParams(-1, -1));
     statusRow = horizontal();
     statusRow.setGravity(Gravity.CENTER);
@@ -1151,107 +1269,29 @@ public final class MainActivity extends Activity {
             });
     previewColumn.addView(editorStrip, new LinearLayout.LayoutParams(-1, dp(64)));
     editorStrip.setVisibility(View.GONE);
-    FrameLayout meta = new FrameLayout(this);
-    editorMetaRow = meta;
-    meta.setPadding(dp(12), 0, dp(12), 0);
+    // 中腰操作行整体移除：动作全部收进顶栏，照片画布直接接到面板顶部。
+    editorMetaRow = null;
     fileLabel = text(filename, AppStyle.TYPE_MICRO, MUTED);
     fileLabel.setSingleLine(true);
     fileLabel.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
-    // Keep source details available without crowding the compact photo action bar.
+    // Source details stay available to code paths that refresh the label; never shown in the bar.
     fileLabel.setVisibility(View.GONE);
-    LinearLayout historyActions = horizontal();
-    historyActions.setGravity(Gravity.CENTER_VERTICAL);
-    undoButton = iconButton(R.drawable.ic_editor_undo, "撤销", () -> historyStep(false));
-    controls.add(undoButton);
-    historyActions.addView(undoButton, new LinearLayout.LayoutParams(dp(40), dp(40)));
-    redoButton = iconButton(R.drawable.ic_editor_redo, "重做", () -> historyStep(true));
-    controls.add(redoButton);
-    LinearLayout.LayoutParams redoParams = new LinearLayout.LayoutParams(dp(40), dp(40));
-    redoParams.leftMargin = dp(6);
-    historyActions.addView(redoButton, redoParams);
-    meta.addView(
-        historyActions,
-        new FrameLayout.LayoutParams(-2, dp(40), Gravity.START | Gravity.CENTER_VERTICAL));
-    resetButton = button("重置", AppStyle.INK, BG);
-    resetButton.setTextSize(AppStyle.TYPE_LABEL);
-    resetButton.setMinHeight(0);
-    resetButton.setMinWidth(dp(72));
-    resetButton.setPadding(dp(18), 0, dp(18), 0);
-    resetButton.setBackground(
-        new android.graphics.drawable.RippleDrawable(
-            ColorStateList.valueOf(AppStyle.RIPPLE),
-            AppStyle.shape(this, Color.TRANSPARENT, AppStyle.R_SMALL, true),
-            AppStyle.shape(this, Color.WHITE, AppStyle.R_SMALL, false)));
-    resetButton.setTextColor(
-        new ColorStateList(
-            new int[][] {new int[] {-android.R.attr.state_enabled}, new int[] {}},
-            new int[] {AppStyle.DISABLED, AppStyle.INK}));
-    AppStyle.setTypeface(resetButton, AppStyle.FONT_SEMIBOLD);
-    resetButton.setContentDescription("重置显影参数");
-    resetButton.setOnClickListener(
-        v -> {
-          if (editorHasChanges()) reset();
-        });
-    resetButton.setVisibility(View.GONE);
-    // Strictly centered on the 50% screen axis regardless of flanking button widths.
-    meta.addView(
-        resetButton, new FrameLayout.LayoutParams(-2, dp(32), Gravity.CENTER));
-    LinearLayout viewActions = horizontal();
-    viewActions.setGravity(Gravity.CENTER_VERTICAL);
-    histogramPanel = new HistogramPanel(this);
-    histogramPanel.setFrame(previewAnalysis);
-    histogramButton =
-        iconButton(R.drawable.ic_editor_histogram, "直方图", this::toggleHistogram);
-    histogramButton.setTooltipText("直方图");
-    histogramButton.setImageTintList(AppStyle.accentToggleTint());
-    controls.add(histogramButton);
-    viewActions.addView(histogramButton, new LinearLayout.LayoutParams(dp(40), dp(40)));
+    // 直方图悬浮在照片右上角，展开/收起不再挤压任何画面或面板高度。
+    if (histogramPanel != null) {
+      FrameLayout.LayoutParams histLp =
+          new FrameLayout.LayoutParams(dp(126), dp(48), Gravity.TOP | Gravity.END);
+      histLp.topMargin = dp(8);
+      histLp.rightMargin = dp(12);
+      photoStage.addView(histogramPanel, histLp);
+      histogramPanel.setVisibility(View.GONE);
+    }
     syncHistogramVisibility();
-    FrameLayout cropSlot = new FrameLayout(this);
-    cropButton = iconButton(R.drawable.ic_editor_crop, "裁切", this::openCropPage);
-    cropButton.setTag("editor.crop");
-    cropButton.setImageTintList(AppStyle.accentToggleTint());
-    controls.add(cropButton);
-    cropSlot.addView(cropButton, new FrameLayout.LayoutParams(-1, -1));
-    cropActiveDot = new View(this);
-    GradientDrawable cropDotBg = new GradientDrawable();
-    cropDotBg.setShape(GradientDrawable.OVAL);
-    cropDotBg.setColor(AppStyle.GOLD);
-    cropActiveDot.setBackground(cropDotBg);
-    cropActiveDot.setVisibility(View.GONE);
-    cropActiveDot.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-    FrameLayout.LayoutParams cropDotParams =
-        new FrameLayout.LayoutParams(dp(5), dp(5), Gravity.TOP | Gravity.END);
-    cropDotParams.topMargin = dp(6);
-    cropDotParams.rightMargin = dp(6);
-    cropSlot.addView(cropActiveDot, cropDotParams);
-    viewActions.addView(cropSlot, new LinearLayout.LayoutParams(dp(40), dp(40)));
-    compareButton =
-        iconButton(
-            R.drawable.ic_editor_compare,
-            "对比原图",
-            () -> {
-              comparing = !comparing;
-              updateComparison();
-            });
-    compareButton.setImageTintList(AppStyle.accentToggleTint());
-    controls.add(compareButton);
-    LinearLayout.LayoutParams compareParams = new LinearLayout.LayoutParams(dp(40), dp(40));
-    compareParams.leftMargin = dp(6);
-    viewActions.addView(compareButton, compareParams);
-    meta.addView(
-        viewActions,
-        new FrameLayout.LayoutParams(-2, dp(40), Gravity.END | Gravity.CENTER_VERTICAL));
-    LinearLayout.LayoutParams metaLayout = new LinearLayout.LayoutParams(-1, dp(40));
-    // 显影状态与操作行整体上移，收紧照片下方的空白；面板位置保持不变。
-    metaLayout.bottomMargin = dp(12);
-    previewColumn.addView(meta, metaLayout);
     tabRow = new SlidingTabBar(this, SlidingTabBar.Variant.DOCK);
     panel = vertical();
-    AppStyle.surface(panel, AppStyle.SURFACE, AppStyle.R_PANEL, true);
-    panel.setElevation(0);
+    // 去盒化：工作台直接落在页面底色上，不再包一层卡片。
+    panel.setBackground(null);
     LinearLayout.LayoutParams panelLayout = new LinearLayout.LayoutParams(-1, dp(panelHeight()));
-    panelLayout.setMargins(dp(12), dp(4), dp(12), 0);
+    panelLayout.setMargins(0, dp(4), 0, 0);
     toolsColumn.addView(panel, panelLayout);
     buildPanel();
     LinearLayout.LayoutParams navigation = new LinearLayout.LayoutParams(-1, dp(52));
@@ -1287,25 +1327,13 @@ public final class MainActivity extends Activity {
       int panelWidthDp = FoldableLayout.editorPanelWidthDp(windowW);
       boolean foldableSplit = wide && panelWidthDp > 0;
       if (photoStage != null) {
-        if (foldableSplit) {
-          photoStage.setBackground(AppStyle.shape(this, AppStyle.STAGE_BG, 12f, false));
-          photoStage.setClipToOutline(true);
-        } else {
-          // Compact outer screen and collapsed fullscreen stay edge-to-edge (v0.6.0 exact).
-          photoStage.setBackground(null);
-          photoStage.setClipToOutline(false);
-        }
-        // PhotoView already applies FRAME_PAD_DP (12dp) inside STAGE_BG; keep padding 0 to avoid
-        // double 24dp insets and touch dead zones.
+        // 去套盒：直屏与折叠展开态都用同一条细分隔线，预览不再包圆角舞台卡片。
+        photoStage.setBackground(null);
+        photoStage.setClipToOutline(false);
         photoStage.setPadding(0, 0, 0, 0);
       }
-      if (editorMetaRow != null
-          && editorMetaRow.getLayoutParams() instanceof LinearLayout.LayoutParams metaLp) {
-        int desiredMetaBottom = foldableSplit ? 0 : dp(12);
-        if (metaLp.bottomMargin != desiredMetaBottom) {
-          metaLp.bottomMargin = desiredMetaBottom;
-          editorMetaRow.setLayoutParams(metaLp);
-        }
+      if (wideDivider != null) {
+        wideDivider.setVisibility(foldableSplit ? View.VISIBLE : View.GONE);
       }
       if (tabRow != null && tabRow.getLayoutParams() instanceof LinearLayout.LayoutParams tabLp) {
         if (panelCollapsed && FoldableLayout.isFoldable(windowW)) {
@@ -1324,12 +1352,12 @@ public final class MainActivity extends Activity {
       }
       if (wide) {
         if (panelWidthDp > 0) {
-          // 折叠屏展开态：左侧预览自适应避开折痕，顶部与右栏 panel(4dp) 对齐，右侧锁定 296/336dp 满高。
+          // 折叠屏展开态：左侧预览贴齐顶底，右侧锁定 296/336dp 满高，中间只留 1dp 分隔线。
           LinearLayout.LayoutParams stageLp = new LinearLayout.LayoutParams(0, -1, 1f);
-          stageLp.setMargins(dp(16), dp(4), 0, dp(14));
+          stageLp.setMargins(dp(12), dp(4), 0, dp(10));
           previewColumn.setLayoutParams(stageLp);
           LinearLayout.LayoutParams toolLp = new LinearLayout.LayoutParams(dp(panelWidthDp), -1);
-          toolLp.leftMargin = dp(10);
+          toolLp.leftMargin = 0;
           toolsColumn.setLayoutParams(toolLp);
         } else {
           // 横屏手机：保持原有权重分栏。
@@ -1366,16 +1394,8 @@ public final class MainActivity extends Activity {
     if (panel.getChildCount() == 0) return;
     View content = panelBody != null ? panelBody : panel.getChildAt(0);
     LinearLayout.LayoutParams layout = (LinearLayout.LayoutParams) content.getLayoutParams();
-    int histogramH =
-        histogramPanel != null
-                && histogramPanel.getParent() == panel
-                && histogramPanel.getVisibility() == View.VISIBLE
-            ? (histogramPanel.getHeight() > 0
-                ? histogramPanel.getHeight()
-                : dp(panelHeight() < 320 ? 48 : 62))
-            : 0;
-    // 外层负责裁切收放，内部 ScrollView 保持完整高度（扣除可见直方图高度），避免视口跳动。
-    layout.height = animating ? Math.max(0, dp(panelHeight()) - histogramH) : 0;
+    // 外层负责裁切收放，内部 ScrollView 保持完整高度，避免视口跳动。
+    layout.height = animating ? Math.max(0, dp(panelHeight())) : 0;
     layout.weight = animating ? 0 : 1;
     content.setLayoutParams(layout);
   }
@@ -1413,7 +1433,7 @@ public final class MainActivity extends Activity {
     final int fromStageH = animateStageFixed ? photoStage.getHeight() : 0;
     final int strip = editorStrip != null && editorStrip.getVisibility() == View.VISIBLE ? dp(64) : 0;
     final int toPreviewH = Math.max(0, editorBody.getHeight() - dp(52) - dp(23) - toHeight - toMargin);
-    final int toStageAvail = Math.max(0, toPreviewH - strip - dp(40) - dp(12));
+    final int toStageAvail = Math.max(0, toPreviewH - strip);
     int targetStageH = toStageAvail;
     if (animateStageFixed && !panelCollapsed && strip > 0 && fullWidth > 0 && fullHeight > 0) {
       int width = previewColumn.getWidth();
@@ -1498,7 +1518,7 @@ public final class MainActivity extends Activity {
   private int previewHeightPx() {
     if (editorBody == null || editorBody.getHeight() <= 0) return 0;
     int tools = dp(52) + dp(23);
-    if (!panelCollapsed) tools += dp(4) + dp(panelMaxHeight());
+    if (!panelCollapsed) tools += dp(4) + dp(panelHeight());
     // 不设下限：极小窗口（分屏、悬浮窗）里面板本身已经按 panelLimit 缩过，再把这里垫高
     // 会把工具列顶出编辑区。宁可让照片区先让位——这和之前 weight=1 时的行为一致。
     return Math.max(0, editorBody.getHeight() - tools);
@@ -1558,7 +1578,45 @@ public final class MainActivity extends Activity {
    * 再点当前底部工具可整体隐藏面板，不引入随内容高矮变化的第三种高度。
    */
   private int panelHeight() {
-    return panelMaxHeight();
+    if (wideEditor() && !panelCollapsed) return panelMaxHeight();
+    if (settings == null) return panelMaxHeight();
+    int target;
+    if (selectedTab == 0) {
+      target = monochromeFilm() ? 312 : 274;
+    } else if (selectedTab == 1) {
+      target = (noFilm() || positiveFilm()) ? 136 : 256;
+    } else if (selectedTab == 2) {
+      target =
+          switch (gradeSection) {
+            case "曲线" -> 356;
+            case "暗角" -> 190;
+            case "颜色" -> 250;
+            case "颜色分级" -> 246;
+            case "颜色混合" -> 258;
+            default -> "影调".equals(gradeLightSub) ? 300 : 262;
+          };
+    } else if (selectedTab == 4) {
+      int h = 250;
+      if (dateFineOpen) h += 84;
+      if (borderAdjustOpen) {
+        FrameStyle st =
+            settings == null ? FrameStyle.NONE : FrameStyle.fromId(settings.optString("edge_style"));
+        if (st == FrameStyle.INSTANT) h += 88;
+        else if (st.film()) h += 84;
+        else if (st != FrameStyle.NONE && !st.filmCard()) h += 44;
+      }
+      target = Math.min(324, h);
+    } else if (selectedTab == 5) {
+      target =
+          switch (textureSection) {
+            case "漏光" -> 146;
+            case "测光画幅" -> noFilm() ? 270 : 250;
+            default -> noFilm() ? 262 : 246;
+          };
+    } else {
+      target = 236;
+    }
+    return Math.min(target, panelLimit());
   }
 
   /**
@@ -1567,7 +1625,7 @@ public final class MainActivity extends Activity {
    */
   private int curveChartHeight() {
     if (wideEditor()) return 180;
-    return Math.min(184, Math.max(152, panelMaxHeight() - 150));
+    return Math.min(156, Math.max(114, panelMaxHeight() - 190));
   }
 
   /**
@@ -2268,38 +2326,16 @@ public final class MainActivity extends Activity {
   }
 
   /**
-   * The photo stage follows the image's fitted height instead of keeping a tall letterbox. This
-   * brings the recent-photo strip close to the photo and keeps the developing pill inside the
-   * image. Panel focus mode still gives the stage the full available height.
+   * Keeps the photo stage filling the full vertical budget above the optional filmstrip and
+   * bottom action row so landscape photos stay optically centered and the action row remains
+   * anchored directly above the parameter panel without a dead gap or vertical strip jump.
    */
   private void updatePhotoStageHeight() {
     if (photoStage == null || previewColumn == null) return;
-    int strip = editorStrip != null && editorStrip.getVisibility() == View.VISIBLE ? dp(64) : 0;
     LinearLayout.LayoutParams params = (LinearLayout.LayoutParams) photoStage.getLayoutParams();
-    if (panelCollapsed || strip == 0 || wideEditor()) {
-      // Without the filmstrip (or in focus/wide mode), expand the display stage to fill the full
-      // vertical budget between the fixed top bar and the action row, centering the photo inside it.
-      if (params.height == 0 && params.weight == 1f && params.topMargin == 0) return;
-      params.height = 0;
-      params.weight = 1f;
-      params.topMargin = 0;
-      photoStage.setLayoutParams(params);
-      return;
-    }
-    int width = previewColumn.getWidth();
-    if (width <= 0) width = getResources().getDisplayMetrics().widthPixels;
-    int available = previewHeightPx() - strip - dp(40) - dp(12);
-    if (available <= 0) return;
-    int height = available;
-    if (fullWidth > 0 && fullHeight > 0) {
-      float pad = dp(PhotoView.framePadDp());
-      float imageWidth = Math.max(1, width - pad * 2);
-      int desired = Math.round(imageWidth * fullHeight / (float) fullWidth + pad * 2);
-      height = Math.min(available, Math.max(dp(120), desired));
-    }
-    if (params.height == height && params.weight == 0f && params.topMargin == 0) return;
-    params.height = height;
-    params.weight = 0f;
+    if (params.height == 0 && params.weight == 1f && params.topMargin == 0) return;
+    params.height = 0;
+    params.weight = 1f;
     params.topMargin = 0;
     photoStage.setLayoutParams(params);
   }
@@ -2544,6 +2580,7 @@ public final class MainActivity extends Activity {
   }
 
   private void cancelScreenTransitions() {
+    holdCompareChromeHidden = false;
     View[] views = {homeScreen, homeNav, editorScreen, header, editorMetaRow, photoStage, toolsColumn};
     for (View v : views) {
       if (v == null) continue;
@@ -2643,7 +2680,7 @@ public final class MainActivity extends Activity {
   }
 
   private void toggleHistogram() {
-    if (!isAdjustTool() || exporting || activeImport != null) return;
+    if (exporting || activeImport != null) return;
     histogramOpen = !histogramOpen;
     prefs.edit().putBoolean(HISTOGRAM_OPEN_PREF, histogramOpen).apply();
     if (histogramOpen && panelCollapsed) {
@@ -2659,48 +2696,23 @@ public final class MainActivity extends Activity {
 
   private void syncHistogramVisibility(boolean animateToggle) {
     if (histogramPanel == null) return;
-    boolean inAdjust = isAdjustTool();
-    boolean visible = inAdjust && histogramOpen && !panelCollapsed;
+    boolean visible = histogramOpen;
     histogramVisible = visible && editorScreen.getVisibility() == View.VISIBLE;
     if (histogramButton != null) {
-      histogramButton.setVisibility(inAdjust ? View.VISIBLE : View.GONE);
-      histogramButton.setSelected(inAdjust && histogramOpen);
+      histogramButton.setVisibility(View.VISIBLE);
+      histogramButton.setSelected(histogramOpen);
       histogramButton.setContentDescription(histogramOpen ? "收起直方图" : "直方图");
     }
     if (animateToggle) {
-      histogramPanel.setExpandedAnimated(
-          visible,
-          p -> {
-            if (editor != null) {
-              int topPad = Math.round(dp(16) - dp(6) * p);
-              if (editor.getPaddingTop() != topPad) {
-                editor.setPadding(
-                    editor.getPaddingLeft(),
-                    topPad,
-                    editor.getPaddingRight(),
-                    editor.getPaddingBottom());
-              }
-            }
-          });
+      histogramPanel.setExpandedAnimated(visible, null);
     } else {
       histogramPanel.setExpandedImmediate(visible);
-      if (editor != null) {
-        int topPad = dp(visible ? 10 : 16);
-        if (editor.getPaddingTop() != topPad) {
-          editor.setPadding(
-              editor.getPaddingLeft(), topPad, editor.getPaddingRight(), editor.getPaddingBottom());
-        }
-      }
     }
     requestHistogramAnalysis();
   }
 
   private void positionHistogram() {
-    if (histogramPanel == null || editor == null || !isAdjustTool()) return;
-    histogramPanel.setCompact(panelHeight() < 320);
-    if (histogramPanel.getParent() != panel) {
-      panel.addView(histogramPanel, 0, new LinearLayout.LayoutParams(-1, -2));
-    }
+    // 悬浮微窗固定在 photoStage 右上角，与面板/直方图开关都不产生纵向占位。
   }
 
   private void requestHistogramAnalysis() {
@@ -2772,6 +2784,10 @@ public final class MainActivity extends Activity {
     cancelScreenTransitions();
     photo.cancelPendingSingleTap();
     finishPendingSliderTaps();
+    if (tool == 3) {
+      openCropPage();
+      return;
+    }
     if (isCurrentTool(tool)) {
       togglePanelVisibility();
     } else {
@@ -2792,6 +2808,7 @@ public final class MainActivity extends Activity {
 
   /** Flips only presentation state; selectedTab retains the last tool and secondary tab. */
   private void togglePanelVisibility() {
+    setHoldCompareChromeHidden(false);
     cancelScreenTransitions();
     panelCollapsed = !panelCollapsed;
     if (!panelCollapsed) {
@@ -2808,10 +2825,44 @@ public final class MainActivity extends Activity {
     if (!panelCollapsed) animateSelectedTool();
   }
 
+  /**
+   * 长按原图：编辑态只在画面里叠原图，绝不隐藏顶栏/工具；只有单击进大图（面板收起）才收周边。
+   */
+  private void setHoldCompareChromeHidden(boolean hidden) {
+    if (hidden && !panelCollapsed) return;
+    if (holdCompareChromeHidden == hidden) return;
+    holdCompareChromeHidden = hidden;
+    long duration = AppMotion.PHOTO_COMPARE_MS;
+    if (header != null) {
+      header
+          .animate()
+          .alpha(hidden ? 0f : 1f)
+          .translationY(hidden ? -dp(8) : 0f)
+          .setDuration(duration)
+          .setInterpolator(AppMotion.PRECISION_OUT)
+          .start();
+    }
+    if (toolsColumn != null) {
+      toolsColumn
+          .animate()
+          .alpha(hidden ? 0f : 1f)
+          .translationY(hidden ? dp(12) : 0f)
+          .setDuration(duration)
+          .setInterpolator(AppMotion.PRECISION_OUT)
+          .start();
+    }
+    if (editorStrip != null && editorStrip.getVisibility() == View.VISIBLE) {
+      editorStrip.animate().alpha(hidden ? 0f : 1f).setDuration(duration).start();
+    }
+    if (histogramPanel != null && histogramPanel.getVisibility() == View.VISIBLE) {
+      histogramPanel.animate().alpha(hidden ? 0f : 1f).setDuration(duration).start();
+    }
+  }
+
   private void buildToolNavigation() {
     finishToolAnimations();
-    String[] labels = {"胶片", "调整", "边框", "质感"};
-    int[] tools = {0, 2, 4, 5};
+    String[] labels = {"胶片", "调整", "边框", "质感", "裁切"};
+    int[] tools = {0, 2, 4, 5, 3};
     int currentIdx = 0;
     for (int i = 0; i < tools.length; i++) {
       if (isCurrentTool(tools[i])) {
@@ -2827,7 +2878,14 @@ public final class MainActivity extends Activity {
     boolean animate = editorScreen != null && editorScreen.isShown();
     tabRow.setIndicatorVisible(true, animate);
     tabRow.select(currentIdx, animate);
+    int[] modDots = new int[labels.length];
+    modDots[4] = hasGeometryEdits() ? GOLD : 0;
+    tabRow.setItemBadgeDots(modDots);
     for (int i = 0; i < labels.length; i++) {
+      if (tools[i] == 3) {
+        tabRow.setItemContentDescription(i, hasGeometryEdits() ? "裁切（已应用）" : "裁切");
+        continue;
+      }
       boolean current = isCurrentTool(tools[i]);
       tabRow.setItemContentDescription(
           i, labels[i] + (current && !panelCollapsed ? "，收起参数面板" : "，展开参数面板"));
@@ -2907,13 +2965,9 @@ public final class MainActivity extends Activity {
    * densities (1.75x / 2.75x).
    */
   private void setFilmSelectionRing(FrameLayout frame, boolean selected) {
-    if (!selected) {
-      frame.setForeground(null);
-      return;
-    }
     GradientDrawable ring = box(Color.TRANSPARENT, 12f);
-    int stroke = dp(2);
-    ring.setStroke(stroke, GOLD);
+    int stroke = selected ? dp(2) : Math.max(1, dp(.75f));
+    ring.setStroke(stroke, selected ? GOLD : AppStyle.OUTLINE);
     int inset = Math.max(0, dp(3) - stroke);
     frame.setForeground(new InsetDrawable(ring, inset, inset, inset, inset));
   }
@@ -2969,14 +3023,14 @@ public final class MainActivity extends Activity {
     FrameLayout body = new FrameLayout(this);
     body.addView(scroll, new FrameLayout.LayoutParams(-1, -1));
     panelFade = new View(this);
-    panelFade.setBackground(AppStyle.easedScrim(AppStyle.SURFACE, false));
+    panelFade.setBackground(AppStyle.easedScrim(AppStyle.BG, false));
     panelFade.setClickable(false);
     panelFade.setFocusable(false);
     panelFade.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
     panelFade.setAlpha(0f);
     body.addView(panelFade, new FrameLayout.LayoutParams(-1, dp(FADE_ROW_DP + 6), Gravity.BOTTOM));
     panelTopFade = new View(this);
-    panelTopFade.setBackground(AppStyle.easedScrim(AppStyle.SURFACE, true));
+    panelTopFade.setBackground(AppStyle.easedScrim(AppStyle.BG, true));
     panelTopFade.setClickable(false);
     panelTopFade.setFocusable(false);
     panelTopFade.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
@@ -2987,7 +3041,11 @@ public final class MainActivity extends Activity {
     panel.addView(body, new LinearLayout.LayoutParams(-1, 0, 1));
     editor = vertical();
     // 外层面板顶圆角 20dp，顶部和左右留 16dp 同心呼吸空间，避免首行控件撞圆角或顶边发挤。
-    editor.setPadding(dp(16), dp(16), dp(16), dp(14));
+    if (wideEditor() && !panelCollapsed) {
+      editor.setPadding(dp(18), dp(14), dp(18), dp(12));
+    } else {
+      editor.setPadding(dp(16), dp(10), dp(16), dp(12));
+    }
     editor.setClipToPadding(false);
     // 内容增减会改变「能不能滚」，渐隐跟着重判一次。
     editor.addOnLayoutChangeListener(
@@ -2997,25 +3055,53 @@ public final class MainActivity extends Activity {
     positionHistogram();
     syncHistogramVisibility();
     if (!preserveTransition) updateEditorLayout();
-    if (selectedTab <= 1) {
-      SlidingTabBar modes =
-          new SlidingTabBar(this, SlidingTabBar.Variant.SEGMENT).setShowActiveDot(true);
-      modes.setItems(
-          new String[] {"胶片型号", "相纸与印相"},
-          selectedTab,
-          mode -> {
-            if (selectedTab == mode) return;
-            prevFilmModeIndex = selectedTab;
-            selectedTab = mode;
-            buildPanel();
+    boolean wideFilmHeader = wideEditor() && !panelCollapsed;
+    if (selectedTab == 0) {
+      LinearLayout filmHdr = horizontal();
+      TextView filmHeading = text("胶片型号", wideFilmHeader ? AppStyle.TYPE_BODY : AppStyle.TYPE_LABEL, INK);
+      AppStyle.setTypeface(filmHeading, AppStyle.FONT_BOLD);
+      filmHdr.addView(filmHeading, new LinearLayout.LayoutParams(0, -2, 1));
+      TextView paperEntry = button("相纸印相 ›", noFilm() ? MUTED : GOLD, AppStyle.CONTROL);
+      paperEntry.setTextSize(AppStyle.TYPE_LABEL);
+      paperEntry.setMinHeight(0);
+      paperEntry.setPadding(dp(12), 0, dp(12), 0);
+      paperEntry.setSingleLine(true);
+      if (noFilm()) paperEntry.setAlpha(0.5f);
+      paperEntry.setOnClickListener(
+          v -> {
+            prevFilmModeIndex = 0;
+            selectedTab = 1;
+            buildPanel(true);
+            animatePanel();
           });
-      for (int i = 0; i < modes.getTabCount(); i++) controls.add(modes.getTabView(i));
-      if (prevFilmModeIndex >= 0 && prevFilmModeIndex != selectedTab) {
-        modes.animateFrom(prevFilmModeIndex, selectedTab);
-        prevFilmModeIndex = -1;
-      }
-      add(editor, modes, -1, 38);
-      gap(editor, 12);
+      controls.add(paperEntry);
+      add(filmHdr, paperEntry, -2, wideFilmHeader ? 30 : 28);
+      add(editor, filmHdr, -1, wideFilmHeader ? 34 : 32);
+      gap(editor, wideFilmHeader ? 12 : 8);
+    } else if (selectedTab == 1) {
+      LinearLayout paperHdr = horizontal();
+      TextView backFilm = button("‹ 胶片", MUTED, AppStyle.CONTROL);
+      backFilm.setTextSize(AppStyle.TYPE_LABEL);
+      backFilm.setMinHeight(0);
+      backFilm.setPadding(dp(10), 0, dp(10), 0);
+      backFilm.setSingleLine(true);
+      backFilm.setOnClickListener(
+          v -> {
+            prevFilmModeIndex = 1;
+            selectedTab = 0;
+            buildPanel(true);
+            animatePanel();
+          });
+      controls.add(backFilm);
+      add(paperHdr, backFilm, -2, wideFilmHeader ? 30 : 28);
+      TextView paperHeading =
+          text("相纸与印相", wideFilmHeader ? AppStyle.TYPE_BODY : AppStyle.TYPE_LABEL, INK);
+      AppStyle.setTypeface(paperHeading, AppStyle.FONT_BOLD);
+      LinearLayout.LayoutParams paperHeadingLp = new LinearLayout.LayoutParams(0, -2, 1);
+      paperHeadingLp.leftMargin = dp(10);
+      paperHdr.addView(paperHeading, paperHeadingLp);
+      add(editor, paperHdr, -1, wideFilmHeader ? 36 : 32);
+      gap(editor, wideFilmHeader ? 14 : 10);
     }
     if (selectedTab == 0) {
       HorizontalScrollView categoryScroll = new HorizontalScrollView(this);
@@ -3053,7 +3139,26 @@ public final class MainActivity extends Activity {
       }
       categoryScroll.addView(categoryRow, new FrameLayout.LayoutParams(-2, -2));
       categoryScroll.setOnScrollChangeListener((v, x, y, oldX, oldY) -> filmCategoryBarScrollX = x);
-      add(editor, categoryScroll, -1, -2);
+      if (wideFilmHeader) {
+        add(editor, categoryScroll, -1, 36);
+      } else {
+        // 分类条按硬件边界裁切 + 右缘渐隐，绝不越过「相纸印相 ›」或滑出面板。
+        FrameLayout catWrap = new FrameLayout(this);
+        catWrap.setClipChildren(true);
+        catWrap.setClipToPadding(true);
+        catWrap.setOutlineProvider(android.view.ViewOutlineProvider.BOUNDS);
+        catWrap.setClipToOutline(true);
+        categoryScroll.setPadding(0, 0, dp(14), 0);
+        catWrap.addView(categoryScroll, new FrameLayout.LayoutParams(-1, -1));
+        View catFade = new View(this);
+        catFade.setBackground(
+            new GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                new int[] {Color.TRANSPARENT, AppStyle.BG}));
+        catFade.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        catWrap.addView(catFade, new FrameLayout.LayoutParams(dp(18), -1, Gravity.END));
+        add(editor, catWrap, -1, 36);
+      }
       if (SeasonalFilmPack.CATEGORY.equals(filmCategory)
           && SeasonalFilmPack.isAvailableForPick()) {
         gap(editor, 6);
@@ -3084,7 +3189,8 @@ public final class MainActivity extends Activity {
 
       // 画廊式胶片选择：方形缩略图就是「当前这张照片用这卷胶片显影后的样子」，标签在下方，
       // 选中用 2dp 金色描边。缩略图仍逐卷独立 open，显影进程只解码一次源图。
-      final int thumbSize = 88, thumbGap = 10, labelHeight = 22;
+      final int thumbSize = wideEditor() ? 88 : 68, thumbGap = wideEditor() ? 10 : 8,
+          labelHeight = 22;
       final int stride = thumbSize + thumbGap;
       final int cardHeight = thumbSize + 7 + labelHeight + 4;
       syncThumbCache();
@@ -3110,6 +3216,7 @@ public final class MainActivity extends Activity {
         }
       } else {
         if (filmCategory.equals("全部")) {
+          visibleStocks.add(NO_FILM_STOCK);
           for (SeasonalFilmPack.Entry entry : SeasonalFilmPack.pickableEntries()) {
             visibleStocks.add(virtualSeasonalStock(entry));
           }
@@ -3181,13 +3288,16 @@ public final class MainActivity extends Activity {
             thumb.setTag(stock.id);
             thumb.setBackground(box(AppStyle.CONTROL, 9f));
             thumb.setClipToOutline(true);
-            Bitmap cachedThumb = filmThumbs.get(stock.id);
+            Bitmap cachedThumb =
+                FilmStockPolicy.isNone(stock.id) ? originalFilmThumb() : filmThumbs.get(stock.id);
             if (cachedThumb != null && !cachedThumb.isRecycled())
               thumb.setImageBitmap(cachedThumb);
             frame.addView(thumb, new FrameLayout.LayoutParams(-1, -1));
             card.addView(frame, new LinearLayout.LayoutParams(-1, -2));
 
-            if (isFavoriteFilm(stock.id) && !filmCategory.equals("收藏")) {
+            if (!FilmStockPolicy.isNone(stock.id)
+                && isFavoriteFilm(stock.id)
+                && !filmCategory.equals("收藏")) {
               ImageView badge = favoriteBadgeView();
               FrameLayout.LayoutParams badgeParams =
                   new FrameLayout.LayoutParams(dp(14), dp(14), Gravity.TOP | Gravity.END);
@@ -3230,12 +3340,14 @@ public final class MainActivity extends Activity {
                   scheduleRender();
                   buildPanel();
                 });
-            card.setOnLongClickListener(
-                v -> {
-                  Haptics.longPress(card);
-                  openFavoriteMenu(stock.id, frame);
-                  return true;
-                });
+            if (!FilmStockPolicy.isNone(stock.id)) {
+              card.setOnLongClickListener(
+                  v -> {
+                    Haptics.longPress(card);
+                    openFavoriteMenu(stock.id, frame);
+                    return true;
+                  });
+            }
             controls.add(card);
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -2, 1f);
             if (c > 0) lp.leftMargin = dp(cellGapDp);
@@ -3286,13 +3398,16 @@ public final class MainActivity extends Activity {
           thumb.setTag(stock.id);
           thumb.setBackground(box(AppStyle.CONTROL, 9f));
           thumb.setClipToOutline(true);
-          Bitmap cachedThumb = filmThumbs.get(stock.id);
+          Bitmap cachedThumb =
+              FilmStockPolicy.isNone(stock.id) ? originalFilmThumb() : filmThumbs.get(stock.id);
           if (cachedThumb != null && !cachedThumb.isRecycled())
             thumb.setImageBitmap(cachedThumb);
           frame.addView(thumb, new FrameLayout.LayoutParams(-1, -1));
           add(card, frame, thumbSize, thumbSize);
 
-          if (isFavoriteFilm(stock.id) && !filmCategory.equals("收藏")) {
+          if (!FilmStockPolicy.isNone(stock.id)
+              && isFavoriteFilm(stock.id)
+              && !filmCategory.equals("收藏")) {
             ImageView badge = favoriteBadgeView();
             FrameLayout.LayoutParams badgeParams =
                 new FrameLayout.LayoutParams(dp(14), dp(14), Gravity.TOP | Gravity.END);
@@ -3359,12 +3474,14 @@ public final class MainActivity extends Activity {
                 scheduleRender();
                 buildPanel();
               });
-          card.setOnLongClickListener(
-              v -> {
-                Haptics.longPress(card);
-                openFavoriteMenu(stock.id, frame);
-                return true;
-              });
+          if (!FilmStockPolicy.isNone(stock.id)) {
+            card.setOnLongClickListener(
+                v -> {
+                  Haptics.longPress(card);
+                  openFavoriteMenu(stock.id, frame);
+                  return true;
+                });
+          }
           controls.add(card);
           LinearLayout.LayoutParams lp =
               new LinearLayout.LayoutParams(dp(thumbSize), dp(cardHeight));
@@ -3403,11 +3520,35 @@ public final class MainActivity extends Activity {
         thumbSizePx = dp(thumbSize);
       }
 
-      gap(editor, 12);
-      if (monochromeFilm()) blackWhiteFilterChoice();
-      slider("exposure_compensation_ev", "胶片曝光", -3, 3, .1, " EV");
+      // 展开态把三根显影滑块固定在右栏底部，滚动网格时也一直可见。
+      LinearLayout filmSliderHost = editor;
+      if (wideFilmHeader) {
+        LinearLayout filmFooter = vertical();
+        filmFooter.setPadding(dp(16), dp(10), dp(16), dp(8));
+        panel.addView(filmFooter, new LinearLayout.LayoutParams(-1, -2));
+        filmSliderHost = filmFooter;
+      } else {
+        gap(editor, 12);
+      }
+      if (noFilm()) {
+        LinearLayout filmOnlyBox = vertical();
+        slider(filmOnlyBox, "exposure_compensation_ev", "胶片曝光", -3, 3, .1, " EV");
+        slider(filmOnlyBox, SceneLatitudePolicy.KEY_HIGHLIGHT, "高光宽容度", 0, 100, 1, " %");
+        slider(filmOnlyBox, SceneLatitudePolicy.KEY_SHADOW, "暗部宽容度", 0, 100, 1, " %");
+        disableFilmOnlyGroup(filmOnlyBox);
+        add(filmSliderHost, filmOnlyBox, -1, -2);
+      } else {
+        if (monochromeFilm()) blackWhiteFilterChoice();
+        slider(filmSliderHost, "exposure_compensation_ev", "胶片曝光", -3, 3, .1, " EV");
+        slider(filmSliderHost, SceneLatitudePolicy.KEY_HIGHLIGHT, "高光宽容度", 0, 100, 1, " %");
+        slider(filmSliderHost, SceneLatitudePolicy.KEY_SHADOW, "暗部宽容度", 0, 100, 1, " %");
+      }
 
     } else if (selectedTab == 1) {
+      if (noFilm()) {
+        panelNote("未选择胶片", "当前为原图直出，相纸与印相滤色不参与处理。选择胶片后可切换相纸，或前往「调整」直接调色。");
+        return;
+      }
       SeasonalFilmPack.Entry seasonalPaper =
           SeasonalFilmPack.findById(resolvedFilmStock(settings));
       if (seasonalPaper == null && positiveFilm()) {
@@ -3487,105 +3628,213 @@ public final class MainActivity extends Activity {
     } else if (selectedTab == 4) {
       buildFramePanel();
     } else {
-      slider("grain_amount", "银盐颗粒", 0, 2, .05, " ×");
-      slider("halation_amount", "高光光晕", 0, 4, .1, " ×");
-      lightLeakControls();
-      if (FilmStockPolicy.cinestill800t(settings.optString("film_stock")))
-        slider("halation_headroom_ev", "高光余量", 0, 8, .1, " EV");
-      slider("halation_boost_ev", "光晕增强", 0, 8, .1, " EV");
-      slider("halation_scatter_amount", "乳剂散射", 0, 1, .05, "");
-      toggle("antihalation_removed", "移除防光晕层", false);
-      slider("dir_couplers_amount", "显影耦合", 0, 4, .1, " ×");
-      slider("density_curve_gamma", "胶片反差", .2, 4, .05, " ×");
-      slider("lens_blur_um", "镜头柔化", 0, 40, .5, " μm");
-      slider("scanner_lens_blur", "扫描柔化", 0, 5, .1, " px");
-      if (!positiveFilm()) {
-        slider("glare_amount", "相纸炫光", 0, 30, .5, " ×");
-        slider("preflash_exposure", "相纸预闪", 0, .1, .002, "");
+      boolean wideRail = wideEditor() && !panelCollapsed;
+      String[] textureSections = {"颗粒光晕", "暗房光学", "漏光", "测光画幅"};
+      int textureIdx = 0;
+      for (int i = 0; i < textureSections.length; i++) {
+        if (textureSections[i].equals(textureSection)) textureIdx = i;
       }
-      // 测光：上游把「关闭」也当成一个档位（Custom），所以这里是一排意图而不是开关 + 下拉，
-      // 免得开关关着、下面那行还亮着却不起作用。
-      gap(editor, 4);
-      TextView meterLabel = text("测光", AppStyle.TYPE_LABEL, MUTED);
-      meterLabel.setTag("editor.meter.label");
-      add(editor, meterLabel, -1, 22);
-      gap(editor, 8);
-      LinearLayout meters = horizontal();
-      meters.setTag("editor.meter.options");
-      String[] meterNames = {"关闭", "均衡", "中央主体", "保护高光", "保护阴影"};
-      String[] meterIds = {"custom", "balanced", "center", "protect_highlights", "protect_shadows"};
-      String activeMeter = meterState();
-      for (int i = 0; i < meterNames.length; i++) {
-        boolean on = meterIds[i].equals(activeMeter);
-        TextView chip = button(meterNames[i], on ? GOLD : MUTED, on ? AppStyle.CONTROL : BG);
-        chip.setTextSize(AppStyle.TYPE_LABEL);
-        chip.setPadding(dp(4), 0, dp(4), 0);
-        chip.setMinHeight(0);
-        chip.setSelected(on);
-        AppStyle.setTypeface(
-            chip, on ? AppStyle.FONT_BOLD : AppStyle.FONT_REGULAR);
-        chip.setAutoSizeTextTypeUniformWithConfiguration(
-            9, 11, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
-        final String meter = meterIds[i];
-        chip.setOnClickListener(
-            v -> {
-              set("auto_exposure", !meter.equals("custom"));
-              if (!meter.equals("custom")) set("auto_exposure_method", meter);
-              scheduleRender();
-              buildPanel();
-            });
-        LinearLayout.LayoutParams chipLayout = new LinearLayout.LayoutParams(0, dp(38), 1);
-        if (i > 0) chipLayout.leftMargin = dp(4);
-        meters.addView(chip, chipLayout);
-      }
-      add(editor, meters, -1, 38);
-      gap(editor, 16);
-      LinearLayout format = horizontal();
-      TextView label = text("胶片画幅", AppStyle.TYPE_LABEL, INK);
-      format.addView(label, new LinearLayout.LayoutParams(0, dp(40), 1));
-      TextView pick = button(formatName(), GOLD, AppStyle.CONTROL);
-      pick.setTextSize(AppStyle.TYPE_LABEL);
-      pick.setPadding(dp(16), 0, dp(16), 0);
-      // 宽度跟着文字走，小屏 + 大字号时容易被父容器挤到省略号；锁一个下限宽度，
-      // 再给它一点与标签的距离，就不至于贴着「胶片画幅」还被截断。
-      pick.setMinWidth(dp(96));
-      pick.setSingleLine(true);
-      pick.setEllipsize(android.text.TextUtils.TruncateAt.END);
-      pick.setMinHeight(0);
-      pick.setOnClickListener(
-          v -> {
-            int mm = settings.optInt("film_format_mm", 36);
-            PickerDialogs.choose(
-                this,
-                v,
-                "胶片画幅",
-                new String[] {"135 · 36 mm", "中画幅 · 60 mm", "小画幅 · 18 mm"},
-                mm == 60 ? 1 : mm == 18 ? 2 : 0,
-                PickerDialogs.Style.FORMAT,
-                PickerDialogs.LegacyList.OPTIONS,
-                n -> {
-                  set("film_format_mm", new int[] {36, 60, 18}[n]);
-                  scheduleRender();
-                  buildPanel();
-                });
+      SlidingTabBar textureModules = new SlidingTabBar(this, SlidingTabBar.Variant.ACCENT_PILLS);
+      textureModules.setItems(
+          textureSections,
+          textureIdx,
+          idx -> {
+            if (textureSections[idx].equals(textureSection)) return;
+            textureSection = textureSections[idx];
+            buildPanel(true);
+            animatePanel();
           });
-      LinearLayout.LayoutParams pickLayout = new LinearLayout.LayoutParams(-2, dp(40));
-      pickLayout.leftMargin = dp(10);
-      format.addView(pick, pickLayout);
-      add(editor, format, -1, 40);
-      gap(editor, 12);
-      rule(editor);
-      gap(editor, 12);
-      TextView reset = button("恢复默认显影参数", MUTED, AppStyle.CONTROL);
-      reset.setOnClickListener(
-          v ->
-              new Haptics.DialogBuilder(this)
-                  .setTitle("恢复默认显影？")
-                  .setMessage("保留当前照片，将胶片、相纸与调整恢复为默认值。可用撤销返回。")
-                  .setPositiveButton("恢复", (d, n) -> reset())
-                  .setNegativeButton("取消", null)
-                  .show());
-      add(editor, reset, -1, 39);
+      for (int i = 0; i < textureModules.getTabCount(); i++)
+        controls.add(textureModules.getTabView(i));
+      add(editor, textureModules, -1, 30);
+      gap(editor, wideRail ? 16 : 12);
+
+      if ("颗粒光晕".equals(textureSection)) {
+        LinearLayout subs = horizontal();
+        subs.setGravity(Gravity.CENTER_VERTICAL);
+        String[] grainSubs = {"颗粒与光晕", "光晕进阶"};
+        for (int i = 0; i < grainSubs.length; i++) {
+          final String sub = grainSubs[i];
+          TextView st =
+              framelessSubTab(
+                  sub,
+                  sub.equals(textureGrainSub),
+                  () -> {
+                    if (sub.equals(textureGrainSub)) return;
+                    textureGrainSub = sub;
+                    buildPanel(true);
+                    animatePanel();
+                  });
+          LinearLayout.LayoutParams slp =
+              new LinearLayout.LayoutParams(wideRail ? 0 : -2, dp(32), wideRail ? 1f : 0f);
+          if (i > 0) slp.leftMargin = dp(wideRail ? 0 : 18);
+          subs.addView(st, slp);
+        }
+        add(editor, subs, -1, 32);
+        gap(editor, wideRail ? 14 : 10);
+
+        LinearLayout grainBox = vertical();
+        if ("光晕进阶".equals(textureGrainSub)) {
+          if (FilmStockPolicy.cinestill800t(settings.optString("film_stock")))
+            slider(grainBox, "halation_headroom_ev", "高光余量", 0, 8, .1, " EV");
+          slider(grainBox, "halation_boost_ev", "光晕增强", 0, 8, .1, " EV");
+          slider(grainBox, "halation_scatter_amount", "乳剂散射", 0, 1, .05, "");
+          LinearLayout savedEd = editor;
+          editor = grainBox;
+          try {
+            toggle("antihalation_removed", "移除防光晕层", false);
+          } finally {
+            editor = savedEd;
+          }
+          slider(grainBox, "dir_couplers_amount", "显影耦合", 0, 4, .1, " ×");
+          slider(grainBox, "density_curve_gamma", "胶片反差", .2, 4, .05, " ×");
+        } else {
+          slider(grainBox, "grain_amount", "银盐颗粒", 0, 2, .05, " ×");
+          slider(grainBox, "halation_amount", "高光光晕", 0, 4, .1, " ×");
+        }
+        if (noFilm()) {
+          TextView hint =
+              text("当前为原图 · 选择胶片后可调颗粒与暗房光学", AppStyle.TYPE_MICRO, MUTED);
+          add(editor, hint, -1, -2);
+          gap(editor, 8);
+          disableFilmOnlyGroup(grainBox);
+        }
+        add(editor, grainBox, -1, -2);
+      } else if ("暗房光学".equals(textureSection)) {
+        LinearLayout subs = horizontal();
+        subs.setGravity(Gravity.CENTER_VERTICAL);
+        String[] opticSubs = {"胶片光学", "扫描与相纸"};
+        for (int i = 0; i < opticSubs.length; i++) {
+          final String sub = opticSubs[i];
+          TextView st =
+              framelessSubTab(
+                  sub,
+                  sub.equals(textureOpticsSub),
+                  () -> {
+                    if (sub.equals(textureOpticsSub)) return;
+                    textureOpticsSub = sub;
+                    buildPanel(true);
+                    animatePanel();
+                  });
+          LinearLayout.LayoutParams slp =
+              new LinearLayout.LayoutParams(wideRail ? 0 : -2, dp(32), wideRail ? 1f : 0f);
+          if (i > 0) slp.leftMargin = dp(wideRail ? 0 : 18);
+          subs.addView(st, slp);
+        }
+        add(editor, subs, -1, 32);
+        gap(editor, wideRail ? 14 : 10);
+        LinearLayout opticBox = vertical();
+        if ("扫描与相纸".equals(textureOpticsSub)) {
+          slider(opticBox, "scanner_lens_blur", "扫描柔化", 0, 5, .1, " px");
+          if (!positiveFilm()) {
+            slider(opticBox, "glare_amount", "相纸炫光", 0, 30, .5, " ×");
+            slider(opticBox, "preflash_exposure", "相纸预闪", 0, .1, .002, "");
+          }
+        } else {
+          slider(opticBox, "lens_blur_um", "镜头柔化", 0, 40, .5, " μm");
+        }
+        if (noFilm()) {
+          TextView hint =
+              text("当前为原图 · 选择胶片后可调颗粒与暗房光学", AppStyle.TYPE_MICRO, MUTED);
+          add(editor, hint, -1, -2);
+          gap(editor, 8);
+          disableFilmOnlyGroup(opticBox);
+        }
+        add(editor, opticBox, -1, -2);
+      } else if ("漏光".equals(textureSection)) {
+        lightLeakControls();
+        gap(editor, 6);
+        TextView leakHint =
+            text(
+                "彩光与开卷按胶片型号自动匹配；固定光学漏光可直接换一个形态",
+                AppStyle.TYPE_MICRO,
+                MUTED);
+        leakHint.setMaxLines(2);
+        add(editor, leakHint, -1, -2);
+      } else {
+        // 测光：上游把「关闭」也当成一个档位（Custom），所以这里是一排意图而不是开关 + 下拉，
+        // 免得开关关着、下面那行还亮着却不起作用。
+        TextView meterLabel = text("测光", AppStyle.TYPE_LABEL, MUTED);
+        meterLabel.setTag("editor.meter.label");
+        add(editor, meterLabel, -1, 22);
+        gap(editor, 8);
+        LinearLayout meters = horizontal();
+        meters.setTag("editor.meter.options");
+        String[] meterNames = {"关闭", "均衡", "中央主体", "保护高光", "保护阴影"};
+        String[] meterIds = {
+          "custom", "balanced", "center", "protect_highlights", "protect_shadows"
+        };
+        String activeMeter = meterState();
+        for (int i = 0; i < meterNames.length; i++) {
+          boolean on = meterIds[i].equals(activeMeter);
+          TextView chip = button(meterNames[i], on ? GOLD : MUTED, on ? AppStyle.CONTROL : BG);
+          chip.setTextSize(AppStyle.TYPE_LABEL);
+          chip.setPadding(dp(4), 0, dp(4), 0);
+          chip.setMinHeight(0);
+          chip.setSelected(on);
+          AppStyle.setTypeface(chip, on ? AppStyle.FONT_BOLD : AppStyle.FONT_REGULAR);
+          chip.setAutoSizeTextTypeUniformWithConfiguration(
+              9, 11, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
+          final String meter = meterIds[i];
+          chip.setOnClickListener(
+              v -> {
+                set("auto_exposure", !meter.equals("custom"));
+                if (!meter.equals("custom")) set("auto_exposure_method", meter);
+                scheduleRender();
+                buildPanel();
+              });
+          LinearLayout.LayoutParams chipLayout = new LinearLayout.LayoutParams(0, dp(38), 1);
+          if (i > 0) chipLayout.leftMargin = dp(4);
+          meters.addView(chip, chipLayout);
+        }
+        add(editor, meters, -1, 38);
+        gap(editor, wideRail ? 20 : 16);
+
+        TextView formatLabel = text("胶片画幅", AppStyle.TYPE_LABEL, MUTED);
+        add(editor, formatLabel, -1, 22);
+        gap(editor, 8);
+        LinearLayout formatRow = horizontal();
+        formatRow.setTag("editor.format.options");
+        String[] formatNames = {"135 · 36", "中画幅 · 60", "小画幅 · 18"};
+        int[] formatMm = {36, 60, 18};
+        int curMm = settings.optInt("film_format_mm", 36);
+        for (int i = 0; i < formatNames.length; i++) {
+          boolean on = formatMm[i] == curMm;
+          TextView chip = button(formatNames[i], on ? GOLD : MUTED, on ? AppStyle.CONTROL : BG);
+          chip.setTextSize(AppStyle.TYPE_LABEL);
+          chip.setMinHeight(0);
+          chip.setPadding(dp(6), 0, dp(6), 0);
+          chip.setSingleLine(true);
+          chip.setSelected(on);
+          AppStyle.setTypeface(chip, on ? AppStyle.FONT_BOLD : AppStyle.FONT_REGULAR);
+          chip.setAutoSizeTextTypeUniformWithConfiguration(
+              9, 11, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
+          final int mm = formatMm[i];
+          chip.setOnClickListener(
+              v -> {
+                set("film_format_mm", mm);
+                scheduleRender();
+                buildPanel();
+              });
+          LinearLayout.LayoutParams chipLayout = new LinearLayout.LayoutParams(0, dp(36), 1);
+          if (i > 0) chipLayout.leftMargin = dp(4);
+          formatRow.addView(chip, chipLayout);
+        }
+        add(editor, formatRow, -1, 36);
+        gap(editor, wideRail ? 18 : 14);
+        rule(editor);
+        gap(editor, 12);
+        TextView reset = button("恢复默认显影参数", MUTED, AppStyle.CONTROL);
+        reset.setOnClickListener(
+            v ->
+                new Haptics.DialogBuilder(this)
+                    .setTitle("恢复默认显影？")
+                    .setMessage("保留当前照片，将胶片、相纸与调整恢复为默认值。可用撤销返回。")
+                    .setPositiveButton("恢复", (d, n) -> reset())
+                    .setNegativeButton("取消", null)
+                    .show());
+        add(editor, reset, -1, 39);
+      }
     }
     // 新页从顶部开始，滚动事件不一定触发，渐隐要自己重算一次。
     panel.post(this::updatePanelFade);
@@ -3616,42 +3865,42 @@ public final class MainActivity extends Activity {
         settings.optString("film_stock"), settings.optString("camera_filter"));
     int selected = Math.max(0, Arrays.asList(ids).indexOf(current));
 
-    LinearLayout row = horizontal();
-    row.setPadding(0, 0, 0, 0);
-    row.setFocusable(true);
-    row.setClickable(true);
-    row.setTag("black_white_filter");
-    row.setContentDescription("黑白滤镜，当前" + values[selected]);
+    LinearLayout header = horizontal();
+    header.setTag("black_white_filter");
+    header.setContentDescription("黑白滤镜，当前" + values[selected]);
     TextView label = text("黑白滤镜", AppStyle.TYPE_BODY, INK);
     AppStyle.setTypeface(label, AppStyle.FONT_MEDIUM);
-    row.addView(label, new LinearLayout.LayoutParams(0, dp(44), 1));
+    header.addView(label, new LinearLayout.LayoutParams(0, -2, 1));
+    TextView value = text(values[selected], AppStyle.TYPE_MICRO, GOLD);
+    AppStyle.setTypeface(value, AppStyle.FONT_SEMIBOLD);
+    header.addView(value, new LinearLayout.LayoutParams(-2, -2));
+    add(editor, header, -1, 24);
+    gap(editor, 8);
 
-    TextView value = text(values[selected], AppStyle.TYPE_LABEL, GOLD);
-    AppStyle.setTypeface(value, AppStyle.FONT_MEDIUM);
-    value.setGravity(Gravity.CENTER);
-    value.setPadding(dp(13), 0, dp(13), 0);
-    value.setMinWidth(dp(58));
-    GradientDrawable valueShape = AppStyle.pill(this, AppStyle.CONTROL, false);
-    valueShape.setStroke(Math.max(1, dp(.6f)), AppStyle.OUTLINE);
-    value.setBackground(valueShape);
-    row.addView(value, new LinearLayout.LayoutParams(-2, dp(32), 0));
-    controls.add(row);
-    row.setOnClickListener(
-        v ->
-            PickerDialogs.choose(
-                this,
-                v,
-                "黑白滤镜",
-                names,
-                selected,
-                PickerDialogs.Style.DESCRIPTION,
-                PickerDialogs.LegacyList.RADIO,
-                which -> {
-                  set("camera_filter", ids[which]);
-                  scheduleRender();
-                  buildPanel();
-                }));
-    add(editor, row, -1, 44);
+    LinearLayout rings = horizontal();
+    rings.setGravity(Gravity.CENTER_VERTICAL);
+    int[] ringColors = {0xffdedede, 0xffd9c34a, 0xffe08a3c, 0xffd0533d, 0xff5fa34e, 0xff4c7fd9};
+    for (int i = 0; i < ids.length; i++) {
+      final String filterId = ids[i];
+      boolean on = i == selected;
+      View dot = new View(this);
+      dot.setClickable(true);
+      dot.setFocusable(true);
+      dot.setContentDescription(values[i]);
+      styleColorRing(dot, ringColors[i], on);
+      dot.setOnClickListener(
+          v -> {
+            set("camera_filter", filterId);
+            scheduleRender();
+            buildPanel();
+          });
+      controls.add(dot);
+      LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(dp(26), dp(26));
+      if (i > 0) dlp.leftMargin = dp(6);
+      rings.addView(dot, dlp);
+    }
+    rings.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
+    add(editor, rings, -1, 30);
     gap(editor, 10);
   }
 
@@ -3818,9 +4067,54 @@ public final class MainActivity extends Activity {
         });
   }
 
+  /** 无框子项：只有当前项高亮，不画底、不画描边。 */
+  private TextView framelessSubTab(String label, boolean active, Runnable onPick) {
+    TextView v = text(label, AppStyle.TYPE_LABEL, active ? GOLD : MUTED);
+    AppStyle.setTypeface(v, active ? AppStyle.FONT_BOLD : AppStyle.FONT_MEDIUM);
+    v.setGravity(Gravity.CENTER);
+    v.setSingleLine(true);
+    v.setPadding(dp(4), 0, dp(4), 0);
+    v.setOnClickListener(x -> onPick.run());
+    controls.add(v);
+    return v;
+  }
+
+  /** 色环：未选中是彩色细环，选中是实心色点 + 金色外圈，颜色本身说明色域。 */
+  private void styleColorRing(View v, int color, boolean active) {
+    GradientDrawable ring = new GradientDrawable();
+    ring.setShape(GradientDrawable.OVAL);
+    if (active) {
+      ring.setColor(color);
+      ring.setStroke(Math.max(1, dp(1.5f)), AppStyle.GOLD);
+    } else {
+      ring.setColor(Color.TRANSPARENT);
+      ring.setStroke(Math.max(1, dp(2.5f)), color);
+    }
+    v.setBackground(ring);
+  }
+
+  /** 混色页底部的一行摘要：只列出真正动过的色域，没调就明说。 */
+  private String hslEditedSummary() {
+    String[] ids = {"red", "orange", "yellow", "green", "cyan", "blue", "purple", "magenta"};
+    String[] names = {"红", "橙", "黄", "绿", "青", "蓝", "紫", "洋红"};
+    StringBuilder sb = new StringBuilder();
+    for (int i = 0; i < ids.length; i++) {
+      int h = settings.optInt("hsl_" + ids[i] + "_hue");
+      int s = settings.optInt("hsl_" + ids[i] + "_saturation");
+      int l = settings.optInt("hsl_" + ids[i] + "_luminance");
+      if (h == 0 && s == 0 && l == 0) continue;
+      if (sb.length() > 0) sb.append(" / ");
+      sb.append(names[i]).append(' ').append(h).append('/').append(s).append('/').append(l);
+    }
+    return sb.length() == 0 ? "未调整任何色域" : "已调色域 · " + sb;
+  }
+
   private void buildGradePanel() {
-    String[] sections = {"基础", "曲线", "颜色分级", "颜色混合", "暗角"};
-    String[] labels = {"基础", "曲线", "颜色分级", "HSL", "暗角"};
+    // 旧会话把「基础」叫了整年，别让老设置落到错误的默认页。
+    if ("基础".equals(gradeSection)) gradeSection = "光影";
+    if ("HSL".equals(gradeSection)) gradeSection = "颜色混合";
+    String[] sections = {"光影", "颜色", "曲线", "颜色分级", "颜色混合", "暗角"};
+    String[] labels = {"光影", "颜色", "曲线", "颜色分级", "混色", "暗角"};
     int currentIdx = 0;
     for (int i = 0; i < sections.length; i++) {
       if (gradeSection.equals(sections[i])) {
@@ -3847,45 +4141,103 @@ public final class MainActivity extends Activity {
       prevGradeSectionIndex = -1;
     }
     add(editor, groups, -1, 30);
-    gap(editor, gradeSection.equals("曲线") ? 12 : 16);
+    gap(editor, gradeSection.equals("曲线") ? 12 : 14);
     LinearLayout gradeContent = vertical();
     editor.addView(gradeContent, new LinearLayout.LayoutParams(-1, -2));
     LinearLayout savedEditor = editor;
     editor = gradeContent;
     try {
-      if (gradeSection.equals("基础")) {
+      if (gradeSection.equals("光影")) {
+        boolean wideRail = wideEditor() && !panelCollapsed;
+        if (wideRail) {
+          // 展开态一屏分区：明暗 3 根、细分隔线、影调 4 根，7 项无需二次跳转。
+          TextView lightTitle = text("明暗", AppStyle.TYPE_BODY, INK);
+          AppStyle.setTypeface(lightTitle, AppStyle.FONT_BOLD);
+          add(editor, lightTitle, -1, 28);
+          gap(editor, 10);
+          slider("grade_exposure", "曝光", -5, 5, .05, " EV");
+          slider("grade_contrast", "对比度", -50, 50, 1, "");
+          slider("grade_brightness", "亮度", -50, 50, 1, "");
+          gap(editor, 16);
+          rule(editor);
+          gap(editor, 16);
+          TextView toneTitle = text("影调", AppStyle.TYPE_BODY, INK);
+          AppStyle.setTypeface(toneTitle, AppStyle.FONT_BOLD);
+          add(editor, toneTitle, -1, 28);
+          gap(editor, 10);
+          slider("grade_shadows", "阴影", -100, 100, 1, "");
+          slider("grade_highlights", "高光", -100, 100, 1, "");
+          slider("grade_black", "黑点", 0, 50, 1, " %");
+          slider("grade_white", "白点", 0, 50, 1, " %");
+          return;
+        }
+        LinearLayout subRow = horizontal();
+        subRow.setGravity(Gravity.CENTER_VERTICAL);
+        String[] subs = {"明暗", "影调"};
+        for (int i = 0; i < subs.length; i++) {
+          final String sub = subs[i];
+          TextView st =
+              framelessSubTab(
+                  sub,
+                  sub.equals(gradeLightSub),
+                  () -> {
+                    if (sub.equals(gradeLightSub)) return;
+                    gradeLightSub = sub;
+                    prevGradeSectionIndex = activeIdx;
+                    buildPanel();
+                  });
+          LinearLayout.LayoutParams slp =
+              new LinearLayout.LayoutParams(wideRail ? 0 : -2, dp(32), wideRail ? 1f : 0f);
+          if (i > 0) slp.leftMargin = dp(wideRail ? 0 : 18);
+          subRow.addView(st, slp);
+        }
+        add(editor, subRow, -1, 32);
+        gap(editor, wideRail ? 14 : 10);
+        if ("影调".equals(gradeLightSub)) {
+          slider("grade_shadows", "阴影", -100, 100, 1, "");
+          slider("grade_highlights", "高光", -100, 100, 1, "");
+          slider("grade_black", "黑点", 0, 50, 1, " %");
+          slider("grade_white", "白点", 0, 50, 1, " %");
+        } else {
+          slider("grade_exposure", "曝光", -5, 5, .05, " EV");
+          slider("grade_contrast", "对比度", -50, 50, 1, "");
+          slider("grade_brightness", "亮度", -50, 50, 1, "");
+        }
+      } else if (gradeSection.equals("颜色")) {
         slider("grade_temperature", "色温", -100, 100, 1, "");
         slider("grade_tint", "色调", -100, 100, 1, "");
-        slider("grade_exposure", "曝光", -5, 5, .05, " EV");
-        slider("grade_contrast", "对比度", -50, 50, 1, "");
-        slider("grade_brightness", "亮度", -50, 50, 1, "");
-        slider("grade_shadows", "阴影", -100, 100, 1, "");
-        slider("grade_highlights", "高光", -100, 100, 1, "");
-        slider("grade_black", "黑点", 0, 50, 1, " %");
-        slider("grade_white", "白点", 0, 50, 1, " %");
         slider("grade_saturation", "饱和度", -100, 100, 1, "");
       } else if (gradeSection.equals("曲线")) {
         buildCurveSection();
       } else if (gradeSection.equals("颜色分级")) {
         String[] ids = {"master", "shadows", "midtones", "highlights"},
             names = {"全局", "阴影", "中间调", "高光"};
-        int selected = Math.max(0, Arrays.asList(ids).indexOf(balanceZone));
-        TextView zone = button("区域   " + names[selected] + "", INK, AppStyle.CONTROL);
-        add(editor, zone, -1, 38);
-        zone.setOnClickListener(
-            v ->
-                PickerDialogs.choose(
-                    this,
-                    v,
-                    "颜色分级区域",
-                    names,
-                    selected,
-                    PickerDialogs.Style.PLAIN,
-                    PickerDialogs.LegacyList.OPTIONS,
-                    n -> {
-                      balanceZone = ids[n];
-                      buildPanel();
-                    }));
+        if (wideEditor() && !panelCollapsed) {
+          TextView zoneTitle = text("颜色分级", AppStyle.TYPE_BODY, INK);
+          AppStyle.setTypeface(zoneTitle, AppStyle.FONT_BOLD);
+          add(editor, zoneTitle, -1, 28);
+          gap(editor, 12);
+        }
+        LinearLayout zoneRow = horizontal();
+        zoneRow.setGravity(Gravity.CENTER_VERTICAL);
+        for (int i = 0; i < ids.length; i++) {
+          final String id = ids[i];
+          TextView zt =
+              framelessSubTab(
+                  names[i],
+                  id.equals(balanceZone),
+                  () -> {
+                    if (id.equals(balanceZone)) return;
+                    balanceZone = id;
+                    buildPanel();
+                  });
+          zt.setAutoSizeTextTypeUniformWithConfiguration(
+              9, 11, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
+          LinearLayout.LayoutParams zlp = new LinearLayout.LayoutParams(0, dp(32), 1f);
+          if (i > 0) zlp.leftMargin = dp(4);
+          zoneRow.addView(zt, zlp);
+        }
+        add(editor, zoneRow, -1, 32);
         gap(editor, 14);
         String key = "balance_" + balanceZone;
         slider(key + "_hue", "色相", 0, 360, 1, " °");
@@ -3894,28 +4246,42 @@ public final class MainActivity extends Activity {
       } else if (gradeSection.equals("颜色混合")) {
         String[] ids = {"red", "orange", "yellow", "green", "cyan", "blue", "purple", "magenta"},
             names = {"红", "橙", "黄", "绿", "青", "蓝", "紫", "洋红"};
-        int selected = Math.max(0, Arrays.asList(ids).indexOf(hslBand));
-        TextView band = button("色彩   " + names[selected] + "", INK, AppStyle.CONTROL);
-        add(editor, band, -1, 38);
-        band.setOnClickListener(
-            v ->
-                PickerDialogs.choose(
-                    this,
-                    v,
-                    "颜色混合（HSL）",
-                    names,
-                    selected,
-                    PickerDialogs.Style.HSL,
-                    PickerDialogs.LegacyList.OPTIONS,
-                    n -> {
-                      hslBand = ids[n];
-                      buildPanel();
-                    }));
-        gap(editor, 14);
+        int[] bandColors = {
+          0xffe0533d, 0xffe08a3c, 0xffd9c34a, 0xff5fa34e,
+          0xff4fb3b8, 0xff4c7fd9, 0xff8c6bd9, 0xffd05c9e
+        };
+        LinearLayout rings = horizontal();
+        rings.setGravity(Gravity.CENTER_VERTICAL);
+        for (int i = 0; i < ids.length; i++) {
+          final String id = ids[i];
+          boolean on = id.equals(hslBand);
+          View dot = new View(this);
+          dot.setClickable(true);
+          dot.setFocusable(true);
+          dot.setContentDescription(names[i]);
+          styleColorRing(dot, bandColors[i], on);
+          dot.setOnClickListener(
+              v -> {
+                if (id.equals(hslBand)) return;
+                hslBand = id;
+                buildPanel();
+              });
+          controls.add(dot);
+          LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(dp(26), dp(26));
+          if (i > 0) dlp.leftMargin = dp(6);
+          rings.addView(dot, dlp);
+        }
+        rings.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
+        add(editor, rings, -1, 30);
+        gap(editor, 12);
         String key = "hsl_" + hslBand;
         slider(key + "_hue", "色相", -100, 100, 1, "");
         slider(key + "_saturation", "饱和度", -100, 100, 1, "");
         slider(key + "_luminance", "明亮度", -100, 100, 1, "");
+        TextView summary = text(hslEditedSummary(), AppStyle.TYPE_MICRO, MUTED);
+        summary.setSingleLine(false);
+        summary.setMaxLines(2);
+        add(editor, summary, -1, -2);
       } else {
         slider("grade_vignette", "暗角", -100, 100, 1, "");
         slider("grade_vignette_midpoint", "暗角范围", 0, 100, 1, "");
@@ -3976,63 +4342,65 @@ public final class MainActivity extends Activity {
     String[] ids = {"rgb", "luma", "r", "g", "b"};
     String[] labels = {"RGB", "亮度", "红", "绿", "蓝"};
     String[] descriptions = {"RGB 总曲线", "亮度曲线", "红通道曲线", "绿通道曲线", "蓝通道曲线"};
-    float[] weights = {1.15f, 1.15f, 0.9f, 0.9f, 0.9f};
     int selectedIdx = 0;
-    int[] accents = new int[ids.length];
-    int[] badgeDots = new int[ids.length];
     for (int i = 0; i < ids.length; i++) {
       if (curveChannel.equals(ids[i])) selectedIdx = i;
-      accents[i] = curveChipAccent(ids[i]);
-      badgeDots[i] = isCurveChannelIdentity(ids[i]) ? 0 : curveChannelColor(ids[i]);
     }
     final int currentChannelIdx = selectedIdx;
 
     LinearLayout channelRow = horizontal();
-    SlidingTabBar chips =
-        new SlidingTabBar(this, SlidingTabBar.Variant.ACCENT_PILLS)
-            .setItemWeights(weights)
-            .setAutoSizeRangeSp(9, 11)
-            .setItemAccents(accents)
-            .setItemBadgeDots(badgeDots);
-    chips.setItems(
-        labels,
-        currentChannelIdx,
-        idx -> {
-          String id = ids[idx];
-          if (!curveChannel.equals(id)) {
-            prevCurveChannelIndex = currentChannelIdx;
+    channelRow.setGravity(Gravity.CENTER_VERTICAL);
+    for (int i = 0; i < ids.length; i++) {
+      final String id = ids[i];
+      boolean on = id.equals(curveChannel);
+      boolean edited = !isCurveChannelIdentity(id);
+      int chColor = curveChannelColor(id);
+      TextView ch = text((on || edited ? "•" : "") + labels[i], 10, on ? chColor : MUTED);
+      AppStyle.setTypeface(ch, on ? AppStyle.FONT_BOLD : AppStyle.FONT_SEMIBOLD);
+      ch.setGravity(Gravity.CENTER);
+      ch.setSingleLine(true);
+      ch.setEllipsize(android.text.TextUtils.TruncateAt.END);
+      ch.setAutoSizeTextTypeUniformWithConfiguration(
+          8, 10, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
+      ch.setPadding(dp(2), 0, dp(2), 0);
+      ch.setContentDescription(descriptions[i]);
+      ch.setOnClickListener(
+          v -> {
+            if (curveChannel.equals(id)) return;
             animateCurveChannelSwap = true;
             curveChannel = id;
-            buildPanel();
-          }
-        });
-    for (int i = 0; i < descriptions.length; i++) {
-      chips.setItemContentDescription(i, descriptions[i]);
+            buildPanel(true);
+          });
+      controls.add(ch);
+      LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, dp(28), 1f);
+      if (i > 0) clp.leftMargin = dp(3);
+      channelRow.addView(ch, clp);
     }
-    if (prevCurveChannelIndex >= 0 && prevCurveChannelIndex != currentChannelIdx) {
-      chips.animateFrom(prevCurveChannelIndex, currentChannelIdx);
-      prevCurveChannelIndex = -1;
-    } else {
-      prevCurveChannelIndex = -1;
-    }
-    channelRow.addView(chips, new LinearLayout.LayoutParams(0, dp(30), 1));
-
-    String key = "curve_" + curveChannel;
-    TextView clear = button("重置", MUTED, BG);
-    clear.setTextSize(AppStyle.TYPE_MICRO);
-    AppStyle.setTypeface(clear, AppStyle.FONT_MEDIUM);
-    clear.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
-    clear.setPadding(dp(6), 0, dp(2), 0);
-    clear.setMinHeight(0);
-    clear.setMinWidth(dp(38));
-    clear.setContentDescription("重置当前曲线");
-    LinearLayout.LayoutParams clearLp = new LinearLayout.LayoutParams(-2, dp(30));
-    clearLp.leftMargin = dp(8);
-    channelRow.addView(clear, clearLp);
-    add(editor, channelRow, -1, 30);
-    gap(editor, 10);
 
     final CurveEditor[] holder = new CurveEditor[1];
+    String key = "curve_" + curveChannel;
+    TextView sBtn = text("S", 12, INK);
+    AppStyle.setTypeface(sBtn, AppStyle.FONT_BOLD);
+    sBtn.setGravity(Gravity.CENTER);
+    sBtn.setContentDescription("S 曲线预设");
+    GradientDrawable sBg = AppStyle.pill(this, AppStyle.CONTROL, false);
+    sBg.setStroke(Math.max(1, dp(.75f)), AppStyle.OUTLINE);
+    sBtn.setBackground(sBg);
+    controls.add(sBtn);
+    LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(dp(28), dp(28));
+    sLp.leftMargin = dp(10);
+    channelRow.addView(sBtn, sLp);
+
+    ImageButton curveReset =
+        iconButton(R.drawable.ic_ui_reset, "重置当前曲线", () -> {});
+    curveReset.setPadding(dp(4), dp(4), dp(4), dp(4));
+    curveReset.setImageTintList(ColorStateList.valueOf(INK));
+    controls.add(curveReset);
+    LinearLayout.LayoutParams curveResetLp = new LinearLayout.LayoutParams(dp(28), dp(28));
+    curveResetLp.leftMargin = dp(4);
+    channelRow.addView(curveReset, curveResetLp);
+    add(editor, channelRow, -1, 30);
+    gap(editor, 10);
     final float[] anchors = {
       CurveMath.ANCHOR_SHADOWS, CurveMath.ANCHOR_MIDTONES, CurveMath.ANCHOR_HIGHLIGHTS
     };
@@ -4044,9 +4412,8 @@ public final class MainActivity extends Activity {
     Runnable refreshReset =
         () -> {
           boolean active = holder[0] != null && !holder[0].isIdentity();
-          clear.setEnabled(active);
-          clear.setTextColor(active ? INK : MUTED);
-          clear.setAlpha(active ? 1f : 0.42f);
+          curveReset.setEnabled(active);
+          curveReset.setAlpha(active ? 1f : 0.38f);
         };
 
     Runnable syncSlidersFromCurve =
@@ -4064,6 +4431,29 @@ public final class MainActivity extends Activity {
           syncing[0] = false;
           refreshReset.run();
         };
+
+    sBtn.setOnClickListener(
+        v -> {
+          if (exporting || activeImport != null || destroyed || holder[0] == null) return;
+          holder[0].toggleFilmSCurve(true);
+          set(key, holder[0].value());
+          scheduleRender();
+          refreshReset.run();
+          syncSlidersFromCurve.run();
+        });
+    curveReset.setOnClickListener(
+        v -> {
+          if (exporting
+              || activeImport != null
+              || destroyed
+              || holder[0] == null
+              || holder[0].isIdentity()) return;
+          holder[0].resetToIdentity(true);
+          set(key, holder[0].value());
+          scheduleRender();
+          refreshReset.run();
+          syncSlidersFromCurve.run();
+        });
 
     holder[0] =
         new CurveEditor(
@@ -4204,7 +4594,7 @@ public final class MainActivity extends Activity {
           });
     }
 
-    clear.setOnClickListener(
+    curveReset.setOnClickListener(
         v -> {
           if (exporting || activeImport != null || destroyed || holder[0].isIdentity()) return;
           holder[0].resetToIdentity(true);
@@ -4220,7 +4610,7 @@ public final class MainActivity extends Activity {
           syncing[0] = false;
           refreshReset.run();
           if (Haptics.enabled) {
-            clear.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK);
+            curveReset.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK);
           }
           scheduleRender();
         });
@@ -4241,11 +4631,13 @@ public final class MainActivity extends Activity {
   }
 
   private void editTextValue(View anchor, String key, String title, int limit, String allowed) {
+    boolean dateKey = key.equals("date_text");
     PickerDialogs.editText(
         this,
         anchor,
-        key.equals("date_text"),
+        dateKey,
         settings.optString(key),
+        dateKey && "white".equals(settings.optString("date_color", "orange")),
         value -> {
           set(key, value);
           scheduleRender();
@@ -4255,6 +4647,146 @@ public final class MainActivity extends Activity {
 
   private void buildFramePanel() {
     FrameStyle style = FrameStyle.fromId(settings.optString("edge_style"));
+    boolean wideRail = wideEditor() && !panelCollapsed;
+
+    // 上区：日期水印。开关、实时数值和快捷条先出现，边框画廊在下。
+    LinearLayout dateHdr = horizontal();
+    dateHdr.setTag("editor.frame.date.header");
+    TextView dateTitle = text("日期水印", wideRail ? AppStyle.TYPE_BODY : AppStyle.TYPE_LABEL, INK);
+    AppStyle.setTypeface(dateTitle, AppStyle.FONT_BOLD);
+    dateHdr.addView(dateTitle, new LinearLayout.LayoutParams(-2, -2));
+    boolean dateWhite = "white".equals(settings.optString("date_color", "orange"));
+    TextView dateValue =
+        text(settings.optString("date_text"), 10, dateWhite ? 0xfff2e8d8 : 0xffffa84c);
+    AppStyle.setNumericTypeface(dateValue);
+    AppStyle.setTypeface(dateValue, AppStyle.FONT_BOLD);
+    dateValue.setSingleLine(true);
+    dateValue.setPadding(dp(8), dp(3), dp(8), dp(3));
+    GradientDrawable dateBg = AppStyle.shape(this, AppStyle.CONTROL, 6f, false);
+    dateBg.setStroke(Math.max(1, dp(.6f)), AppStyle.OUTLINE);
+    dateValue.setBackground(dateBg);
+    dateValue.setOnClickListener(
+        v -> editTextValue(v, "date_text", "日期文字", 24, "支持数字、空格、撇号、句点和逗号，最多 24 字符"));
+    LinearLayout.LayoutParams dateValueLp = new LinearLayout.LayoutParams(-2, -2);
+    dateValueLp.leftMargin = dp(8);
+    dateHdr.addView(dateValue, dateValueLp);
+    dateHdr.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
+    Switch dateSw = new Switch(this);
+    AppStyle.styleSwitch(dateSw);
+    dateSw.setTag("editor.frame.date");
+    dateSw.setContentDescription("日期水印");
+    dateSw.setChecked(settings.optBoolean("date_enabled", false));
+    controls.add(dateSw);
+    dateSw.setOnCheckedChangeListener(
+        (view, enabled) -> {
+          set("date_enabled", enabled);
+          scheduleRender();
+        });
+    dateHdr.addView(dateSw, new LinearLayout.LayoutParams(-2, -2));
+    add(editor, dateHdr, -1, wideRail ? 32 : 30);
+    gap(editor, wideRail ? 12 : 8);
+
+    LinearLayout dateBar = horizontal();
+    dateBar.setGravity(Gravity.CENTER_VERTICAL);
+    String curColor = settings.optString("date_color", "orange");
+    String[] colorIds = {"orange", "white"};
+    int[] colorHex = {0xffd65528, 0xffece4d6};
+    for (int i = 0; i < colorIds.length; i++) {
+      final String colorId = colorIds[i];
+      boolean on = colorId.equals(curColor);
+      View dot = new View(this);
+      GradientDrawable dotBg = new GradientDrawable();
+      dotBg.setShape(GradientDrawable.OVAL);
+      dotBg.setColor(colorHex[i]);
+      dotBg.setStroke(dp(on ? 2f : .75f), on ? INK : AppStyle.OUTLINE);
+      dot.setBackground(dotBg);
+      dot.setContentDescription(i == 0 ? "琥珀橙" : "暖白");
+      dot.setOnClickListener(
+          v -> {
+            set("date_color", colorId);
+            if (!settings.optBoolean("date_enabled", false)) set("date_enabled", true);
+            scheduleRender();
+            buildPanel(true);
+          });
+      controls.add(dot);
+      LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(dp(22), dp(22));
+      if (i > 0) dlp.leftMargin = dp(6);
+      dateBar.addView(dot, dlp);
+    }
+
+    View dateSep = new View(this);
+    dateSep.setBackgroundColor(AppStyle.OUTLINE);
+    LinearLayout.LayoutParams dateSepLp = new LinearLayout.LayoutParams(Math.max(1, dp(.75f)), dp(14));
+    dateSepLp.leftMargin = dp(8);
+    dateSepLp.rightMargin = dp(8);
+    dateBar.addView(dateSep, dateSepLp);
+
+    String curCorner = settings.optString("date_corner", "bottom_right");
+    String[] cornerIds = {"bottom_right", "bottom_left", "top_right", "top_left"};
+    String[] cornerGlyphs = {"↘", "↙", "↗", "↖"};
+    String[] cornerDesc = {"右下", "左下", "右上", "左上"};
+    for (int i = 0; i < cornerIds.length; i++) {
+      final String cornerId = cornerIds[i];
+      boolean on = cornerId.equals(curCorner);
+      TextView cb = text(cornerGlyphs[i], 11, on ? GOLD : MUTED);
+      AppStyle.setTypeface(cb, AppStyle.FONT_BOLD);
+      cb.setGravity(Gravity.CENTER);
+      cb.setContentDescription(cornerDesc[i]);
+      GradientDrawable cbBg = AppStyle.shape(this, on ? AppStyle.ACCENT_SOFT : AppStyle.CONTROL, 8f, false);
+      cbBg.setStroke(Math.max(1, dp(on ? 1.25f : .75f)), on ? GOLD : AppStyle.OUTLINE);
+      cb.setBackground(cbBg);
+      cb.setOnClickListener(
+          v -> {
+            set("date_corner", cornerId);
+            if (!settings.optBoolean("date_enabled", false)) set("date_enabled", true);
+            scheduleRender();
+            buildPanel(true);
+          });
+      controls.add(cb);
+      LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(dp(26), dp(26));
+      if (i > 0) clp.leftMargin = dp(4);
+      dateBar.addView(cb, clp);
+    }
+
+    dateBar.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
+    TextView fineBtn = button(wideRail ? "字号/亮度" : "字号与亮度", dateFineOpen ? GOLD : MUTED, AppStyle.CONTROL);
+    fineBtn.setTextSize(AppStyle.TYPE_MICRO);
+    fineBtn.setMinHeight(0);
+    fineBtn.setPadding(dp(10), 0, dp(10), 0);
+    fineBtn.setSingleLine(true);
+    fineBtn.setOnClickListener(
+        v -> {
+          dateFineOpen = !dateFineOpen;
+          buildPanel(true);
+          animatePanel();
+        });
+    controls.add(fineBtn);
+    add(dateBar, fineBtn, -2, wideRail ? 30 : 28);
+    add(editor, dateBar, -1, wideRail ? 32 : 30);
+
+    if (dateFineOpen) {
+      gap(editor, wideRail ? 12 : 8);
+      slider(editor, "date_size", "日期字号", .5, 3, .1, " ×");
+      slider(editor, "date_intensity", "日期亮度", .1, 2, .05, " ×");
+      if (sourceMetadata.optLong("timestamp") > 0) {
+        TextView shot = button("使用原片拍摄日期", GOLD, AppStyle.CONTROL);
+        shot.setTextSize(AppStyle.TYPE_LABEL);
+        shot.setMinHeight(0);
+        shot.setOnClickListener(
+            v -> {
+              set("date_text", dateImprintText(new Date(sourceMetadata.optLong("timestamp"))));
+              scheduleRender();
+              buildPanel(true);
+            });
+        add(editor, shot, -1, 34);
+      }
+    }
+
+    gap(editor, wideRail ? 14 : 10);
+    rule(editor);
+    gap(editor, wideRail ? 14 : 10);
+
+    // 下区：边框样式与实时当前照片画廊。
     LinearLayout header = horizontal();
     header.setTag("editor.frame.card");
     TextView title = text("边框样式", AppStyle.TYPE_LABEL, INK);
@@ -4272,78 +4804,59 @@ public final class MainActivity extends Activity {
     familyLayout.setMarginStart(dp(8));
     header.addView(currentStyle, familyLayout);
     frameCurrentStyleView = currentStyle;
+    boolean hasBorderParams = style != FrameStyle.NONE && (!style.filmCard() || style.film());
     add(editor, header, -1, -2);
-    gap(editor, 11);
-    addFrameStyleCards(editor, style);
+    if (hasBorderParams) {
+      String paramLabel =
+          style.film() ? "宽 / 编号" : (style == FrameStyle.INSTANT ? "宽 / 文字" : "边框宽度");
+      TextView adjBtn = button(paramLabel, borderAdjustOpen ? GOLD : MUTED, AppStyle.CONTROL);
+      adjBtn.setTextSize(AppStyle.TYPE_LABEL);
+      adjBtn.setMinHeight(0);
+      adjBtn.setOnClickListener(
+          v -> {
+            borderAdjustOpen = !borderAdjustOpen;
+            buildPanel(true);
+            animatePanel();
+          });
+      controls.add(adjBtn);
+      LinearLayout.LayoutParams adjLp = new LinearLayout.LayoutParams(-1, wideRail ? 32 : 30);
+      adjLp.topMargin = dp(8);
+      editor.addView(adjBtn, adjLp);
+    }
+    if (borderAdjustOpen && hasBorderParams) gap(editor, wideRail ? 12 : 10);
 
     // Border-specific controls sit inside toggleable containers so tapping a style updates in
     // place with zero panel rebuild flicker or scroll jump.
     LinearLayout widthSection = vertical();
-    gap(widthSection, 14);
-    slider(widthSection, "edge_amount", "边框宽度", 2, 15, .5, " %");
-    frameWidthSection = widthSection;
-    add(editor, widthSection, -1, -2);
+    if (borderAdjustOpen) {
+      gap(widthSection, 14);
+      slider(widthSection, "edge_amount", "边框宽度", 2, 15, .5, " %");
+      frameWidthSection = widthSection;
+      add(editor, widthSection, -1, -2);
+    }
 
     LinearLayout numberSection = vertical();
-    slider(numberSection, "edge_frame_number", "底片编号", 1, 99, 1, "");
-    frameNumberSection = numberSection;
-    add(editor, numberSection, -1, -2);
+    if (borderAdjustOpen) {
+      slider(numberSection, "edge_frame_number", "底片编号", 1, 99, 1, "");
+      frameNumberSection = numberSection;
+      add(editor, numberSection, -1, -2);
+    }
 
     LinearLayout captionSection = vertical();
-    TextView caption =
-        button("相纸文字  " + settings.optString("edge_caption", "添加英文或数字"), INK, AppStyle.CONTROL);
-    add(captionSection, caption, -1, 39);
-    gap(captionSection, 10);
-    caption.setOnClickListener(
-        v -> editTextValue(v, "edge_caption", "相纸文字", 42, "支持英文、数字、空格及 - . /，最多 42 字符"));
-    frameCaptionSection = captionSection;
-    add(editor, captionSection, -1, -2);
-
-    syncFrameControlVisibility(style);
-
-    gap(editor, 10);
-    View sep = new View(this);
-    sep.setBackgroundColor(AppStyle.DIVIDER);
-    add(editor, sep, -1, 1);
-    gap(editor, 10);
-    addDateWatermarkRow(editor);
-
-    gap(editor, 10);
-    TextView date = button("日期文字  " + settings.optString("date_text"), INK, AppStyle.CONTROL);
-    add(editor, date, -1, 39);
-    gap(editor, 10);
-    date.setOnClickListener(
-        v -> editTextValue(v, "date_text", "日期文字", 24, "支持数字、空格、撇号、句点和逗号，最多 24 字符"));
-    if (sourceMetadata.optLong("timestamp") > 0) {
-      TextView shot = button("使用原片拍摄日期", GOLD, AppStyle.CONTROL);
-      add(editor, shot, -1, 36);
-      gap(editor, 10);
-      shot.setOnClickListener(
-          v -> {
-            set(
-                "date_text",
-                dateImprintText(new Date(sourceMetadata.optLong("timestamp"))));
-            scheduleRender();
-            buildPanel();
-          });
+    if (borderAdjustOpen) {
+      TextView caption =
+          button("相纸文字  " + settings.optString("edge_caption", "添加英文或数字"), INK, AppStyle.CONTROL);
+      add(captionSection, caption, -1, 39);
+      gap(captionSection, 10);
+      caption.setOnClickListener(
+          v -> editTextValue(v, "edge_caption", "相纸文字", 42, "支持英文、数字、空格及 - . /，最多 42 字符"));
+      frameCaptionSection = captionSection;
+      add(editor, captionSection, -1, -2);
     }
-    choice(
-        editor,
-        "日期位置",
-        new String[] {"右下", "左下", "右上", "左上"},
-        new String[] {"bottom_right", "bottom_left", "top_right", "top_left"},
-        "date_corner",
-        PickerDialogs.Style.DATE_POSITION);
-    choice(
-        editor,
-        "日期颜色",
-        new String[] {"琥珀橙", "暖白"},
-        new String[] {"orange", "white"},
-        "date_color",
-        PickerDialogs.Style.DATE_COLOR);
-    gap(editor, 4);
-    slider(editor, "date_size", "日期字号", .5, 3, .1, " ×");
-    slider(editor, "date_intensity", "日期亮度", .1, 2, .05, " ×");
+
+    gap(editor, wideRail ? 12 : 10);
+    addFrameStyleCards(editor, style);
+    syncFrameControlVisibility(style);
   }
 
   private void syncFrameControlVisibility(FrameStyle style) {
@@ -4365,19 +4878,8 @@ public final class MainActivity extends Activity {
     FrameStyle[] styles = EDGE_STYLES;
     edgeSlots.clear();
 
-    // Orientation-aware compact darkroom tray dimensions: leaves border width & date switch
-    // comfortably above the fold across landscape, portrait, and square sources.
-    int trayWDp, trayHDp;
-    if (source != null && source.getHeight() > source.getWidth() * 1.08f) {
-      trayWDp = 92;
-      trayHDp = 102;
-    } else if (source != null && source.getWidth() > source.getHeight() * 1.08f) {
-      trayWDp = 112;
-      trayHDp = 86;
-    } else {
-      trayWDp = 98;
-      trayHDp = 94;
-    }
+    // 边框卡与胶片卡同一体积语言：68dp 宽、卡+名字总高约 101dp。
+    int trayWDp = 68, trayHDp = 82;
     int tileW = dp(trayWDp);
     int tileH = dp(trayHDp);
 
@@ -5874,12 +6376,14 @@ public final class MainActivity extends Activity {
   }
 
   private Stock findFilmStock(String id) {
+    if (FilmStockPolicy.isNone(id)) return NO_FILM_STOCK;
     SeasonalFilmPack.Entry seasonal = SeasonalFilmPack.findById(id);
     if (seasonal != null) return virtualSeasonalStock(seasonal);
     return find(films, id);
   }
 
   private String filmDisplayName(String id) {
+    if (FilmStockPolicy.isNone(id)) return "无";
     SeasonalFilmPack.Entry seasonal = SeasonalFilmPack.findById(id);
     if (seasonal != null) return seasonal.displayName;
     Stock stock = find(films, id);
@@ -5918,6 +6422,7 @@ public final class MainActivity extends Activity {
   }
 
   private String maker(Stock s) {
+    if (s == null || FilmStockPolicy.isNone(s.id) || s.id.indexOf('_') < 0) return "ORIGINAL";
     return s.id.substring(0, s.id.indexOf('_')).toUpperCase(Locale.ROOT);
   }
 
@@ -6021,6 +6526,7 @@ public final class MainActivity extends Activity {
   private String resolvedFilmStock(JSONObject recipe) {
     String id = recipe == null ? "" : recipe.optString("film_stock");
     if (id == null || id.isEmpty() || id.equals("null")) return defaultFilmStock();
+    if (FilmStockPolicy.isNone(id)) return FilmStockPolicy.NONE;
     if (SeasonalFilmPack.findById(id) != null) return id;
     Stock regular = find(films, id);
     if (regular != null) return regular.id;
@@ -6103,7 +6609,20 @@ public final class MainActivity extends Activity {
       j.put("halation_active", halationInput > 0);
       j.put("glare_active", !positive && recipe.optDouble("glare_amount", 1) > 0);
       j.put("dir_couplers_active", recipe.optDouble("dir_couplers_amount", 1) > 0);
-      j.put("scene_latitude_active", false);
+      SceneLatitudePolicy.Params latitude =
+          SceneLatitudePolicy.fromSliders(
+              recipe.optDouble(SceneLatitudePolicy.KEY_HIGHLIGHT, 0),
+              recipe.optDouble(SceneLatitudePolicy.KEY_SHADOW, 0));
+      j.put("scene_latitude_active", latitude.active);
+      if (latitude.active) {
+        j.put("scene_latitude_norm", latitude.norm);
+        j.put("scene_latitude_highlight_knee", latitude.highlightKnee);
+        j.put("scene_latitude_highlight_room", latitude.highlightRoom);
+        j.put("scene_latitude_shadow_knee", latitude.shadowKnee);
+        j.put("scene_latitude_shadow_room", latitude.shadowRoom);
+        j.put("scene_latitude_rolloff", latitude.rolloff);
+        j.put("scene_latitude_max_lift", latitude.maxLift);
+      }
       j.put("contrast_mask_active", false);
       j.put("overscan_active", false);
       j.put("date_imprint_active", false);
@@ -6162,7 +6681,18 @@ public final class MainActivity extends Activity {
         j.put(LIGHT_LEAK_PLACEMENT, lightLeakPlacement(recipe));
       }
       j.remove("seasonal_thumb_mode");
-      if (seasonal != null) {
+      if (FilmStockPolicy.isNone(userFilmId)) {
+        j.remove("seasonal_overlay");
+        j.put("film_label", "ORIGINAL");
+        j.put("card_brand", "ORIGINAL");
+        j.put("card_model", "ORIGINAL");
+        j.put("card_full", "ORIGINAL");
+        j.put("card_sub", "DIGITAL / ORIGINAL");
+        j.put("card_iso", "AUTO");
+        j.put("card_type", "ORIGINAL");
+        j.put("card_proc", "DIGITAL");
+        j.remove("card_canister");
+      } else if (seasonal != null) {
         j.put("seasonal_overlay", seasonal.overlayId);
         j.put("film_label", seasonal.filmLabel);
         j.put("card_brand", seasonal.cardBrand);
@@ -6332,16 +6862,19 @@ public final class MainActivity extends Activity {
       warmIndex = 0;
       warmStocks.clear();
       String current = settings.optString("film_stock");
-      if (thumbStocksRef.contains(current)) warmStocks.add(current);
+      if (!FilmStockPolicy.isNone(current) && thumbStocksRef.contains(current))
+        warmStocks.add(current);
       for (String stock : thumbStocksRef) {
         if (warmStocks.size() >= GALLERY_WARM_COUNT) break;
-        if (!warmStocks.contains(stock)) warmStocks.add(stock);
+        if (!FilmStockPolicy.isNone(stock) && !warmStocks.contains(stock)) warmStocks.add(stock);
       }
     }
     while (warmIndex < warmStocks.size()) {
       int before = warmIndex;
       String stock = warmStocks.get(warmIndex++);
-      if (filmThumbs.containsKey(stock) || thumbFailed.contains(stock)) continue;
+      if (FilmStockPolicy.isNone(stock)
+          || filmThumbs.containsKey(stock)
+          || thumbFailed.contains(stock)) continue;
       requestFilmThumb(stock, null);
       if (thumbBusy) return;
       String diskKey = thumbStockDiskKeys.get(stock);
@@ -6375,6 +6908,8 @@ public final class MainActivity extends Activity {
                   ? choice.target
                   : "kodak_portra_endura"));
       recipe.put("exposure_compensation_ev", 0);
+      recipe.put(SceneLatitudePolicy.KEY_HIGHLIGHT, 0);
+      recipe.put(SceneLatitudePolicy.KEY_SHADOW, 0);
       recipe.put("print_brightness", 0);
       recipe.put("m_filter_shift", 0);
       recipe.put("y_filter_shift", 0);
@@ -6436,7 +6971,9 @@ public final class MainActivity extends Activity {
     int queued = 0;
     for (String stock : stocks) {
       if (queued >= limit) break;
-      if (filmThumbs.containsKey(stock) || thumbFailed.contains(stock)) continue;
+      if (FilmStockPolicy.isNone(stock)
+          || filmThumbs.containsKey(stock)
+          || thumbFailed.contains(stock)) continue;
       String[] neutral = filmThumbParams(stock);
       if (neutral == null) continue;
       String diskKey = filmThumbDiskKey(stock, neutral[0]);
@@ -6491,6 +7028,15 @@ public final class MainActivity extends Activity {
   }
 
   private void requestFilmThumb(String stock, ImageView target) {
+    if (FilmStockPolicy.isNone(stock)) {
+      Bitmap orig = originalFilmThumb();
+      if (orig != null) {
+        if (target != null) target.setImageBitmap(orig);
+        ImageView live = thumbTargets.get(stock);
+        if (live != null && live != target && stock.equals(live.getTag())) live.setImageBitmap(orig);
+      }
+      return;
+    }
     Bitmap cached = filmThumbs.get(stock);
     if (cached != null && !cached.isRecycled()) {
       if (target != null) target.setImageBitmap(cached);
@@ -10175,6 +10721,12 @@ public final class MainActivity extends Activity {
       cropButton.setContentDescription(active ? "裁切（已应用）" : "裁切");
     }
     if (cropActiveDot != null) cropActiveDot.setVisibility(active ? View.VISIBLE : View.GONE);
+    if (tabRow != null && tabRow.getTabCount() >= 5) {
+      tabRow.setItemContentDescription(4, active ? "裁切（已应用）" : "裁切");
+      int[] dots = new int[tabRow.getTabCount()];
+      dots[4] = active ? GOLD : 0;
+      tabRow.setItemBadgeDots(dots);
+    }
   }
 
   private void openCropPage() {

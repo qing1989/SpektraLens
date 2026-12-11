@@ -43,6 +43,10 @@ public final class PhotoView extends View {
   private static final String LABEL_ORIGINAL = "原图";
   private static final String LABEL_DEVELOPED = "显影";
 
+  interface OnHoldCompareChangeListener {
+    void onHoldCompareChanged(boolean holdingOriginal);
+  }
+
   private final Paint paint = new Paint(3);
   private final Paint badgePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
   private final Paint bitmapPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
@@ -73,6 +77,7 @@ public final class PhotoView extends View {
   private float holdBadgeProgress;
   private float compareAlpha;
   private float dividerActive;
+  private OnHoldCompareChangeListener holdCompareListener;
   private final Handler tapHandler = new Handler(Looper.getMainLooper());
   private final Runnable confirmSingleTap =
       () -> {
@@ -150,6 +155,7 @@ public final class PhotoView extends View {
                   animateHoldBadge(true);
                   invalidate();
                   Haptics.longPress(PhotoView.this);
+                  if (holdCompareListener != null) holdCompareListener.onHoldCompareChanged(true);
                 }
               }
             },
@@ -237,6 +243,10 @@ public final class PhotoView extends View {
     zoom = 1;
     offsetX = offsetY = 0;
     invalidate();
+  }
+
+  void setOnHoldCompareChangeListener(OnHoldCompareChangeListener listener) {
+    holdCompareListener = listener;
   }
 
   static float framePadDp() {
@@ -807,6 +817,7 @@ public final class PhotoView extends View {
     showingOriginal = false;
     animateHoldBadge(false);
     invalidate();
+    if (holdCompareListener != null) holdCompareListener.onHoldCompareChanged(false);
   }
 
   @Override

@@ -29,6 +29,7 @@ import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.inputmethod.EditorInfo;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.RadioButton;
@@ -89,6 +90,11 @@ final class PickerDialogs {
 
   static void editText(Activity activity, View anchor, boolean date, String value,
       Consumer<String> onApply) {
+    editText(activity, anchor, date, value, false, onApply);
+  }
+
+  static void editText(Activity activity, View anchor, boolean date, String value,
+      boolean warmWhite, Consumer<String> onApply) {
     PickerDialogs picker = new PickerDialogs(activity, anchor, true);
     picker.setTitle((date ? "日期文字" : "相纸文字"));
     picker.content.setPadding(picker.dp(20), picker.dp(4), picker.dp(20), picker.dp(10));
@@ -97,6 +103,21 @@ final class PickerDialogs {
     String hint = (date
         ? "支持数字、空格、撇号、句点和逗号"
         : "支持英文、数字、空格及 - . /");
+
+    final SevenSegDateView datePreview;
+    if (date) {
+      FrameLayout previewBox = new FrameLayout(activity);
+      previewBox.setBackground(AppStyle.shape(activity, AppStyle.CONTROL, AppStyle.R_SMALL, false));
+      datePreview = new SevenSegDateView(activity, 14f);
+      datePreview.setWarmWhite(warmWhite);
+      datePreview.setDateText(value);
+      previewBox.addView(datePreview, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
+      LinearLayout.LayoutParams previewLp = new LinearLayout.LayoutParams(MATCH, picker.dp(58));
+      previewLp.bottomMargin = picker.dp(10);
+      picker.content.addView(previewBox, previewLp);
+    } else {
+      datePreview = null;
+    }
 
     EditText input = new EditText(activity);
     input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
@@ -132,6 +153,7 @@ final class PickerDialogs {
       @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
       @Override public void afterTextChanged(Editable editable) {
         updateCount.run();
+        if (datePreview != null) datePreview.setDateText(editable.toString());
         if (help.getCurrentTextColor() == picker.accent) {
           help.setText(hint);
           help.setTextColor(AppStyle.MUTED);

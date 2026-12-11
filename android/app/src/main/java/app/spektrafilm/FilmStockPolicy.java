@@ -9,12 +9,17 @@ import java.util.Map;
 import java.util.Set;
 
 final class FilmStockPolicy {
+  static final String NONE = "none";
   static final String SILVER_PAPER = "ilford_multigrade_iv_rc";
   static final String COLOR_PAPER = "kodak_portra_endura";
   static final String CINESTILL_800T = "cinestill_800t";
   static final String DEFAULT_PAPER_GRADE = "2";
   private static final Map<String, Double> OWN_GRAIN;
   private static final Set<String> CAMERA_FILTERS;
+
+  static boolean isNone(String film) {
+    return NONE.equals(film);
+  }
 
   static {
     Map<String, Double> grains = new LinkedHashMap<>();
