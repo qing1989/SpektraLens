@@ -2,8 +2,8 @@
 
 **把一间光谱胶片实验室装进口袋。**
 
-[![版本](https://img.shields.io/badge/version-0.7.0-f0523d?style=flat-square)](CHANGELOG.md)
-[![下载](https://img.shields.io/badge/download-APK%20v0.7.0-2ea44f?style=flat-square&logo=android&logoColor=white)](https://github.com/qing1989/SpektraLens/releases/latest)
+[![版本](https://img.shields.io/badge/version-0.7.2-f0523d?style=flat-square)](CHANGELOG.md)
+[![下载](https://img.shields.io/badge/download-APK%20v0.7.2-2ea44f?style=flat-square&logo=android&logoColor=white)](https://github.com/qing1989/SpektraLens/releases/latest)
 [![平台](https://img.shields.io/badge/Android-10%2B-3ddc84?style=flat-square&logo=android&logoColor=white)](#兼容性)
 [![渲染](https://img.shields.io/badge/Vulkan-GPU%20%2B%20CPU%20%E5%9B%9E%E9%80%80-4a90d9?style=flat-square)](#工作原理)
 [![离线](https://img.shields.io/badge/100%25-%E6%9C%AC%E5%9C%B0%E6%98%BE%E5%BD%B1-8a8a8a?style=flat-square)](#为什么不是滤镜)
@@ -70,6 +70,13 @@ RAW 解码、光谱显影、相纸印相、裁切调色、颗粒与光晕合成�
 > 界面预览取自 `v0.6.0` 确认版设计稿，与正式版视觉与交互保持一致。
 
 ## 功能
+
+**编辑页开放工作台与原图「无」模式**
+
+- 编辑页改为开放式三阶工作台：撤销、重做、重置、直方图、对比与导出收进顶栏，底部按「模块 / 子项 / 滑块」展开，直方图变为预览右上角悬浮小窗，开关不挤压画面
+- 同机型竖图可视面积增加约 101%；长按预览在编辑态只切换原图对比，单张大图查看时才隐藏周边界面
+- 新增「无」胶片模式：未编辑照片默认保持原片色彩，不套滤镜也能调光、裁切、加日期与边框；135 / 120 片边自动印 `ORIGINAL`，重置回原片
+- 对比度、阴影与高光手感重做，拉对比不压死暗部、提暗部不发灰；胶片页新增「高光宽容度 / 暗部宽容度」0–100%，逆光与大光比场景可分别救回亮部与暗部细节
 
 **精密光学界面、双主题与折叠屏大屏适配**
 
@@ -165,7 +172,7 @@ flowchart LR
 
 ## 下载安装
 
-从 [Releases](https://github.com/qing1989/SpektraLens/releases/latest) 下载最新 `SpektraLens-v0.7.0.apk`：
+从 [Releases](https://github.com/qing1989/SpektraLens/releases/latest) 下载最新 `SpektraLens-v0.7.2.apk`：
 
 - 要求 Android 10+、arm64 设备；允许「安装未知来源应用」后直接安装
 - 装好之后可以直接在应用内更新：「设置 → 关于 SpektraLens → 检查更新」，不必再访问网页

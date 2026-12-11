@@ -39,7 +39,7 @@ Qing 已核准的观感应对照同一目录：
 
 ## 2. 仓库与分支
 
-- 请在 Qing 的 Mac Mini 本地仓库工作：`/Users/mao/Documents/ChatGPT/胶片模拟 App`。
+- 请在 Qing 的 Mac Mini 本地仓库工作：`/Users/mao/Documents/ChatGPT/SpektraLens`。
 - 当前检出在 `feature/in-app-update`，比 `origin/feature/in-app-update` 超前若干提交，工作区可能还有未提交改动（关于页、更新测试、文档等）。先跑 `git status`，**不要** reset、不要丢弃或覆盖这些未提交文件，也不要从过期的 `origin/main` 重新开分支——GitHub 上的 `main` 可能仍停在 0.3.9，那样会丢掉本地已完成的 0.4.0 工作。
 - 当前版本已经是 **0.4.0 / versionCode 19**（见 `android/app/build.gradle`）。本次只换图标，**不要** 改 versionName、versionCode，也不要回退到 0.3.9 / 18。发版与再升号等 Qing 明确要求。
 - 建议从当前本地 `HEAD` 拉出 `feature/app-icon-v4` 再改图标；若工作区不干净，先把未提交改动保留在原处（提交或暂时搁在工作区均可，但必须能恢复）。不要把图标做成一份脱离 0.4.0 代码的独立补丁。
