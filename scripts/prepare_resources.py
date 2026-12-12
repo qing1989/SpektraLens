@@ -18,20 +18,35 @@ glslc = next((NDK / 'shader-tools').glob('*/glslc'))
 destination = ASSETS / 'engine'
 shutil.copytree(ENGINE / 'resources', destination, dirs_exist_ok=True)
 product = ROOT / 'SpektraLab/engine/resources_product'
+curated_dir = ROOT / 'android/profiles-curated'
 product_profiles = (
     'kodak_tri_x_400', 'kodak_tmax_100', 'fujifilm_neopan_acros_100_ii',
     'ilford_hp5_plus_400', 'ilford_multigrade_iv_rc', 'cinestill_800t',
+)
+curated_profiles = (
+    'kodak_portra_160nc', 'kodak_portra_400vc', 'kodak_pro_image_100',
+    'fujifilm_400', 'fujifilm_eterna_250d', 'fujifilm_eterna_vivid_160',
+    'fujifilm_reala_500d', 'fujifilm_astia_100f', 'fujifilm_provia_400f',
+    'kodak_double_x_5222', 'kodak_tmax_p3200', 'ilford_ortho_plus_80',
 )
 base_profile_names = [
     source.name for source in sorted((ENGINE / 'resources/profiles').glob('*.json'))
 ]
 product_profile_names = [stock + '.json' for stock in sorted(product_profiles)]
-expected_profiles = set(base_profile_names + product_profile_names)
+curated_profile_names = [
+    stock + '.json' for stock in curated_profiles
+]
+expected_profiles = set(base_profile_names + product_profile_names + curated_profile_names)
 for source in (destination / 'profiles').glob('*.json'):
     if source.name not in expected_profiles:
         source.unlink()
 for stock in product_profiles:
     shutil.copy2(product / 'profiles' / (stock + '.json'), destination / 'profiles')
+for stock in curated_profiles:
+    src = curated_dir / (stock + '.json')
+    shutil.copy2(src, destination / 'profiles')
+curated_neutral_colour = curated_dir / 'neutral_print_filters_colour.json'
+shutil.copy2(curated_neutral_colour, destination / 'neutral_print_filters_colour.json')
 canisters_src = ROOT / 'android/canisters'
 if canisters_src.is_dir():
     shutil.copytree(canisters_src, destination / 'canisters', dirs_exist_ok=True)
@@ -72,7 +87,7 @@ def profile_info(source, seen=None):
 catalog = {'films': [], 'papers': []}
 # Preserve the 0.4.6 order and its first-film default. New product profiles are appended even
 # though "cinestill_800t.json" sorts before the original Fujifilm/Kodak catalog.
-for profile_name in base_profile_names + product_profile_names:
+for profile_name in base_profile_names + product_profile_names + curated_profile_names:
     source = destination / 'profiles' / profile_name
     info = profile_info(source)
     item = {k: info.get(k, '') for k in ('stock', 'name', 'type', 'target_print')}

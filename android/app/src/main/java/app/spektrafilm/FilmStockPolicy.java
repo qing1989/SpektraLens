@@ -27,6 +27,9 @@ final class FilmStockPolicy {
     grains.put("kodak_tmax_100", .74);
     grains.put("fujifilm_neopan_acros_100_ii", .64);
     grains.put("ilford_hp5_plus_400", 1.49);
+    grains.put("kodak_double_x_5222", 1.35);
+    grains.put("kodak_tmax_p3200", 1.92);
+    grains.put("ilford_ortho_plus_80", .62);
     OWN_GRAIN = Collections.unmodifiableMap(grains);
     CAMERA_FILTERS =
         Collections.unmodifiableSet(
@@ -55,9 +58,11 @@ final class FilmStockPolicy {
   static double grainAmount(String film, double strength) {
     double amount = Double.isFinite(strength) ? Math.max(0, Math.min(2, strength)) : 1;
     double own = OWN_GRAIN.getOrDefault(film, 1.0);
-    return own > 1 && amount > 1
-        ? own + (amount - 1) * (2 - own)
-        : own * amount;
+    double out =
+        own > 1 && amount > 1
+            ? own + (amount - 1) * (2 - own)
+            : own * amount;
+    return Math.max(0.0, Math.min(2.0, out));
   }
 
   static String cameraFilter(String film, String selected) {

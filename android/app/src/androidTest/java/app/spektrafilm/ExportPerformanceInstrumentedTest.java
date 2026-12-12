@@ -62,6 +62,75 @@ public final class ExportPerformanceInstrumentedTest extends InstrumentationTest
     return file;
   }
 
+  private byte[] pixelsHash(File file) throws Exception {
+    Bitmap bitmap = RasterDecoder.decode(file, 0).bitmap;
+    try {
+      MessageDigest digest = MessageDigest.getInstance("SHA-256");
+      int[] row = new int[bitmap.getWidth()];
+      java.nio.ByteBuffer bytes = java.nio.ByteBuffer.allocate(row.length * 4);
+      java.nio.IntBuffer ints = bytes.asIntBuffer();
+      for (int y = 0; y < bitmap.getHeight(); ++y) {
+        bitmap.getPixels(row, 0, row.length, 0, y, row.length, 1);
+        ints.rewind();
+        ints.put(row);
+        digest.update(bytes.array());
+      }
+      return digest.digest();
+    } finally {
+      bitmap.recycle();
+    }
+  }
+
+  public void test24MpDirectExport() throws Exception {
+    Context context = getInstrumentation().getTargetContext();
+    File directory = new File(context.getCacheDir(), "direct-performance");
+    directory.mkdirs();
+    File resources = EngineResources.prepare(context, new File(directory, "engine"));
+    File source = fixture(directory, 6000, 4000);
+    byte[] expected = pixelsHash(source);
+    StringBuilder mismatches = new StringBuilder();
+    String params = "{\"film_stock\":\"none\",\"print_stock\":\"kodak_portra_endura\","
+        + "\"auto_exposure\":false,\"input_color_space\":\"sRGB\",\"input_cctf_decoding\":true}";
+    try (SpectralRenderer renderer = new SpectralRenderer(context)) {
+      renderer.start(resources.getAbsolutePath(), "gpu");
+      for (String format : new String[] {"jpeg", "png", "tiff"}) {
+        renderer.releaseExport();
+        String first = null;
+        for (int i = 0; i < 2; i++) {
+          File output = new File(directory, "sample." + format);
+          long begin = SystemClock.elapsedRealtime();
+          assertEquals(i == 1, renderer.openExport(source.getAbsolutePath(), false, params, 0, "24mp"));
+          long opened = SystemClock.elapsedRealtime();
+          JSONObject result;
+          try (android.os.ParcelFileDescriptor fd = android.os.ParcelFileDescriptor.open(output,
+              android.os.ParcelFileDescriptor.MODE_CREATE | android.os.ParcelFileDescriptor.MODE_TRUNCATE
+              | android.os.ParcelFileDescriptor.MODE_READ_WRITE)) {
+            result = new JSONObject(renderer.exportImageFd(params, "{}", fd, format));
+          }
+          long done = SystemClock.elapsedRealtime();
+          assertEquals(6000, result.getInt("width"));
+          assertEquals(4000, result.getInt("height"));
+          assertEquals(output.length(), result.getLong("output_bytes"));
+          String digest = hash(output);
+          if (first != null) assertEquals(first, digest);
+          first = digest;
+          if (i == 1 && !format.equals("jpeg")
+              && !java.util.Arrays.equals(expected, pixelsHash(output))) {
+            mismatches.append(" ").append(format);
+          }
+          android.os.Bundle status = new android.os.Bundle();
+          status.putString("stream", format + " run=" + i + " open=" + (opened - begin)
+              + " export=" + (done - opened) + " total=" + (done - begin) + " sha=" + digest + "\n");
+          getInstrumentation().sendStatus(0, status);
+          output.delete();
+        }
+      }
+      assertEquals("Lossless export differs from source", "", mismatches.toString());
+    } finally {
+      source.delete();
+    }
+  }
+
   public void testFullSizeExportTimingsAndDeterministicBytes() throws Exception {
     Context context = getInstrumentation().getTargetContext();
     File directory = new File(context.getFilesDir(), "export-performance");

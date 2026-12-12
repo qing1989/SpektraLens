@@ -154,6 +154,81 @@
       "type": "negative",
       "target_print": "ilford_multigrade_iv_rc",
       "monochrome": true
+    },
+    {
+      "stock": "kodak_portra_160nc",
+      "name": "Kodak Portra 160NC",
+      "type": "negative",
+      "target_print": "kodak_portra_endura"
+    },
+    {
+      "stock": "kodak_portra_400vc",
+      "name": "Kodak Portra 400VC",
+      "type": "negative",
+      "target_print": "kodak_portra_endura"
+    },
+    {
+      "stock": "kodak_pro_image_100",
+      "name": "Kodak Pro Image 100",
+      "type": "negative",
+      "target_print": "kodak_portra_endura"
+    },
+    {
+      "stock": "fujifilm_400",
+      "name": "Fujifilm 400",
+      "type": "negative",
+      "target_print": "fujifilm_crystal_archive_typeii"
+    },
+    {
+      "stock": "fujifilm_eterna_250d",
+      "name": "Fujifilm Eterna 250D",
+      "type": "negative",
+      "target_print": "kodak_2383"
+    },
+    {
+      "stock": "fujifilm_eterna_vivid_160",
+      "name": "Fujifilm Eterna Vivid 160",
+      "type": "negative",
+      "target_print": "kodak_2383"
+    },
+    {
+      "stock": "fujifilm_reala_500d",
+      "name": "Fujifilm Reala 500D",
+      "type": "negative",
+      "target_print": "kodak_2383"
+    },
+    {
+      "stock": "fujifilm_astia_100f",
+      "name": "Fujifilm Astia 100F",
+      "type": "positive",
+      "target_print": null
+    },
+    {
+      "stock": "fujifilm_provia_400f",
+      "name": "Fujifilm Provia 400F",
+      "type": "positive",
+      "target_print": null
+    },
+    {
+      "stock": "kodak_double_x_5222",
+      "name": "Kodak Double-X 5222",
+      "type": "negative",
+      "target_print": "ilford_multigrade_iv_rc",
+      "monochrome": true
+    },
+    {
+      "stock": "kodak_tmax_p3200",
+      "name": "Kodak T-Max P3200",
+      "type": "negative",
+      "target_print": "ilford_multigrade_iv_rc",
+      "monochrome": true
+    },
+    {
+      "stock": "ilford_ortho_plus_80",
+      "name": "Ilford Ortho Plus 80",
+      "type": "negative",
+      "target_print": "ilford_multigrade_iv_rc",
+      "monochrome": true
     }
   ],
   "papers": [

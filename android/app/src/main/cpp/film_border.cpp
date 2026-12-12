@@ -39,12 +39,16 @@ FilmBorder film_style(std::string_view id) {
     if (id == "slide_mount") return FilmBorder::Slide;
     if (id == "120_medium") return FilmBorder::Medium120;
     if (id == "4x5_sheet") return FilmBorder::Sheet;
+    if (id == "645_medium") return FilmBorder::Medium645;
+    if (id == "135_full") return FilmBorder::Full135;
+    if (id == "super_8") return FilmBorder::Super8;
+    if (id == "4x5_notch") return FilmBorder::SheetNotch;
     return FilmBorder::None;
 }
 
 bool strip(FilmBorder film) {
     return film == FilmBorder::Black135 || film == FilmBorder::Warm135
-        || film == FilmBorder::Silver135;
+        || film == FilmBorder::Silver135 || film == FilmBorder::Full135;
 }
 
 float unit(float value) { return std::clamp(value, 0.f, 1.f); }
@@ -129,7 +133,7 @@ struct BorderPainter {
 
 // Single-stroke edge lettering. Each path encodes points on a 4-by-6 grid, with
 // '/' lifting the pen. Optical coverage and the halo are sampled at output resolution.
-constexpr char letters[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-./";
+constexpr char letters[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-./+:";
 constexpr std::string_view strokes[] = {
     "06 20 46/14 34", "06 00 30 41 42 33 03/33 44 45 36 06", "41 30 10 01 05 16 36 45",
     "06 00 20 41 45 26 06", "40 00 06 46/03 33", "40 00 06/03 33",
@@ -145,7 +149,8 @@ constexpr std::string_view strokes[] = {
     "30 04 44/30 36", "40 00 03 33 44 45 36 16 05",
     "41 30 10 01 05 16 36 45 44 33 13 03", "00 40 16",
     "13 02 01 10 30 41 42 33 13 04 05 16 36 45 44 33",
-    "43 33 13 02 01 10 30 41 45 36 16 05", "13 33", "26 26", "06 40"};
+    "43 33 13 02 01 10 30 41 45 36 16 05", "13 33", "26 26", "06 40",
+    "21 25/03 43", "22 22/25 25"};
 static_assert(std::size(strokes) + 1 == std::size(letters));
 
 struct Segment {
@@ -203,15 +208,19 @@ void decorate_strip(Image16 &image, const FrameLayout &f, const std::string &lab
                     const std::string &number) {
     const bool rotate = f.photo_height > f.photo_width;
     const bool bw = f.film == FilmBorder::Silver135;
+    const bool full_width = f.film == FilmBorder::Full135;
     const BorderPainter p(image, rotate);
     const float rail = rotate ? f.left : f.top;
     const float end = rotate ? f.top : f.left;
     const float length = rotate ? f.photo_height : f.photo_width;
-    const float pitch = length / 8.f;
-    const float w = std::min(.39f * rail, .42f * pitch), h = .52f * rail;
+    const int holes = full_width ? 10 : 8;
+    const float pitch = length / float(holes);
+    const float w = std::min((full_width ? .34f : .39f) * rail, .42f * pitch);
+    const float h = (full_width ? .46f : .52f) * rail;
+    const float hole_row = full_width ? .46f * rail : .43f * rail;
     for (int side = 0; side < 2; ++side) {
-        const float row = side == 0 ? .43f * rail : p.height - .43f * rail;
-        for (int i = 0; i < 8; ++i)
+        const float row = side == 0 ? hole_row : p.height - hole_row;
+        for (int i = 0; i < holes; ++i)
             p.opening(end + (i + .5f) * pitch, row, w, h, w * .24f, std::max(.55f, rail * .047f));
     }
 
@@ -235,11 +244,90 @@ void decorate_strip(Image16 &image, const FrameLayout &f, const std::string &lab
     const float inset = end + length * .027f;
     const float inner = .837f * rail;
     const std::string half_frame = number + "A";
-    imprint(p, number, inset, inner, text_h, length * .15f, mark, .82f);
+    const std::string top_label = full_width ? (label + "  135 FULL") : number;
+    imprint(p, top_label, inset, inner, text_h, length * (full_width ? .48f : .15f), mark, .84f);
     imprint(p, half_frame, inset + .55f * length, inner, text_h, length * .15f, mark, .86f);
     imprint(p, label, inset, p.height - inner, text_h, length * .73f, mark, .9f);
     imprint(p, half_frame, p.width - inset, p.height - inner, text_h, length * .16f, mark, .86f, true);
 }
+
+void decorate_medium645(const BorderPainter &p, const FrameLayout &f, const std::string &label,
+                        const std::string &number) {
+    const float inset = f.left + f.photo_width * .028f;
+    const float y_top = .50f * f.top;
+    const float em = f.top * .27f;
+    imprint(p, number, inset, y_top, em, f.photo_width * .16f, olive, .92f);
+    imprint(p, "645", f.left + f.photo_width * .50f - em * 1.2f, y_top, em * .92f,
+            f.photo_width * .16f, olive, .78f);
+    imprint(p, number + "A", p.width - inset, y_top, em, f.photo_width * .16f, olive, .88f, true);
+    for (int i = 0; i < 6; ++i) {
+        const float x = f.left + f.photo_width * (.22f + .035f * i);
+        p.bar(x, y_top, em * (i % 2 == 0 ? .45f : .18f), em * .13f, olive, .55f);
+    }
+    const float y_bot = p.height - .48f * f.bottom;
+    imprint(p, "645 / " + label, inset, y_bot, em, f.photo_width * .62f, olive, .88f);
+    imprint(p, "4:3", p.width - inset, y_bot, em * .92f, f.photo_width * .16f, olive, .80f, true);
+}
+
+void decorate_super8(const BorderPainter &p, const FrameLayout &f, const std::string &label,
+                     const std::string &number) {
+    // Classic Super 8mm cine frame: single centered vertical sprocket hole on the left acetate rail.
+    const float hole_w = std::max(3.f, f.left * .44f);
+    const float hole_h = std::max(6.f, f.photo_height * .24f);
+    const float hole_cx = f.left * .48f;
+    const float hole_cy = f.top + f.photo_height * .50f;
+    const float rim = std::max(.6f, hole_w * .07f);
+    p.opening(hole_cx, hole_cy, hole_w, hole_h, hole_w * .28f, rim);
+
+    // Subtle cine registration ticks above & below the sprocket.
+    const float tick_w = std::max(1.f, f.left * .14f);
+    const float tick_h = std::max(1.f, f.photo_height * .010f);
+    p.bar(hole_cx - tick_w * .5f, f.top + f.photo_height * .16f, tick_w, tick_h, amber, .62f);
+    p.bar(hole_cx - tick_w * .5f, f.top + f.photo_height * .83f, tick_w, tick_h, amber, .62f);
+
+    const float em = std::max(2.f, f.bottom * .30f);
+    const float inset = f.left + f.photo_width * .02f;
+    const float y_top = f.top * .50f;
+    const float y_bot = p.height - f.bottom * .50f;
+    imprint(p, "SUPER 8  " + number, inset, y_top, em * .92f, f.photo_width * .55f, amber, .82f);
+    imprint(p, label, inset, y_bot, em, f.photo_width * .68f, amber, .86f);
+    imprint(p, "18FPS", p.width - f.right - f.photo_width * .02f, y_bot, em * .86f,
+            f.photo_width * .24f, amber, .76f, true);
+}
+
+void decorate_sheet_notch(const BorderPainter &p, const FrameLayout &f, const std::string &label,
+                          const std::string &number) {
+    // Authentic 4x5 large-format sheet film with distinctive 3-notch darkroom stock code at top-right.
+    const float pitch = std::min(f.top * .56f, p.width * .060f);
+    const float right = p.width - std::max(pitch * 1.1f, f.right * .72f);
+    const float radius = pitch * .23f;
+    const float depth = pitch * .92f;
+    const float rim = std::max(.55f, pitch * .10f);
+    // Pattern: U-notch, V-notch, U-notch, V-notch (authentic tactile darkroom sheet-film ID code)
+    p.opening(right - 3.0f * pitch, .06f * depth, 2.f * radius, 1.55f * depth, radius, rim);
+    p.opening(right - 1.0f * pitch, .06f * depth, 2.f * radius, 1.55f * depth, radius, rim);
+    const float len2 = std::max(1e-4f, radius * radius + depth * depth);
+    auto v_notch = [&](float cx) {
+        p.cut(cx, 0.f, pitch * .46f, depth, rim, [&](float x, float y) {
+            const float ax = std::abs(x), dy = y - depth;
+            const float t = std::max(0.f, (ax * radius - dy * depth) / len2);
+            const float dist = std::hypot(ax - t * radius, dy + t * depth);
+            return (ax * depth + dy * radius) < 0.f ? -dist : dist;
+        });
+    };
+    v_notch(right - 2.0f * pitch);
+    v_notch(right);
+
+    const float pin = pitch * .34f;
+    p.opening(f.left * .85f, f.top * .42f, pin, pin, pin * .5f, rim);
+
+    const float y = p.height - .5f * f.bottom;
+    const float em = f.bottom * .25f;
+    const float inset = f.left + f.photo_width * .022f;
+    imprint(p, "4X5 NOTCH / " + label, inset, y, em, f.photo_width * .68f, silver, .78f);
+    imprint(p, number, p.width - inset, y, em, f.photo_width * .16f, silver, .72f, true);
+}
+
 
 void decorate_slide(const BorderPainter &p, const FrameLayout &f, const std::string &number) {
     const float pad = std::min({f.left, f.right, f.top, f.bottom});
@@ -374,8 +462,9 @@ FrameLayout::FrameLayout(uint32_t w, uint32_t h, const spk::Json &j)
         const int margin = std::max(2, int(std::lround(short_edge * amount / 100.f)));
         left = right = top = bottom = margin;
         if (strip(film)) {
-            const int end = std::max(1, int(std::lround(margin * .56)));
-            const int rail = int(std::lround(margin * 1.82));
+            const bool full135 = film == FilmBorder::Full135;
+            const int end = std::max(1, int(std::lround(margin * (full135 ? .72 : .56))));
+            const int rail = int(std::lround(margin * (full135 ? 2.28 : 1.82)));
             left = right = w >= h ? end : rail;
             top = bottom = w >= h ? rail : end;
         } else if (film == FilmBorder::Slide) {
@@ -393,9 +482,16 @@ FrameLayout::FrameLayout(uint32_t w, uint32_t h, const spk::Json &j)
         } else if (film == FilmBorder::Medium120) {
             left = right = std::max(1, int(std::lround(margin * .82f)));
             top = bottom = int(std::lround(margin * 1.6f));
-        } else if (film == FilmBorder::Sheet) {
-            top = int(std::lround(margin * 1.45f));
-            bottom = int(std::lround(margin * 1.12f));
+        } else if (film == FilmBorder::Medium645) {
+            left = right = std::max(1, int(std::lround(margin * .76f)));
+            top = bottom = int(std::lround(margin * 1.52f));
+        } else if (film == FilmBorder::Super8) {
+            left = std::max(4, int(std::lround(margin * 2.55f)));
+            right = std::max(2, int(std::lround(margin * .78f)));
+            top = bottom = std::max(2, int(std::lround(margin * 1.05f)));
+        } else if (film == FilmBorder::Sheet || film == FilmBorder::SheetNotch) {
+            top = int(std::lround(margin * 1.52f));
+            bottom = int(std::lround(margin * 1.15f));
         } else if (style == "instant") {
             bottom = top * 3;
         } else if (style == "film_card_white") {
@@ -424,12 +520,13 @@ FrameLayout::FrameLayout(uint32_t w, uint32_t h, const spk::Json &j)
 
 void paint_film_base(Image16 &image, const FrameLayout &f) {
     const bool slide = f.film == FilmBorder::Slide;
-    const bool medium = f.film == FilmBorder::Medium120;
+    const bool medium = f.film == FilmBorder::Medium120 || f.film == FilmBorder::Medium645;
+    const bool super8 = f.film == FilmBorder::Super8;
     const bool translucent = f.film == FilmBorder::Silver135;
     const float short_edge = std::min(f.photo_width, f.photo_height);
     const float pad = std::min({f.left, f.right, f.top, f.bottom});
     const float bevel = std::max(1.f, .19f * pad);
-    const float gate_radius = short_edge * (slide ? .016f : .009f);
+    const float gate_radius = short_edge * (slide ? .016f : (super8 ? .032f : .009f));
     const float corner_radius = std::max(.5f, pad * (slide ? .23f : .13f));
     const float rim = slide ? bevel : std::max(1.f, short_edge * .002f);
     const float half_w = .5f * f.photo_width, half_h = .5f * f.photo_height;
@@ -437,7 +534,8 @@ void paint_film_base(Image16 &image, const FrameLayout &f) {
     const Color color = slide ? Color{.896f, .879f, .839f}
         : translucent ? Color{.125f, .142f, .167f}
         : f.film == FilmBorder::Warm135 ? Color{.143f, .088f, .064f}
-        : f.film == FilmBorder::Black135 ? Color{.077f, .068f, .061f}
+        : (f.film == FilmBorder::Black135 || f.film == FilmBorder::Full135) ? Color{.072f, .064f, .058f}
+        : super8 ? Color{.055f, .052f, .054f}
         : Color{.061f, .059f, .065f};
 
     each_rebate_pixel(image, f, int(std::ceil(gate_radius + rim + 2)),
@@ -514,6 +612,10 @@ void finish_film_border(Image16 &image, const FrameLayout &f, const spk::Json &e
     else if (f.film == FilmBorder::Medium120) decorate_medium(p, f, label, number);
     else if (f.film == FilmBorder::Sheet) decorate_sheet(p, f, label, number);
 
+    else if (f.film == FilmBorder::Medium645) decorate_medium645(p, f, label, number);
+    else if (f.film == FilmBorder::Super8) decorate_super8(p, f, label, number);
+    else if (f.film == FilmBorder::SheetNotch) decorate_sheet_notch(p, f, label, number);
+
     image.has_alpha = transparent;
     if (!transparent) {
         each_rebate_pixel(image, f, 0, [](uint16_t *p, int, int) {
@@ -563,6 +665,18 @@ constexpr FilmCardSpec kFilmCardSpecs[] = {
     {"ilford_hp5_plus_400",          "ILFORD",    "HP5 PLUS 400",  "ILFORD HP5 PLUS 400",    "BLACK & WHITE / SILVER", "400",  "B&W",      "SILVER"},
     {"kodak_tmax_100",               "KODAK",     "T-MAX 100",     "KODAK T-MAX 100",        "BLACK & WHITE / SILVER", "100",  "B&W",      "SILVER"},
     {"kodak_tri_x_400",              "KODAK",     "TRI-X 400",     "KODAK TRI-X 400",        "BLACK & WHITE / SILVER", "400",  "B&W",      "SILVER"},
+    {"kodak_portra_160nc", "KODAK", "PORTRA 160NC", "KODAK PORTRA 160NC", "COLOR NEGATIVE / 35MM", "160", "NEGATIVE", "C-41"},
+    {"kodak_portra_400vc", "KODAK", "PORTRA 400VC", "KODAK PORTRA 400VC", "COLOR NEGATIVE / 35MM", "400", "NEGATIVE", "C-41"},
+    {"kodak_pro_image_100", "KODAK", "PRO IMAGE 100", "KODAK PRO IMAGE 100", "COLOR NEGATIVE / 35MM", "100", "NEGATIVE", "C-41"},
+    {"fujifilm_400", "FUJIFILM", "400", "FUJIFILM 400", "COLOR NEGATIVE / 35MM", "400", "NEGATIVE", "C-41"},
+    {"fujifilm_eterna_250d", "FUJIFILM", "ETERNA 250D", "FUJIFILM ETERNA 250D", "MOTION PICTURE / 35MM", "250", "NEGATIVE", "ECN-2"},
+    {"fujifilm_eterna_vivid_160", "FUJIFILM", "ETERNA VIVID 160", "FUJIFILM ETERNA VIVID 160", "MOTION PICTURE / 35MM", "160", "NEGATIVE", "ECN-2"},
+    {"fujifilm_reala_500d", "FUJIFILM", "REALA 500D", "FUJIFILM REALA 500D", "MOTION PICTURE / 35MM", "500", "NEGATIVE", "ECN-2"},
+    {"fujifilm_astia_100f", "FUJIFILM", "ASTIA 100F", "FUJIFILM ASTIA 100F", "COLOR REVERSAL / 35MM", "100", "POSITIVE", "E-6"},
+    {"fujifilm_provia_400f", "FUJIFILM", "PROVIA 400F", "FUJIFILM PROVIA 400F", "COLOR REVERSAL / 35MM", "400", "POSITIVE", "E-6"},
+    {"kodak_double_x_5222", "KODAK", "DOUBLE-X 5222", "KODAK DOUBLE-X 5222", "BLACK & WHITE / SILVER", "250", "B&W", "SILVER"},
+    {"kodak_tmax_p3200", "KODAK", "T-MAX P3200", "KODAK T-MAX P3200", "BLACK & WHITE / SILVER", "3200", "B&W", "SILVER"},
+    {"ilford_ortho_plus_80", "ILFORD", "ORTHO PLUS 80", "ILFORD ORTHO PLUS 80", "BLACK & WHITE / SILVER", "80", "B&W", "SILVER"},
 };
 
 const FilmCardSpec &film_card_spec(std::string_view stock_id) {

@@ -6,7 +6,19 @@
 
 namespace mobile {
 
-enum class FilmBorder { None, Black135, Warm135, Silver135, Slide, Medium120, Sheet };
+enum class FilmBorder {
+    None,
+    Black135,
+    Warm135,
+    Silver135,
+    Slide,
+    Medium120,
+    Sheet,
+    Medium645,
+    Full135,
+    Super8,
+    SheetNotch
+};
 
 struct FrameLayout {
     int left = 0, top = 0, right = 0, bottom = 0;

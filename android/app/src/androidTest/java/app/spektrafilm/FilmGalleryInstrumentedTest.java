@@ -116,7 +116,8 @@ public final class FilmGalleryInstrumentedTest
     int margin = Math.round(60 * activity.getResources().getDisplayMetrics().density);
     int left = scroll.getScrollX() - margin, right = scroll.getScrollX() + scroll.getWidth() + margin;
     for (int i = 0; i < stocks.size(); i++)
-      if (i * stride + size >= left && i * stride <= right && !cache().containsKey(stocks.get(i)))
+      if (!FilmStockPolicy.isNone(stocks.get(i)) && i * stride + size >= left
+          && i * stride <= right && !cache().containsKey(stocks.get(i)))
         return false;
     return true;
   }
@@ -310,23 +311,28 @@ public final class FilmGalleryInstrumentedTest
         () -> {
           try {
             LinearLayout cards = (LinearLayout) field("filmCards");
-            assertEquals(4, cards.getChildCount());
+            assertEquals(7, cards.getChildCount());
             for (int index = 0; index < cards.getChildCount(); index++) {
               View card = cards.getChildAt(index);
               String description = card.getContentDescription().toString();
               assertTrue(description.contains("Acros") || description.contains("HP5")
-                  || description.contains("T-Max") || description.contains("Tri-X"));
+                  || description.contains("T-Max") || description.contains("Tri-X")
+                  || description.contains("Double-X") || description.contains("Ortho Plus"));
             }
-            SpectralRenderer renderer = (SpectralRenderer) field("renderer");
-            Field last = SpectralRenderer.class.getDeclaredField("lastOpen");
-            last.setAccessible(true);
-            android.os.Bundle opened = (android.os.Bundle) last.get(renderer);
-            JSONObject recipe = new JSONObject(opened.getString("params"));
-            assertTrue(FilmStockPolicy.monochrome(recipe.getString("film_stock")));
-            assertEquals(FilmStockPolicy.SILVER_PAPER, recipe.getString("print_stock"));
-            assertEquals(68, recipe.getDouble("y_filter_neutral"), .00001);
-            assertEquals(0, recipe.getDouble("exposure_compensation_ev"), .00001);
-            assertFalse(recipe.getBoolean("grain_sublayers_active"));
+            // A disk hit does not open a renderer. Check the gallery's own neutral recipe
+            // for every card, including off-screen ones, independently of cache state.
+            List<String> stocks = (List<String>) field("thumbStocksRef");
+            assertEquals(7, stocks.size());
+            for (String stock : stocks) {
+              String[] neutral = (String[]) call("filmThumbParams", new Class<?>[] {String.class}, stock);
+              JSONObject recipe = new JSONObject(neutral[0]);
+              assertEquals(stock, recipe.getString("film_stock"));
+              assertTrue(FilmStockPolicy.monochrome(stock));
+              assertEquals(FilmStockPolicy.SILVER_PAPER, recipe.getString("print_stock"));
+              assertEquals(68, recipe.getDouble("y_filter_neutral"), .00001);
+              assertEquals(0, recipe.getDouble("exposure_compensation_ev"), .00001);
+              assertFalse(recipe.getBoolean("grain_sublayers_active"));
+            }
             call("set", new Class<?>[] {String.class, Object.class}, "exposure_compensation_ev", 2);
             call("set", new Class<?>[] {String.class, Object.class}, "grain_amount", 0);
             call("set", new Class<?>[] {String.class, Object.class}, "grade_contrast", 30);
@@ -557,21 +563,21 @@ public final class FilmGalleryInstrumentedTest
     assertEquals("Tapping a card must not shift the row", before, after);
   }
 
-  /** 新照片显示「全部」开头，选中 C200，不能跟随排序新增的首款 CineStill。 */
-  public void testNewPhotoStartsWithC200InAllFilms() throws Exception {
+  /** 新照片始终从原图开始，不跟随精选胶片的排序。 */
+  public void testNewPhotoStartsWithOriginalInAllFilms() throws Exception {
     importPhoto(false);
     idleGallery();
     assertEquals("全部", read(() -> (String) field("filmCategory")));
     int scroll = read(() -> galleryScrollX());
     assertEquals("First card, no scroll", 0, scroll);
-    assertEquals("fujifilm_c200", read(() -> ((JSONObject) field("settings")).getString("film_stock")));
+    assertEquals(FilmStockPolicy.NONE, read(() -> ((JSONObject) field("settings")).getString("film_stock")));
     read(
         () -> {
           LinearLayout cards = (LinearLayout) field("filmCards");
-          assertTrue("C200 remains the second card in the current name order", cards.getChildAt(1).isSelected());
-          assertTrue(cards.getChildAt(1).getContentDescription().toString().contains("Fujifilm C200"));
+          assertTrue(cards.getChildAt(0).isSelected());
+          assertTrue(cards.getChildAt(0).getContentDescription().toString().contains("无"));
           HorizontalScrollView gallery = (HorizontalScrollView) field("filmScrollRef");
-          assertTrue("Selected C200 is visible", cards.getChildAt(1).getRight() <= gallery.getWidth());
+          assertTrue("Original is visible", cards.getChildAt(0).getRight() <= gallery.getWidth());
           return null;
         });
   }

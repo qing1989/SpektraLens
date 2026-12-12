@@ -17,15 +17,16 @@ UPSTREAM = ROOT / "SpektraLab/engine"
 FILMS = {
     "kodak_tri_x_400", "kodak_tmax_100", "fujifilm_neopan_acros_100_ii", "ilford_hp5_plus_400",
 }
+CURATED_MONO = {"ilford_ortho_plus_80", "kodak_double_x_5222", "kodak_tmax_p3200"}
 PAPER = "ilford_multigrade_iv_rc"
 CINESTILL = "cinestill_800t"
 
 
 def resources_check():
     catalog = json.loads((ASSETS / "catalog.json").read_text())
-    assert len(catalog["films"]) == 25 and len(catalog["papers"]) == 9
+    assert len(catalog["films"]) == 37 and len(catalog["papers"]) == 9
     assert catalog["films"][0]["stock"] == "fujifilm_c200", "0.4.6 default film order changed"
-    assert {item["stock"] for item in catalog["films"] if item.get("monochrome")} == FILMS
+    assert {item["stock"] for item in catalog["films"] if item.get("monochrome")} == FILMS | CURATED_MONO
     assert {item["stock"] for item in catalog["papers"] if item.get("monochrome")} == {PAPER}
     cinestill = next(item for item in catalog["films"] if item["stock"] == CINESTILL)
     assert cinestill["name"] == "CineStill 800T"
@@ -35,7 +36,7 @@ def resources_check():
     expected = {item["stock"] + ".json" for item in catalog["films"] + catalog["papers"]}
     assert {path.name for path in (ASSETS / "engine/profiles").glob("*.json")} == expected
     for item in catalog["films"]:
-        if item["stock"] in FILMS:
+        if item["stock"] in FILMS | CURATED_MONO:
             assert item["target_print"] == PAPER
     for source in (UPSTREAM / "resources/profiles").glob("*.json"):
         assert (ASSETS / "engine/profiles" / source.name).read_bytes() == source.read_bytes()
@@ -48,8 +49,8 @@ def resources_check():
         UPSTREAM / "resources_product/NOTICE.md").read_bytes()
     assert (ASSETS / "engine/vulkan/spk_highlight_headroom.spv").is_file()
     from validate_film_icons import validate
-    assert validate()["project_drawn_configurations"] == 25
-    print("PASS resources: 25 films / 9 papers; upstream bytes, attribution and artwork intact", flush=True)
+    assert validate()["project_drawn_configurations"] == 37
+    print("PASS resources: 37 films / 9 papers; upstream bytes, attribution and artwork intact", flush=True)
 
 
 def java_checks(temporary):

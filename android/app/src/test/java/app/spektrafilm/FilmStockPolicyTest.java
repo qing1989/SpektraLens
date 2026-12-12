@@ -13,6 +13,9 @@ public final class FilmStockPolicyTest {
       Map.of(
           "kodak_tri_x_400", 1.70,
           "kodak_tmax_100", .74,
+          "kodak_tmax_p3200", 1.92,
+          "kodak_double_x_5222", 1.35,
+          "ilford_ortho_plus_80", .62,
           "fujifilm_neopan_acros_100_ii", .64,
           "ilford_hp5_plus_400", 1.49);
 

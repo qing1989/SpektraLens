@@ -179,6 +179,90 @@
       "coat": "#85A45A",
       "accent": "#EDD36D",
       "series": "cine"
+    },
+    "kodak_portra_160nc": {
+      "family": "PORTRA",
+      "mark": "160NC",
+      "coat": "#E6BE94",
+      "accent": "#6E8F78",
+      "series": "negative"
+    },
+    "kodak_portra_400vc": {
+      "family": "PORTRA",
+      "mark": "400VC",
+      "coat": "#DE8645",
+      "accent": "#8F3D4B",
+      "series": "negative"
+    },
+    "kodak_pro_image_100": {
+      "family": "PRO IMAGE",
+      "mark": "100",
+      "coat": "#E8B74B",
+      "accent": "#C95228",
+      "series": "negative"
+    },
+    "fujifilm_400": {
+      "family": "FUJIFILM",
+      "mark": "400",
+      "coat": "#5CB47B",
+      "accent": "#1E6F4E",
+      "series": "negative"
+    },
+    "fujifilm_eterna_250d": {
+      "family": "ETERNA",
+      "mark": "250D",
+      "coat": "#5C9A8E",
+      "accent": "#E0C070",
+      "series": "cine"
+    },
+    "fujifilm_eterna_vivid_160": {
+      "family": "ETERNA VIVID",
+      "mark": "160",
+      "coat": "#2C8E78",
+      "accent": "#F0A45C",
+      "series": "cine"
+    },
+    "fujifilm_reala_500d": {
+      "family": "REALA",
+      "mark": "500D",
+      "coat": "#4A7FA8",
+      "accent": "#E8B654",
+      "series": "cine"
+    },
+    "fujifilm_astia_100f": {
+      "family": "ASTIA",
+      "mark": "100F",
+      "coat": "#D682A5",
+      "accent": "#5A3B6E",
+      "series": "reversal"
+    },
+    "fujifilm_provia_400f": {
+      "family": "PROVIA",
+      "mark": "400F",
+      "coat": "#4E82C6",
+      "accent": "#76D6C2",
+      "series": "reversal"
+    },
+    "kodak_double_x_5222": {
+      "family": "DOUBLE-X",
+      "mark": "5222",
+      "coat": "#4B4F5A",
+      "accent": "#D4A84E",
+      "series": "monochrome"
+    },
+    "kodak_tmax_p3200": {
+      "family": "T-MAX",
+      "mark": "P3200",
+      "coat": "#2C2E36",
+      "accent": "#C84B3E",
+      "series": "monochrome"
+    },
+    "ilford_ortho_plus_80": {
+      "family": "ORTHO",
+      "mark": "80",
+      "coat": "#7A8596",
+      "accent": "#3B7062",
+      "series": "monochrome"
     }
   }
 }

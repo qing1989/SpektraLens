@@ -59,7 +59,10 @@ public final class FilmParityInstrumentedTest extends InstrumentationTestCase {
       JSONArray cases = manifest.getJSONArray("cases");
       JSONObject catalog =
           new JSONObject(new String(read(app.getAssets().open("catalog.json")), "UTF-8"));
-      assertEquals(catalog.getJSONArray("films").length() + 5, cases.length());
+      // Fixed upstream Metal fixtures cover the original 25 stocks plus five variations.
+      // EngineInstrumentedTest exercises the additional curated profiles on Android.
+      assertEquals(37, catalog.getJSONArray("films").length());
+      assertEquals(30, cases.length());
       for (int n = 0; n < cases.length(); n++) {
         JSONObject item = cases.getJSONObject(n), params = item.getJSONObject("params");
         String name = item.getString("name");

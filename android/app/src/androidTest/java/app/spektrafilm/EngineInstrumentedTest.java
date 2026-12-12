@@ -18,10 +18,7 @@ public final class EngineInstrumentedTest extends InstrumentationTestCase {
     super.setUp();
     Context c = getInstrumentation().getTargetContext();
     File resources = new File(c.getFilesDir(), "test_engine_v023");
-    if (!new File(resources, ".ready").exists()) {
-      copy(c, "engine", resources);
-      new File(resources, ".ready").createNewFile();
-    }
+    EngineResources.prepare(c, resources);
     engine = NativeEngine.create(resources.getAbsolutePath());
   }
 
@@ -29,20 +26,6 @@ public final class EngineInstrumentedTest extends InstrumentationTestCase {
   protected void tearDown() throws Exception {
     NativeEngine.destroy(engine);
     super.tearDown();
-  }
-
-  private void copy(Context c, String path, File dest) throws IOException {
-    String[] children = c.getAssets().list(path);
-    if (children.length > 0) {
-      dest.mkdirs();
-      for (String child : children) copy(c, path + "/" + child, new File(dest, child));
-    } else
-      try (InputStream in = c.getAssets().open(path);
-          OutputStream out = new FileOutputStream(dest)) {
-        byte[] b = new byte[65536];
-        int n;
-        while ((n = in.read(b)) != -1) out.write(b, 0, n);
-      }
   }
 
   private String params(String extra) throws Exception {
@@ -160,6 +143,30 @@ public final class EngineInstrumentedTest extends InstrumentationTestCase {
     valid.recycle();
   }
 
+  public void testDirectPresetIsolation() throws Exception {
+    JSONObject src = new JSONObject().put("film_stock", "kodak_tmax_p3200")
+        .put("hsl_green_hue", 14).put("grade_white", 8).put("balance_master_luminance", 5)
+        .put("edge_style", "super_8").put("edge_frame_number", 6)
+        .put("half_frame_photo", "private").put("geo_w", .25).put("source_make", "private");
+    for (boolean border : new boolean[] {true, false}) {
+      PresetStore.Preset preset = PresetStore.captureFrom(src, "  Test  ", border, 100);
+      String serialized = PresetStore.serialize(java.util.Collections.singletonList(preset));
+      assertFalse(serialized.contains("private"));
+      assertFalse(serialized.contains("geo_w"));
+      PresetStore.Preset restored = PresetStore.parse(serialized).get(0);
+      assertEquals("Test", restored.name);
+      JSONObject target = new JSONObject().put("edge_style", "none").put("grade_contrast", 35)
+          .put("geo_w", .75);
+      PresetStore.applyTo(restored, target);
+      assertFalse(target.has("grade_contrast"));
+      assertEquals(14, target.getInt("hsl_green_hue"));
+      assertEquals(8, target.getInt("grade_white"));
+      assertEquals(5, target.getInt("balance_master_luminance"));
+      assertEquals(.75, target.getDouble("geo_w"), 0);
+      assertEquals(border ? "super_8" : "none", target.getString("edge_style"));
+    }
+  }
+
   public void testEveryBundledFilmAndPaperCanRender() throws Exception {
     Context c = getInstrumentation().getTargetContext();
     String text;
@@ -171,16 +178,34 @@ public final class EngineInstrumentedTest extends InstrumentationTestCase {
       text = out.toString("UTF-8");
     }
     JSONObject catalog = new JSONObject(text);
-    assertEquals(25, catalog.getJSONArray("films").length());
+    assertEquals(37, catalog.getJSONArray("films").length());
     assertEquals(9, catalog.getJSONArray("papers").length());
     Bitmap input = chart();
     NativeEngine.open(engine, input, params("{}"));
     for (int i = 0; i < catalog.getJSONArray("films").length(); i++) {
       JSONObject film = catalog.getJSONArray("films").getJSONObject(i);
       String id = film.getString("stock");
-      Bitmap b = NativeEngine.render(
-          engine, stockParams(id, film.optString("target_print"),
-              "positive".equals(film.getString("type"))), true);
+      String wire = stockParams(id, film.isNull("target_print") ? FilmStockPolicy.COLOR_PAPER
+          : film.getString("target_print"), "positive".equals(film.getString("type")));
+      Bitmap b = NativeEngine.render(engine, wire, true);
+      if (i >= 25) {
+        int pixel = b.getPixel(48, 32);
+        int r = Color.red(pixel), g = Color.green(pixel), blue = Color.blue(pixel);
+        android.os.Bundle status = new android.os.Bundle();
+        status.putString("stream", id + " gray=" + r + "," + g + "," + blue + "\n");
+        getInstrumentation().sendStatus(0, status);
+        assertTrue(id + " magenta cast on gray", Math.max(r, Math.max(g, blue)) - Math.min(r, Math.min(g, blue)) <= 12);
+      }
+      if (id.equals("kodak_tmax_p3200")) {
+        JSONObject grain = new JSONObject(wire).put("grain_active", true)
+            .put("grain_amount", FilmStockPolicy.grainAmount(id, 1.0));
+        for (int edge : new int[] {800, 1024}) {
+          Bitmap preview = NativeEngine.renderEdited(engine,
+              grain.put("preview_long_edge", edge).toString(), "{}", false);
+          assertTrue(brightness(preview) > 1);
+          preview.recycle();
+        }
+      }
       assertTrue(id + " has nonempty output", brightness(b) > 1 && brightness(b) < 254);
       b.recycle();
     }

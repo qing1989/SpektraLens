@@ -4,6 +4,7 @@
 #include "json.hpp"
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 namespace mobile {
@@ -47,6 +48,10 @@ struct FoliageGateMap {
 };
 FoliageGateMap build_foliage_gate(const float *rgb, uint32_t width, uint32_t height,
                                   bool linear_prophoto = false);
+FoliageGateMap build_foliage_gate_srgb16(const uint16_t *rgba, uint32_t width, uint32_t height,
+                                         uint32_t stride);
+void parallel_for(uint32_t count, uint32_t chunk,
+                  const std::function<void(uint32_t, uint32_t)> &fn);
 Image16 apply_edits(const uint16_t *rgba, uint32_t width, uint32_t height, uint32_t stride,
                     const spk::Json &edits, bool transparent_frame = false,
                     const FoliageGateMap *foliage_gate = nullptr,

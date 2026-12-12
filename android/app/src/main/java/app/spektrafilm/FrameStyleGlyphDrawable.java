@@ -75,7 +75,9 @@ final class FrameStyleGlyphDrawable extends Drawable {
 
   private void rebuildShaders() {
     baseShader = null;
-    if (style == FrameStyle.BLACK_135) {
+    if (style == FrameStyle.BLACK_135
+        || style == FrameStyle.FULL_135
+        || style == FrameStyle.SUPER_8) {
       baseShader =
           new LinearGradient(
               ox, sy(2.5f), ox, sy(35.5f), 0xff1a1817, 0xff0f0e0d, Shader.TileMode.CLAMP);
@@ -135,7 +137,11 @@ final class FrameStyleGlyphDrawable extends Drawable {
               canvas, lightTheme ? 0xff616e7c : 0xff7b8a9b, 0xffdce6f2, true);
       case SLIDE -> drawSlideMount(canvas);
       case SHEET -> drawSheet4x5(canvas);
-      case MEDIUM_120 -> drawMedium120(canvas);
+      case MEDIUM_120, MEDIUM_645 -> drawMedium120(canvas);
+      case FULL_135, SUPER_8 ->
+          drawStrip135(
+              canvas, lightTheme ? 0xff32302e : 0xff565358, 0xfff2a652, false);
+      case SHEET_NOTCH -> drawSheet4x5(canvas);
       case WHITE -> drawCleanWhite(canvas);
       case INSTANT -> drawInstant(canvas);
       case FILM_CARD_WHITE -> drawFilmCardWhite(canvas);

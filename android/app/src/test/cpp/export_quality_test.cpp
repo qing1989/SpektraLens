@@ -727,8 +727,20 @@ void check_film_cards(const std::string &resources) {
             check(painted > 500, "Film card metadata/canister did not render for " + style);
         }
     }
-    // Verify all 25 catalog canister PNGs exist on disk
-    const std::array<const char *, 25> all_stocks = {
+    // Verify all 37 catalog canister PNGs exist on disk
+    const std::array<const char *, 37> all_stocks = {
+        "kodak_portra_160nc",
+        "kodak_portra_400vc",
+        "kodak_pro_image_100",
+        "fujifilm_400",
+        "fujifilm_eterna_250d",
+        "fujifilm_eterna_vivid_160",
+        "fujifilm_reala_500d",
+        "fujifilm_astia_100f",
+        "fujifilm_provia_400f",
+        "kodak_double_x_5222",
+        "kodak_tmax_p3200",
+        "ilford_ortho_plus_80",
         "fujifilm_c200", "fujifilm_pro_400h", "fujifilm_xtra_400", "kodak_ektar_100",
         "kodak_gold_200", "kodak_portra_160", "kodak_portra_400", "kodak_portra_800",
         "kodak_portra_800_push1", "kodak_portra_800_push2", "kodak_ultramax_400",
@@ -743,7 +755,7 @@ void check_film_cards(const std::string &resources) {
     }
     check(std::filesystem::is_regular_file(std::filesystem::path(resources) / "canisters" / "inter_card.ttf"),
           "Missing bundled inter_card.ttf");
-    std::cout << "Film cards: white & black cards (landscape/portrait), canister blit, typography, and 25 assets passed\n";
+    std::cout << "Film cards: white & black cards (landscape/portrait), canister blit, typography, and 37 assets passed\n";
 }
 
 void check_seasonal_overlay(const std::string &resources) {
@@ -1839,6 +1851,218 @@ int main(int argc, char **argv) {
         check_highlight_expansion();
         std::filesystem::path directory(argv[2]);
         std::filesystem::create_directories(directory);
+        {
+            const uint32_t w = 160, h = 120;
+            std::vector<uint16_t> mid_gray(size_t(w) * h * 4, 32768);
+            for (size_t i = 0; i < size_t(w) * h; ++i) mid_gray[i * 4 + 3] = 65535;
+
+            for (const std::string gate : {"645_medium", "135_full", "super_8", "4x5_notch"}) {
+                auto ed = spk::Json::object();
+                ed.set("edge_style", spk::Json(gate));
+                ed.set("edge_amount", spk::Json(8.0));
+                ed.set("edge_frame_number", spk::Json(12.0));
+                ed.set("film_label", spk::Json(std::string("P400")));
+                const auto bordered = mobile::apply_edits(mid_gray.data(), w, h, w, ed);
+                check(bordered.width > w && bordered.height > h,
+                      "New film gate did not expand canvas: " + gate);
+            }
+            // Write a solid cool-blue 2nd JPEG for Half-Frame Diptych tests
+            const auto second_path = directory / "composite_second.jpg";
+            {
+                mobile::Image16 blue_img;
+                blue_img.width = w;
+                blue_img.height = h;
+                blue_img.rgba.resize(size_t(w) * h * 4);
+                for (size_t i = 0; i < size_t(w) * h; ++i) {
+                    blue_img.rgba[i * 4 + 0] = 6000;
+                    blue_img.rgba[i * 4 + 1] = 18000;
+                    blue_img.rgba[i * 4 + 2] = 52000;
+                    blue_img.rgba[i * 4 + 3] = 65535;
+                }
+                auto dummy_ed = spk::Json::object();
+                dummy_ed.set("export_quality", spk::Json(95.0));
+                mobile::write_image(blue_img, second_path.string(), "jpg", argv[1], dummy_ed);
+            }
+
+            // Half-Frame Diptych: left half mid-gray, right half cool blue, black center septum, swap works
+            {
+                auto hf = spk::Json::object();
+                hf.set("composite_mode", spk::Json(std::string("half_frame")));
+                hf.set("composite_second_path", spk::Json(second_path.string()));
+                hf.set("half_frame_divider", spk::Json(std::string("black")));
+                hf.set("half_frame_swap", spk::Json(false));
+                const auto out = mobile::apply_edits(mid_gray.data(), w, h, w, hf);
+                const size_t lpx = (size_t(h / 2) * w + w / 4) * 4;
+                const size_t cpx = (size_t(h / 2) * w + w / 2) * 4;
+                const size_t rpx = (size_t(h / 2) * w + (w * 3) / 4) * 4;
+                check(std::abs(int(out.rgba[lpx]) - int(out.rgba[lpx + 2])) < 1000,
+                      "Half-frame left slot lost neutral source photo");
+                check(out.rgba[cpx] < 5000 && out.rgba[cpx + 1] < 5000 && out.rgba[cpx + 2] < 5000,
+                      "Half-frame black septum divider missing");
+                check(out.rgba[rpx + 2] > out.rgba[rpx] + 25000,
+                      "Half-frame right slot did not load 2nd blue photo");
+
+                hf.set("half_frame_swap", spk::Json(true));
+                const auto swapped = mobile::apply_edits(mid_gray.data(), w, h, w, hf);
+                check(swapped.rgba[lpx + 2] > swapped.rgba[lpx] + 25000,
+                      "Half-frame swap did not move 2nd photo to left slot");
+                check(!mobile::is_identity_edits(hf, nullptr), "Half-frame cannot bypass edits");
+                hf.set("half_frame_divider", spk::Json(std::string("white")));
+                hf.set("half_frame_ev_a", spk::Json(-2.0));
+                hf.set("half_frame_ev_b", spk::Json(2.0));
+                const auto lit = mobile::apply_edits(mid_gray.data(), w, h, w, hf);
+                check(lit.rgba[cpx] > 60000 && lit.rgba[lpx+2] < swapped.rgba[lpx+2] &&
+                      lit.rgba[rpx] > swapped.rgba[rpx], "White divider or split EV failed");
+            }
+            for (uint32_t width : {99u, 100u, 101u}) {
+                // Odd differences between source and slot require half-pixel interpolation.
+                std::vector<uint16_t> ramp(size_t(width) * h * 4);
+                for (uint32_t y = 0; y < h; ++y)
+                    for (uint32_t x = 0; x < width; ++x) {
+                        size_t o = (size_t(y) * width + x) * 4;
+                        ramp[o] = uint16_t(x * 500);
+                        ramp[o+3] = 65535;
+                    }
+                for (bool swapped : {false, true}) {
+                    auto ed = spk::Json::object();
+                    ed.set("composite_mode", spk::Json(std::string("half_frame")));
+                    ed.set("half_frame_divider", spk::Json(std::string("none")));
+                    ed.set("half_frame_swap", spk::Json(swapped));
+                    auto image = mobile::apply_edits(ramp.data(), width, h, width, ed);
+                    uint32_t dw = swapped ? width - width/2 : width/2;
+                    for (uint32_t x = 0; x < dw; ++x)
+                        check(image.rgba[(x + (swapped ? width/2 : 0))*4] == x*500 + (width-dw)*250,
+                              "Overlapping half-frame centre crop damaged pixels");
+                }
+            }
+            std::cout << "Four new film gates and half-frame passed\n";
+        }
+        // Export performance optimizations regression (Items 1, 2, 3, 5):
+        // - Persistent worker pool correctness & exception propagation
+        // - Lazy sRGB16 foliage gate parity with float sRGB foliage gate
+        // - FD export with out_sha256 == nullptr byte-identical to hashed output
+        {
+            // 1. Persistent worker pool exact coverage & exception propagation
+            {
+                const uint32_t n = 4097;
+                std::vector<int> hits(n, 0);
+                mobile::parallel_for(n, 17u, [&](uint32_t i0, uint32_t i1) {
+                    for (uint32_t i = i0; i < i1; ++i) hits[i] += 1;
+                });
+                for (uint32_t i = 0; i < n; ++i) {
+                    check(hits[i] == 1, "parallel_for missed or duplicated index");
+                }
+                bool caught = false;
+                try {
+                    mobile::parallel_for(256u, 8u, [&](uint32_t i0, uint32_t i1) {
+                        if (i0 <= 128u && 128u < i1) throw std::runtime_error("pool test boom");
+                    });
+                } catch (const std::runtime_error &ex) {
+                    caught = std::string(ex.what()) == "pool test boom";
+                }
+                check(caught, "parallel_for did not propagate worker exception cleanly");
+            }
+
+            // 2. Lazy sRGB16 foliage gate matches float sRGB foliage gate
+            {
+                const uint32_t gw = 32, gh = 24;
+                std::vector<float> rgb(size_t(gw) * gh * 3);
+                std::vector<uint16_t> rgba16(size_t(gw) * gh * 4);
+                for (uint32_t y = 0; y < gh; ++y) {
+                    for (uint32_t x = 0; x < gw; ++x) {
+                        const float r = (x < gw / 2) ? 0.16f : 0.78f;
+                        const float g = (x < gw / 2) ? 0.62f : 0.56f;
+                        const float b = (x < gw / 2) ? 0.18f : 0.44f;
+                        const size_t i3 = (size_t(y) * gw + x) * 3;
+                        const size_t i4 = (size_t(y) * gw + x) * 4;
+                        rgb[i3 + 0] = r; rgb[i3 + 1] = g; rgb[i3 + 2] = b;
+                        rgba16[i4 + 0] = uint16_t(std::lround(r * 65535.f));
+                        rgba16[i4 + 1] = uint16_t(std::lround(g * 65535.f));
+                        rgba16[i4 + 2] = uint16_t(std::lround(b * 65535.f));
+                        rgba16[i4 + 3] = 65535;
+                    }
+                }
+                const auto g_float = mobile::build_foliage_gate(rgb.data(), gw, gh, false);
+                const auto g_u16 = mobile::build_foliage_gate_srgb16(rgba16.data(), gw, gh, gw);
+                check(g_float.active() && g_u16.active(), "Both foliage gates must detect green foliage");
+                check(g_float.data.size() == g_u16.data.size(), "Foliage gate buffer size mismatch");
+                for (size_t i = 0; i < g_float.data.size(); ++i) {
+                    check(std::abs(int(g_float.data[i]) - int(g_u16.data[i])) <= 1,
+                          "sRGB16 foliage gate drifted from float sRGB foliage gate");
+                }
+            }
+
+            // 4. FD export without SHA-256 matches hashed output byte-for-byte
+            {
+                const auto p_no_sha = directory / "nosha-check.jpg";
+                const auto p_with_sha = directory / "withsha-check.jpg";
+                const uint32_t sw = 96, sh = 64;
+                std::vector<uint16_t> img(size_t(sw) * sh * 4, 32768);
+                auto ed = spk::Json::object();
+                ed.set("export_quality", spk::Json(92.0));
+                uint64_t b1 = 0, b2 = 0;
+                std::string sha;
+                const std::string res_dir = argv[1];
+                int fd1 = ::open(p_no_sha.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+                mobile::write_image_strided_fd(img.data(), sw, sh, sw, fd1, "jpeg", res_dir, ed, nullptr, &b1);
+                ::close(fd1);
+                int fd2 = ::open(p_with_sha.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+                mobile::write_image_strided_fd(img.data(), sw, sh, sw, fd2, "jpeg", res_dir, ed, &sha, &b2);
+                ::close(fd2);
+                check(b1 == b2 && b1 > 0, "No-SHA FD export byte count mismatch");
+                check(read(p_no_sha) == read(p_with_sha), "No-SHA FD export bytes differed from SHA export");
+            }
+
+            // 5. NEON 8x8 DCT + 2x2 subsampling + countr_zero AC loop decode-back quality on odd and even sizes
+            for (uint32_t sw : {333u, 334u}) {
+                const uint32_t sh = sw - 106;
+                std::vector<uint16_t> img(size_t(sw) * sh * 4);
+                for (uint32_t y = 0; y < sh; ++y) {
+                    for (uint32_t x = 0; x < sw; ++x) {
+                        const size_t i = (size_t(y) * sw + x) * 4;
+                        const uint8_t r = uint8_t((x * 255u) / (sw - 1u));
+                        const uint8_t g = uint8_t((y * 255u) / (sh - 1u));
+                        const double wave = 0.5 + 0.45 * std::sin(double(x) * 0.09) * std::cos(double(y) * 0.07);
+                        const uint8_t b = uint8_t(std::lround(wave * 255.0));
+                        img[i + 0] = uint16_t(r) * 257u;
+                        img[i + 1] = uint16_t(g) * 257u;
+                        img[i + 2] = uint16_t(b) * 257u;
+                        img[i + 3] = 65535;
+                    }
+                }
+                const std::string res_dir = argv[1];
+                for (int q : {95, 90, 85}) {
+                    const auto jp = directory / ("neon_" + std::to_string(sw) + "_q" + std::to_string(q) + ".jpg");
+                    auto ed = spk::Json::object();
+                    ed.set("export_quality", spk::Json(double(q)));
+                    mobile::write_image_strided(img.data(), sw, sh, sw, jp.string(), "jpeg", res_dir, ed);
+                    const auto bytes = read(jp);
+                    int dw = 0, dh = 0, dc = 0;
+                    unsigned char *dec = stbi_load_from_memory(bytes.data(), int(bytes.size()), &dw, &dh, &dc, 3);
+                    check(dec != nullptr && uint32_t(dw) == sw && uint32_t(dh) == sh,
+                          "JPEG decode failed for Q" + std::to_string(q));
+                    double mse = 0.0;
+                    for (uint32_t y = 0; y < sh; ++y) {
+                        for (uint32_t x = 0; x < sw; ++x) {
+                            const size_t si = (size_t(y) * sw + x) * 4;
+                            const size_t di = (size_t(y) * sw + x) * 3;
+                            for (int k = 0; k < 3; ++k) {
+                                const double diff = double(img[si + k] / 257u) - double(dec[di + k]);
+                                mse += diff * diff;
+                            }
+                        }
+                    }
+                    stbi_image_free(dec);
+                    mse /= double(size_t(sw) * sh * 3);
+                    const double psnr = mse > 0.0 ? 10.0 * std::log10(255.0 * 255.0 / mse) : 99.0;
+                    const double min_psnr = (q == 95) ? 38.0 : (q == 90) ? 31.0 : 29.0;
+                    check(psnr >= min_psnr,
+                          "NEON JPEG Q" + std::to_string(q) + " PSNR too low: " + std::to_string(psnr));
+                }
+            }
+            std::cout << "Export perf regression: pool, sRGB16 foliage gate, no-SHA FD & NEON JPEG passed\n";
+        }
+
         check_hdr_edit(directory);
         check_synthetic_hdr();
         check_engine_hdr_params(argv[1]);

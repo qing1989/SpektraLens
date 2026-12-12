@@ -173,10 +173,31 @@ final class SpectralRenderer implements AutoCloseable {
     }
   }
 
+  // Worker-confined. Every gallery or preview open invalidates the retained full-size source.
+  private volatile String openedExportSessionKey;
+
+  boolean hasExportSession() {
+    return openedExportSessionKey != null;
+  }
+
+  boolean openExport(String path, boolean raw, String params, int edge, String key) {
+    if (key.equals(openedExportSessionKey) && isAlive()) return true;
+    closeImage();
+    if (raw) openRaw(path, params, edge);
+    else openFile(path, params, edge);
+    openedExportSessionKey = key;
+    return false;
+  }
+
+  void releaseExport() {
+    if (openedExportSessionKey != null) closeImage();
+  }
+
   void open(Bitmap bitmap, String params) {
     Bundle a = new Bundle();
     a.putParcelable("bitmap", bitmap);
     a.putString("params", params);
+    openedExportSessionKey = null;
     lastOpenState = new OpenState(RendererService.OPEN, a);
     request(RendererService.OPEN, a, 60000);
   }
@@ -194,6 +215,7 @@ final class SpectralRenderer implements AutoCloseable {
     a.putString("path", path);
     a.putString("params", params);
     if (targetLongEdge > 0) a.putInt("edge", targetLongEdge);
+    openedExportSessionKey = null;
     lastOpenState = new OpenState(RendererService.OPEN_FILE, a);
     request(RendererService.OPEN_FILE, a, 120000);
   }
@@ -203,6 +225,7 @@ final class SpectralRenderer implements AutoCloseable {
     a.putString("path", path);
     a.putString("params", params);
     a.putInt("edge", edge);
+    openedExportSessionKey = null;
     lastOpenState = new OpenState(RendererService.OPEN_RAW, a);
     request(RendererService.OPEN_RAW, a, 120000);
   }
@@ -299,6 +322,7 @@ final class SpectralRenderer implements AutoCloseable {
    * behaviour, so this call never ends the process and never fails the export.
    */
   void closeImage() {
+    openedExportSessionKey = null;
     try {
       RendererConnection c = connection;
       if (c != null) c.request(RendererService.CLOSE_IMAGE, new Bundle(), 15000, false);

@@ -105,14 +105,17 @@ public final class MainActivity extends Activity {
   private HomeTab activeHomeTab = HomeTab.HOME;
   private boolean homeNavSuppressedByTab;
   private final ExecutorService worker = Executors.newSingleThreadExecutor();
-  private final ExecutorService exportIo =
-      Executors.newFixedThreadPool(
-          2,
-          runnable -> {
-            Thread thread = new Thread(runnable, "export-io");
-            thread.setDaemon(true);
-            return thread;
-          });
+  private final Runnable releaseIdleExportSession = this::releaseExportSession;
+  private volatile int exportGeneration;
+
+  private void releaseExportSession() {
+    main.removeCallbacks(releaseIdleExportSession);
+    ++exportGeneration;
+    SpectralRenderer current = renderer;
+    if (current != null && current.hasExportSession() && !worker.isShutdown())
+      worker.execute(current::releaseExport);
+  }
+
   private final ExecutorService thumbnailIo = Executors.newSingleThreadExecutor();
   private final ExecutorService bootStateIo = Executors.newSingleThreadExecutor();
   private final ExecutorService libraryWriter = Executors.newSingleThreadExecutor();
@@ -208,6 +211,10 @@ public final class MainActivity extends Activity {
     FrameStyle.SLIDE,
     FrameStyle.MEDIUM_120,
     FrameStyle.SHEET,
+    FrameStyle.MEDIUM_645,
+    FrameStyle.FULL_135,
+    FrameStyle.SUPER_8,
+    FrameStyle.SHEET_NOTCH,
     FrameStyle.FILM_CARD_WHITE,
     FrameStyle.FILM_CARD_BLACK
   };
@@ -560,6 +567,7 @@ public final class MainActivity extends Activity {
     defaults();
     committed = settings.toString();
     loadLibrary();
+    thumbnailIo.execute(this::sweepHalfFrameFiles);
     buildUI();
     AppStyle.applyWindowTheme(this);
     updates.setAvailabilityListener(this::refreshUpdateNotice);
@@ -986,6 +994,8 @@ public final class MainActivity extends Activity {
             ? "反转片"
             : stock.id.contains("vision3")
                     || stock.id.contains("verita")
+                    || stock.id.contains("eterna")
+                    || stock.id.contains("reala_500d")
                     || FilmStockPolicy.cinestill800t(stock.id)
                 ? "电影胶片"
                 : "彩色负片";
@@ -1596,7 +1606,7 @@ public final class MainActivity extends Activity {
             default -> "影调".equals(gradeLightSub) ? 300 : 262;
           };
     } else if (selectedTab == 4) {
-      int h = 250;
+      int h = halfFrame() ? 324 : 300;
       if (dateFineOpen) h += 84;
       if (borderAdjustOpen) {
         FrameStyle st =
@@ -2216,6 +2226,7 @@ public final class MainActivity extends Activity {
   }
 
   private void showHome(boolean keepEdits) {
+    releaseExportSession();
     ++homeExportGeneration;
     ++frameLoadTicket;
     editorSourceLoading = false;
@@ -2802,6 +2813,14 @@ public final class MainActivity extends Activity {
   private void togglePanelFromPreview() {
     if (exporting || activeImport != null
         || editorScreen == null || editorScreen.getVisibility() != View.VISIBLE) return;
+    if (selectedTab == 4 && halfFrame() && !choosingHalfFrame
+        && photo.tappedHalfFrameSlot(settings.optBoolean("half_frame_swap"))) {
+      File second = halfFrameFile(settings);
+      if (second == null || !second.isFile()) {
+        chooseHalfFrame();
+        return;
+      }
+    }
     finishPendingSliderTaps();
     togglePanelVisibility();
   }
@@ -2994,6 +3013,8 @@ public final class MainActivity extends Activity {
       filmCategory = "全部";
       pendingFilmScrollX = 0;
       frameStyleScrollX = 0;
+      ++halfFrameTicket;
+      choosingHalfFrame = false;
     }
     controls.removeIf(v -> descendant(v, panel));
     clearFavoriteMenu();
@@ -3108,7 +3129,9 @@ public final class MainActivity extends Activity {
       categoryScroll.setTag("editor.film.categories");
       AppStyle.hideScrollBars(categoryScroll);
       categoryScroll.setClipToPadding(false);
-      String[] categories = SeasonalFilmPack.categories();
+      List<String> tabs = new ArrayList<>(Arrays.asList(SeasonalFilmPack.categories()));
+      tabs.add(2, "预设");
+      String[] categories = tabs.toArray(new String[0]);
       filmCategory = SeasonalFilmPack.sanitizeCategory(filmCategory);
       int selectedCatIndex = 0;
       for (int i = 0; i < categories.length; i++) {
@@ -3241,7 +3264,14 @@ public final class MainActivity extends Activity {
         }
         hydrateFilmSamplesFromDisk(hydrate, 8);
       }
-      if (filmCategory.equals("收藏") && visibleStocks.isEmpty()) {
+      if ("预设".equals(filmCategory)) {
+        pendingFilmScrollX = -1;
+        filmScrollRef = null;
+        filmGridRef = null;
+        thumbViewsRef = new ArrayList<>();
+        thumbStocksRef = new ArrayList<>();
+        buildPresetGallery(thumbSize, cardHeight);
+      } else if (filmCategory.equals("收藏") && visibleStocks.isEmpty()) {
         TextView empty = text("长按胶片可收藏", AppStyle.TYPE_BODY, MUTED);
         empty.setGravity(Gravity.CENTER);
         empty.setTag("film.favorite.empty");
@@ -3309,7 +3339,7 @@ public final class MainActivity extends Activity {
             filmFrames.put(stock.id, frame);
 
             TextView name =
-                text(shortName(stock.name), AppStyle.TYPE_MICRO, selected ? GOLD : MUTED);
+                text(filmCardLabel(stock), AppStyle.TYPE_MICRO, selected ? GOLD : MUTED);
             AppStyle.setTypeface(
                 name, selected ? AppStyle.FONT_SEMIBOLD : AppStyle.FONT_REGULAR);
             name.setSingleLine(true);
@@ -3419,7 +3449,7 @@ public final class MainActivity extends Activity {
           filmFrames.put(stock.id, frame);
 
           TextView name =
-              text(shortName(stock.name), AppStyle.TYPE_MICRO, selected ? GOLD : MUTED);
+              text(filmCardLabel(stock), AppStyle.TYPE_MICRO, selected ? GOLD : MUTED);
           AppStyle.setTypeface(
               name, selected ? AppStyle.FONT_SEMIBOLD : AppStyle.FONT_REGULAR);
           name.setSingleLine(true);
@@ -4645,6 +4675,333 @@ public final class MainActivity extends Activity {
         });
   }
 
+  private final List<PresetStore.Preset> userPresets = new ArrayList<>();
+  private boolean presetsLoaded;
+
+  private File presetsFile() {
+    return new File(getFilesDir(), "user_presets.json");
+  }
+
+  private void buildPresetGallery(int size, int height) {
+    if (!presetsLoaded) {
+      userPresets.addAll(PresetStore.load(presetsFile()));
+      presetsLoaded = true;
+    }
+    HorizontalScrollView scroll = new HorizontalScrollView(this);
+    AppStyle.hideScrollBars(scroll);
+    LinearLayout row = horizontal();
+    scroll.addView(row);
+    for (int i = -1; i < userPresets.size(); ++i) {
+      PresetStore.Preset preset = i < 0 ? null : userPresets.get(i);
+      String name = preset == null ? "存为预设" : preset.name;
+      LinearLayout card = vertical();
+      TextView tile = text(preset == null ? "＋" : stockLabelForPreset(preset), preset == null ? 24 : 11, GOLD);
+      tile.setGravity(Gravity.CENTER);
+      tile.setBackground(AppStyle.shape(this, AppStyle.CONTROL, 10, true));
+      tile.setMaxLines(3);
+      tile.setEllipsize(android.text.TextUtils.TruncateAt.END);
+      add(card, tile, size, size);
+      TextView caption = text(name, AppStyle.TYPE_MICRO, INK);
+      caption.setGravity(Gravity.CENTER);
+      caption.setSingleLine();
+      caption.setEllipsize(android.text.TextUtils.TruncateAt.END);
+      add(card, caption, size, height - size);
+      card.setContentDescription(name);
+      AppMotion.attachCardPress(card, .965f);
+      card.setOnClickListener(v -> {
+        if (preset == null) {
+          editPresetName(null);
+        } else {
+          PresetStore.applyTo(preset, settings);
+          defaults();
+          updateStockLabels();
+          filmCategory = "预设";
+          scheduleRender();
+          buildPanel();
+          showNotice("已应用「" + name + "」");
+        }
+      });
+      if (preset != null) card.setOnLongClickListener(v -> {
+        Haptics.longPress(v);
+        new Haptics.DialogBuilder(this).setTitle(name)
+            .setItems(new String[] {"重命名", "删除预设"}, (dialog, index) -> {
+              if (index == 0) editPresetName(preset);
+              else new Haptics.DialogBuilder(this).setTitle("删除「" + name + "」？")
+                  .setPositiveButton("删除", (d, n) -> updatePresets(preset, null))
+                  .setNegativeButton("取消", null).show();
+            }).show();
+        return true;
+      });
+      controls.add(card);
+      LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(size), dp(height));
+      lp.rightMargin = dp(8);
+      row.addView(card, lp);
+    }
+    add(editor, scroll, -1, height);
+    scroll.setOnScrollChangeListener((v,x,y,ox,oy) -> categoryScrollX.put("预设", x));
+    scroll.post(() -> scroll.scrollTo(categoryScrollX.getOrDefault("预设", 0), 0));
+  }
+
+  private String stockLabelForPreset(PresetStore.Preset preset) {
+    Stock stock = findFilmStock(preset.filmStockId());
+    return stock == null ? "原图" : shortName(stock.name);
+  }
+
+  private void editPresetName(PresetStore.Preset old) {
+    LinearLayout form = vertical();
+    form.setPadding(dp(22), dp(6), dp(22), 0);
+    EditText input = new EditText(this);
+    input.setHint("预设名称");
+    input.setTextColor(INK);
+    input.setHintTextColor(MUTED);
+    input.setSingleLine();
+    input.setFilters(new android.text.InputFilter[] {new android.text.InputFilter.LengthFilter(28)});
+    if (old != null) input.setText(old.name);
+    add(form, input, -1, 48);
+    Switch border = new Switch(this);
+    if (old == null) {
+      border.setText("包含边框与日期样式");
+      border.setTextColor(INK);
+      AppStyle.styleSwitch(border);
+      add(form, border, -1, 48);
+    }
+    AlertDialog dialog = new Haptics.DialogBuilder(this)
+        .setTitle(old == null ? "存为预设" : "重命名预设").setView(form)
+        .setPositiveButton("保存", null).setNegativeButton("取消", null).show();
+    dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+      String name = input.getText().toString().trim();
+      if (name.isEmpty()) {
+        input.setError("请输入预设名称");
+        return;
+      }
+      PresetStore.Preset next = old == null
+          ? PresetStore.captureFrom(settings, name, border.isChecked(), System.currentTimeMillis())
+          : new PresetStore.Preset(old.id, PresetStore.sanitizeName(name), old.createdAt,
+              old.includeBorder, old.params);
+      if (updatePresets(old, next)) dialog.dismiss();
+      else input.setError("保存失败，请重试");
+    });
+  }
+
+  private boolean updatePresets(PresetStore.Preset old, PresetStore.Preset next) {
+    List<PresetStore.Preset> changed = new ArrayList<>(userPresets);
+    if (old == null) changed.add(0, next);
+    else if (next == null) changed.remove(old);
+    else changed.set(changed.indexOf(old), next);
+    if (!PresetStore.save(presetsFile(), changed)) {
+      showNotice("未能保存预设");
+      return false;
+    }
+    if (old == null) categoryScrollX.put("预设", 0);
+    userPresets.clear();
+    userPresets.addAll(changed);
+    buildPanel();
+    return true;
+  }
+
+  private static final int REQUEST_HALF_FRAME = 43;
+  private int halfFrameTicket, halfFrameLoad;
+  private boolean choosingHalfFrame;
+
+  private boolean halfFrame() {
+    return "half_frame".equals(settings.optString("composite_mode"));
+  }
+
+  private File halfFrameFile(JSONObject recipe) {
+    String id = recipe.optString("half_frame_photo");
+    if (!id.matches("[0-9a-f-]{36}")) return null;
+    return new File(new File(getFilesDir(), "half_frames"), id + ".jpg");
+  }
+
+  // Keep files referenced by saved edits, the undo-safe library backup and the clipboard.
+  // Only sweep on startup, before the new editor session starts producing temporary recipes.
+  private void sweepHalfFrameFiles() {
+    File root = getFilesDir();
+    File[] images = new File(root, "half_frames").listFiles((dir, name) -> name.endsWith(".jpg"));
+    if (images == null || images.length == 0) return;
+    long cutoff = System.currentTimeMillis() - 86_400_000L;
+    Set<String> used = new HashSet<>();
+    java.util.regex.Pattern id = java.util.regex.Pattern.compile("[0-9a-f-]{36}");
+    try {
+      for (File index : new File[] {LibraryRepository.primaryFile(root), LibraryRepository.backupFile(root)}) {
+        if (!index.exists()) continue;
+        try (BufferedReader in = new BufferedReader(new InputStreamReader(
+            new FileInputStream(index), StandardCharsets.UTF_8))) {
+          String line;
+          while ((line = in.readLine()) != null) {
+            java.util.regex.Matcher match = id.matcher(line);
+            while (match.find()) used.add(match.group() + ".jpg");
+          }
+        }
+      }
+    } catch (IOException unreadable) {
+      return;
+    }
+    String current = prefs.getString("settings", "") + prefs.getString("edit_clipboard", "");
+    for (File file : images) {
+      String name = file.getName();
+      if (name.length() == 40 && file.lastModified() < cutoff && !used.contains(name)
+          && !current.contains(name.substring(0, 36))) deleteTempFile(file);
+    }
+  }
+
+  private void buildHalfFrame() {
+    LinearLayout row = horizontal();
+    row.setGravity(Gravity.CENTER_VERTICAL);
+    TextView title = text("半格拼图", AppStyle.TYPE_LABEL, INK);
+    AppStyle.setTypeface(title, AppStyle.FONT_BOLD);
+    row.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
+    Switch toggle = new Switch(this);
+    AppStyle.styleSwitch(toggle);
+    toggle.setContentDescription("半格拼图");
+    toggle.setChecked(halfFrame());
+    toggle.setOnCheckedChangeListener((v, on) -> {
+      ++halfFrameTicket;
+      choosingHalfFrame = false;
+      set("composite_mode", on ? "half_frame" : "single");
+      scheduleRender();
+      buildPanel(true);
+    });
+    controls.add(toggle);
+    row.addView(toggle, new LinearLayout.LayoutParams(-2, dp(44)));
+    add(editor, row, -1, 44);
+    if (!halfFrame()) return;
+
+    boolean swap = settings.optBoolean("half_frame_swap");
+    File file = halfFrameFile(settings);
+    boolean ready = file != null && file.isFile();
+    String divider = settings.optString("half_frame_divider", "black");
+    String[] labels = {
+        choosingHalfFrame ? "读取中…" : (ready ? "换" : "选") + (swap ? "左图" : "右图"),
+        "左右互换", "none".equals(divider) ? "无中缝" : "white".equals(divider) ? "白中缝" : "黑中缝"};
+    LinearLayout actions = horizontal();
+    for (int i = 0; i < labels.length; ++i) {
+      TextView action = button(labels[i], i == 0 ? GOLD : INK, AppStyle.CONTROL);
+      action.setTextSize(AppStyle.TYPE_LABEL);
+      action.setPadding(0, 0, 0, 0);
+      LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(44), 1);
+      if (i > 0) lp.leftMargin = dp(6);
+      actions.addView(action, lp);
+      final int index = i;
+      action.setOnClickListener(v -> {
+        if (index == 0) {
+          if (!choosingHalfFrame) chooseHalfFrame();
+          return;
+        }
+        if (index == 1) set("half_frame_swap", !swap);
+        else set("half_frame_divider", "black".equals(divider) ? "white" :
+            "white".equals(divider) ? "none" : "black");
+        scheduleRender();
+        buildPanel(true);
+      });
+    }
+    add(editor, actions, -1, 44);
+    gap(editor, 10);
+    slider(editor, "half_frame_ev_a", "左格曝光", -2, 2, .1, " EV");
+    slider(editor, "half_frame_ev_b", "右格曝光", -2, 2, .1, " EV");
+  }
+
+  private void chooseHalfFrame() {
+    halfFrameLoad = frameLoadTicket;
+    if (library.isEmpty()) {
+      pickHalfFrameAlbum();
+      return;
+    }
+    ArrayList<EditorPhotoStrip.Photo> photos = new ArrayList<>();
+    for (Frame frame : library) {
+      photos.add(new EditorPhotoStrip.Photo(frame.id, PhotoLabels.title(frame.name),
+          new File(new File(getFilesDir(), "thumbnails"), frame.id + ".jpg"), new File(frame.path)));
+    }
+    LinearLayout body = vertical();
+    AlertDialog dialog = new Haptics.DialogBuilder(this).setTitle("选择照片").setView(body)
+        .setNegativeButton("取消", null)
+        .setPositiveButton("从相册选择", (d, which) -> pickHalfFrameAlbum()).create();
+    EditorPhotoStrip strip = new EditorPhotoStrip(this, id -> {
+      Frame frame = findFrame(id);
+      dialog.dismiss();
+      if (frame != null) loadHalfFrame(new File(frame.path), null);
+    });
+    add(body, strip, -1, 72);
+    dialog.setOnDismissListener(d -> strip.close());
+    dialog.show();
+    strip.setPhotos(photos, "", false);
+  }
+
+  private void pickHalfFrameAlbum() {
+    gallerySheet = new GallerySheet(this, 1, new GallerySheet.Listener() {
+      public void importPhotos(List<GalleryPhotos.Photo> photos) {
+        if (!photos.isEmpty()) loadHalfFrame(null, photos.get(0).uri);
+      }
+      public void permission() { requestGalleryPermission(); }
+      public void files() {
+        try {
+          startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
+              .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), REQUEST_HALF_FRAME);
+        } catch (ActivityNotFoundException missing) {
+          showNotice("没有可用的文件选择器");
+        }
+      }
+    });
+    gallerySheet.show();
+    if (GalleryPhotos.access(this) == GalleryPhotos.Access.NONE
+        && !prefs.getBoolean("gallery_permission_requested", false)) requestGalleryPermission();
+  }
+
+  private void loadHalfFrame(File source, Uri uri) {
+    if (halfFrameLoad != frameLoadTicket || !halfFrame() || destroyed) return;
+    int ticket = ++halfFrameTicket;
+    int load = frameLoadTicket;
+    choosingHalfFrame = true;
+    buildPanel(true);
+    worker.execute(() -> {
+      String id = UUID.randomUUID().toString();
+      File dir = new File(getFilesDir(), "half_frames");
+      File output = new File(dir, id + ".jpg");
+      File temp = null;
+      Bitmap bitmap = null;
+      boolean saved = false;
+      try {
+        File input = source;
+        if (uri != null) {
+          input = temp = File.createTempFile("half-", ".img", getCacheDir());
+          try (InputStream in = getContentResolver().openInputStream(uri);
+              OutputStream out = new FileOutputStream(temp)) {
+            if (in == null) throw new IOException("无法读取照片");
+            copy(in, out);
+          }
+        }
+        // readPhoto uses ImageDecoder's EXIF transform or RasterDecoder's TAG_ORIENTATION fallback.
+        bitmap = readPhoto(input, 2048).bitmap;
+        if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("无法保存照片");
+        try (OutputStream out = new BufferedOutputStream(new FileOutputStream(output))) {
+          if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 95, out)) throw new IOException("编码失败");
+        }
+        saved = true;
+      } catch (IOException | RuntimeException | OutOfMemoryError ex) {
+        android.util.Log.w("SpektraLensAndroid", "Half-frame decode failed", ex);
+      } finally {
+        deleteTempFile(temp);
+        Bitmaps.release(bitmap);
+      }
+      boolean success = saved;
+      main.post(() -> {
+        if (ticket == halfFrameTicket) choosingHalfFrame = false;
+        if (destroyed || ticket != halfFrameTicket || load != frameLoadTicket || !halfFrame()) {
+          deleteTempFile(output);
+          return;
+        }
+        if (success) {
+          set("half_frame_photo", id);
+          scheduleRender();
+        } else {
+          deleteTempFile(output);
+          showNotice("无法读取这张照片，请重新选择");
+        }
+        if (selectedTab == 4) buildPanel(true);
+      });
+    });
+  }
+
   private void buildFramePanel() {
     FrameStyle style = FrameStyle.fromId(settings.optString("edge_style"));
     boolean wideRail = wideEditor() && !panelCollapsed;
@@ -4786,6 +5143,8 @@ public final class MainActivity extends Activity {
     rule(editor);
     gap(editor, wideRail ? 14 : 10);
 
+    buildHalfFrame();
+    gap(editor, 6);
     // 下区：边框样式与实时当前照片画廊。
     LinearLayout header = horizontal();
     header.setTag("editor.frame.card");
@@ -6337,23 +6696,6 @@ public final class MainActivity extends Activity {
     }
   }
 
-  private static String copyAndHash(InputStream in, OutputStream out, ByteProgress progress)
-      throws Exception {
-    java.security.MessageDigest digest = java.security.MessageDigest.getInstance("SHA-256");
-    byte[] bytes = new byte[262144];
-    int n;
-    long copied = 0;
-    while ((n = in.read(bytes)) != -1) {
-      out.write(bytes, 0, n);
-      digest.update(bytes, 0, n);
-      copied += n;
-      if (progress != null) progress.onBytes(copied);
-    }
-    StringBuilder hex = new StringBuilder();
-    for (byte b : digest.digest()) hex.append(String.format(Locale.US, "%02x", b & 255));
-    return hex.toString();
-  }
-
   private String readAsset(String path) throws IOException {
     try (InputStream s = getAssets().open(path);
         ByteArrayOutputStream out = new ByteArrayOutputStream()) {
@@ -6407,6 +6749,25 @@ public final class MainActivity extends Activity {
       if (fallback != null) return category(fallback);
     }
     return category(find(films, id));
+  }
+
+  // The 68dp gallery needs distinct model numbers. Accessibility and borders keep the full model.
+  private String filmCardLabel(Stock stock) {
+    switch (stock.id) {
+      case "kodak_portra_160nc": return "160NC";
+      case "kodak_portra_400vc": return "400VC";
+      case "kodak_pro_image_100": return "Pro 100";
+      case "fujifilm_400": return "Fuji 400";
+      case "fujifilm_eterna_250d": return "250D";
+      case "fujifilm_eterna_vivid_160": return "Vivid 160";
+      case "fujifilm_reala_500d": return "R 500D";
+      case "fujifilm_astia_100f": return "100F";
+      case "fujifilm_provia_400f": return "400F";
+      case "kodak_double_x_5222": return "Double-X";
+      case "kodak_tmax_p3200": return "P3200";
+      case "ilford_ortho_plus_80": return "Ortho 80";
+      default: return shortName(stock.name);
+    }
   }
 
   private String shortName(String name) {
@@ -6662,6 +7023,10 @@ public final class MainActivity extends Activity {
   private String editParams(JSONObject recipe, JSONObject metadata, boolean preserveFrameAlpha) {
     try {
       JSONObject j = new JSONObject(recipe.toString());
+      j.remove("composite_second_path");
+      File second = halfFrameFile(recipe);
+      if ("half_frame".equals(recipe.optString("composite_mode")) && second != null && second.isFile())
+        j.put("composite_second_path", second.getAbsolutePath());
       j.remove("edge_preserve_alpha");
       if (preserveFrameAlpha) j.put("edge_preserve_alpha", true);
       String userFilmId = resolvedFilmStock(recipe);
@@ -7366,7 +7731,8 @@ public final class MainActivity extends Activity {
     boolean flipH = edits.optBoolean("geo_flip_h", false);
     boolean flipV = edits.optBoolean("geo_flip_v", false);
     String edgeStyle = edits.optString("edge_style", "none");
-    return Math.abs(gx) > 1e-6
+    return "half_frame".equals(edits.optString("composite_mode"))
+        || Math.abs(gx) > 1e-6
         || Math.abs(gy) > 1e-6
         || Math.abs(gw - 1.0) > 1e-6
         || Math.abs(gh - 1.0) > 1e-6
@@ -7407,6 +7773,7 @@ public final class MainActivity extends Activity {
   }
 
   private void scheduleRender(Runnable onRendered, long delayMs) {
+    releaseExportSession();
     if (activeImport != null || editorSourceLoading) return;
     String now = settings.toString();
     if (committed != null && !committed.equals(now)) {
@@ -7472,6 +7839,8 @@ public final class MainActivity extends Activity {
                   comparison.remove("silver_highlight_edr");
                   comparison.remove("seasonal_overlay");
                   comparison.remove("seasonal_thumb_mode");
+                  comparison.remove("half_frame_ev_a");
+                  comparison.remove("half_frame_ev_b");
                   comparison.put("grade_enabled", false);
                   comparison.put("date_enabled", false);
                   comparison.remove(LIGHT_LEAK_AMOUNT);
@@ -8666,6 +9035,11 @@ public final class MainActivity extends Activity {
   @Override
   protected void onActivityResult(int request, int result, Intent data) {
     super.onActivityResult(request, result, data);
+    if (request == REQUEST_HALF_FRAME) {
+      if (result == RESULT_OK && data != null && data.getData() != null)
+        loadHalfFrame(null, data.getData());
+      return;
+    }
     if (request != REQUEST_IMPORT_FILES) return;
     String settings = filePickerSettings;
     filePickerSettings = null;
@@ -10531,6 +10905,7 @@ public final class MainActivity extends Activity {
   }
 
   private void openFrame(Frame frame, String initialSettings, boolean preserveView) {
+    releaseExportSession();
     if (exporting || !ready) return;
     ++homeExportGeneration;
     long openedAt = SystemClock.elapsedRealtime();
@@ -10847,6 +11222,13 @@ public final class MainActivity extends Activity {
   private void exportOptions() {
     if (!ready || developed == null || exporting) return;
     if (exportSheet != null && exportSheet.isShowing()) return;
+    File second = halfFrameFile(settings);
+    if (halfFrame() && (second == null || !second.isFile())) {
+      if (choosingHalfFrame) showNotice("正在读取照片");
+      else if (editorScreen.getVisibility() == View.VISIBLE) chooseHalfFrame();
+      else showNotice("请先打开照片，补全半格拼图");
+      return;
+    }
     int outputWidth = 0, outputHeight = 0;
     String dimensions = "读取尺寸后显示";
     try {
@@ -10916,28 +11298,6 @@ public final class MainActivity extends Activity {
     syncLightLeakShuffle();
   }
 
-  private static String awaitHash(Future<String> hash) throws Exception {
-    try {
-      return hash.get();
-    } catch (ExecutionException error) {
-      Throwable cause = error.getCause();
-      if (cause instanceof Exception) throw (Exception) cause;
-      throw error;
-    }
-  }
-
-  private String sha256(File file) throws Exception {
-    java.security.MessageDigest digest = java.security.MessageDigest.getInstance("SHA-256");
-    try (InputStream in = new FileInputStream(file)) {
-      byte[] b = new byte[262144];
-      int n;
-      while ((n = in.read(b)) != -1) digest.update(b, 0, n);
-    }
-    StringBuilder hex = new StringBuilder();
-    for (byte b : digest.digest()) hex.append(String.format(Locale.US, "%02x", b & 255));
-    return hex.toString();
-  }
-
   private static long exportCreepMillis(int width, int height) {
     double megapixels = (double) width * height / 1_000_000.0;
     return (long) Math.max(3000, Math.min(24000, 3000 + megapixels * 200));
@@ -10961,6 +11321,11 @@ public final class MainActivity extends Activity {
 
   private boolean export(ExportOptions options) {
     if (exporting || sourceFile == null) return false;
+    File second = halfFrameFile(settings);
+    if (halfFrame() && (choosingHalfFrame || second == null || !second.isFile())) {
+      showNotice("请先在边框页选好半格照片");
+      return false;
+    }
     if (options.isHdrHeic()) {
       showNotice("Apple 兼容 HEIC 正在接入，暂不可用", true);
       return false;
@@ -10986,8 +11351,8 @@ public final class MainActivity extends Activity {
         name = filename,
         exportedSettings = settings.toString();
     File original = sourceFile;
-    // Source hashing is independent of rendering; overlap it with the spectral pass instead of
-    // reading the whole original again after the export finishes.
+    main.removeCallbacks(releaseIdleExportSession);
+    final int generation = ++exportGeneration;
     boolean raw = sourceRaw;
     int width = fullWidth, height = fullHeight;
     final int requestedEdge = options.maxLongEdge;
@@ -11014,7 +11379,7 @@ public final class MainActivity extends Activity {
         () -> {
           Uri uri = null;
           File cache = null, hdrSdr = null, hdrGain = null, hdrExif = null, hdrUltra = null;
-          Future<String> sourceHash = null, outputHash = null;
+          boolean completed = false;
           final SpectralRenderer activeRenderer = renderer;
           if (activeRenderer == null) {
             ui(
@@ -11060,15 +11425,12 @@ public final class MainActivity extends Activity {
               ui(() -> sheet.setOutputSize(
                   "较小尺寸 · " + plannedWidth + " × " + plannedHeight, plannedWidth, plannedHeight));
             }
-            activeRenderer.closeImage();
             openedSource = null;
             thumbSource = null;
-            if (raw) activeRenderer.openRaw(original.getAbsolutePath(), openParams(p), requestedEdge);
-            else {
-              activeRenderer.openFile(original.getAbsolutePath(), openParams(p), requestedEdge);
-            }
-            // Decode is done; hash the source while the spectral full render runs.
-            sourceHash = exportIo.submit(() -> sha256(original));
+            String key = original.getAbsolutePath() + "|" + original.length() + "|"
+                + original.lastModified() + "|" + raw + "|" + requestedEdge + "|" + p;
+            trace.put("session_reused", activeRenderer.openExport(
+                original.getAbsolutePath(), raw, openParams(p), requestedEdge, key));
             ui(
                 () -> {
                   if (sheet != null) sheet.setProgress(0.18f, 500);
@@ -11110,7 +11472,6 @@ public final class MainActivity extends Activity {
             JSONObject dimensions = null;
             boolean directMediaStore = false;
             boolean hdrGainmapPresent = true;
-            String outputSha256 = null;
             long outputBytes = 0;
 
             if (mode != 3 && !hdr) {
@@ -11128,8 +11489,7 @@ public final class MainActivity extends Activity {
                   dimensions =
                       new JSONObject(activeRenderer.exportImageFd(p, edits, pfd, format));
                   directMediaStore = true;
-                  String inlineHash = dimensions.optString("output_sha256", "");
-                  if (!inlineHash.isEmpty()) outputSha256 = inlineHash;
+
                   outputBytes = dimensions.optLong("output_bytes", 0L);
                 }
               } catch (FileNotFoundException | SecurityException | IllegalArgumentException fdErr) {
@@ -11235,14 +11595,12 @@ public final class MainActivity extends Activity {
                 uri = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, v);
                 if (uri == null) throw new IOException("无法创建相册条目");
                 try {
-                  java.security.MessageDigest sha =
-                      java.security.MessageDigest.getInstance("SHA-256");
                   long[] written = {0};
                   try (OutputStream rawOut = getContentResolver().openOutputStream(uri)) {
                     if (rawOut == null) throw new IOException("无法写入相册");
                     try (OutputStream out =
                         new BufferedOutputStream(
-                            new FilterOutputStream(new java.security.DigestOutputStream(rawOut, sha)) {
+                            new FilterOutputStream(rawOut) {
                               @Override
                               public void write(byte[] b, int off, int len) throws IOException {
                                 out.write(b, off, len);
@@ -11272,7 +11630,6 @@ public final class MainActivity extends Activity {
                     }
                   }
                   outputBytes = written[0];
-                  outputSha256 = toHex(sha.digest());
                 } catch (OutOfMemoryError oom) {
                   try {
                     getContentResolver().delete(uri, null, null);
@@ -11297,11 +11654,6 @@ public final class MainActivity extends Activity {
                 throw new IOException("导出没有生成有效文件");
               }
               outputBytes = cache.length();
-            }
-
-            if (mode == 3) {
-              final File exported = cache;
-              outputHash = exportIo.submit(() -> sha256(exported));
             }
 
             trace.put("backend_after", backendAfter);
@@ -11338,8 +11690,7 @@ public final class MainActivity extends Activity {
                   if (out == null) throw new IOException("无法写入相册");
                   long total = Math.max(1, cache.length());
                   long[] last = {0};
-                  outputSha256 =
-                      copyAndHash(
+                  copy(
                           in,
                           out,
                           copied -> {
@@ -11386,8 +11737,6 @@ public final class MainActivity extends Activity {
             String pkgVer = getPackageVersion();
             recipe.put("app_version", pkgVer.isEmpty() ? "0.6.0" : pkgVer);
             recipe.put("source_name", name);
-            recipe.put(
-                "source_sha256", sourceHash == null ? sha256(original) : awaitHash(sourceHash));
             recipe.put("source_width", width);
             recipe.put("source_height", height);
             recipe.put("source_raw", raw);
@@ -11398,7 +11747,9 @@ public final class MainActivity extends Activity {
                     : "Android ImageDecoder to sRGB");
             recipe.put("params", new JSONObject(p));
             recipe.put("product_defaults", true);
-            recipe.put("edits", new JSONObject(edits));
+            JSONObject recordedEdits = new JSONObject(edits);
+            recordedEdits.remove("composite_second_path");
+            recipe.put("edits", recordedEdits);
             recipe.put("width", dimensions.getInt("width"));
             recipe.put("height", dimensions.getInt("height"));
             recipe.put("color_space", "sRGB");
@@ -11414,13 +11765,6 @@ public final class MainActivity extends Activity {
             recipe.put("native_timings", dimensions.optJSONObject("timings"));
             recipe.put("renderer_capabilities", new JSONObject(rendererCapabilities));
             recipe.put("export", base + ext);
-            recipe.put(
-                "output_sha256",
-                outputSha256 != null
-                    ? outputSha256
-                    : (outputHash != null
-                        ? awaitHash(outputHash)
-                        : (cache != null ? sha256(cache) : "")));
             recipe.put("presentation_model", "scan-side borders and date");
             try {
               File records = new File(getFilesDir(), "exports");
@@ -11442,8 +11786,9 @@ public final class MainActivity extends Activity {
             } catch (Exception recordError) {
               android.util.Log.w("SpektraLensAndroid", "Save export record failed", recordError);
             }
+            completed = true;
             trace.finish(null);
-            android.util.Log.i("SpektraLensAndroid", "Export complete: " + recipe);
+            android.util.Log.i("SpektraLensAndroid", "Export complete: " + format);
             String label = dimensions.getInt("width") + " × " + dimensions.getInt("height");
             File sharedFile = cache;
             String fileSize = android.text.format.Formatter.formatShortFileSize(this, outputBytes);
@@ -11543,11 +11888,13 @@ public final class MainActivity extends Activity {
             deleteTempFile(hdrSdr);
             deleteTempFile(hdrGain);
             deleteTempFile(hdrExif);
-            try {
-              SpectralRenderer cleanupRenderer = renderer;
-              if (cleanupRenderer != null) cleanupRenderer.closeImage();
-            } catch (RuntimeException ex) {
-              android.util.Log.w("SpektraLensAndroid", "Renderer already closed", ex);
+            if (!completed || hdr || generation != exportGeneration || destroyed) {
+              activeRenderer.closeImage();
+            } else {
+              main.post(() -> {
+                if (generation == exportGeneration && !destroyed)
+                  main.postDelayed(releaseIdleExportSession, 20_000L);
+              });
             }
             openedSource = null;
             thumbSource = null;
@@ -11568,12 +11915,6 @@ public final class MainActivity extends Activity {
             ExportOptions.safeLongEdge(renderWidth, renderHeight, mi.availMem, need));
     ex.initCause(oom);
     return ex;
-  }
-
-  private static String toHex(byte[] bytes) {
-    StringBuilder sb = new StringBuilder(bytes.length * 2);
-    for (byte b : bytes) sb.append(String.format(Locale.US, "%02x", b & 255));
-    return sb.toString();
   }
 
   private static void pruneExportRecords(File recordsDir, int keepNewest) {
@@ -11898,6 +12239,7 @@ public final class MainActivity extends Activity {
 
   @Override
   protected void onPause() {
+    releaseExportSession();
     if (photo != null) photo.cancelPendingSingleTap();
     finishPendingSliderTaps();
     updateEditorLayout();
@@ -11909,8 +12251,15 @@ public final class MainActivity extends Activity {
   }
 
   @Override
+  public void onLowMemory() {
+    super.onLowMemory();
+    releaseExportSession();
+  }
+
+  @Override
   public void onTrimMemory(int level) {
     super.onTrimMemory(level);
+    releaseExportSession();
     clearImportedEditorPreview();
     if (level >= TRIM_MEMORY_RUNNING_LOW) {
       ++thumbGeneration;
@@ -12005,7 +12354,7 @@ public final class MainActivity extends Activity {
     engine = 0;
     worker.shutdown();
     thumbnailIo.shutdown();
-    exportIo.shutdownNow();
+    main.removeCallbacks(releaseIdleExportSession);
     bootStateIo.shutdownNow();
     libraryWriter.shutdown();
     super.onDestroy();

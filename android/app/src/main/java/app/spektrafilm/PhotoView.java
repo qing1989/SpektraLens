@@ -173,6 +173,11 @@ public final class PhotoView extends View {
     tapHandler.removeCallbacks(confirmSingleTap);
   }
 
+  boolean tappedHalfFrameSlot(boolean left) {
+    return !compare && visibleFrame.contains(firstTapX, firstTapY)
+        && (firstTapX < frame.centerX()) == left;
+  }
+
   /** Suppresses a tap whose single-tap confirmation has not fired yet. */
   public void cancelPendingSingleTap() {
     cancelPendingSingleTapInternal();

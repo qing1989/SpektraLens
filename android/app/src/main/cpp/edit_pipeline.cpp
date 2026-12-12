@@ -7,6 +7,7 @@
 #include "seasonal_overlay.hpp"
 #include "output.hpp"
 #include "platform.hpp"
+#include "stb_image.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -14,6 +15,7 @@
 #include <cctype>
 #include <cerrno>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <exception>
@@ -21,6 +23,7 @@
 #include <fstream>
 #include <limits>
 #include <mutex>
+#include <memory>
 #include <stdexcept>
 #include <system_error>
 #include <thread>
@@ -228,48 +231,148 @@ inline uint8x8_t u16_to_u8_neon(uint16x8_t v) {
 }
 #endif
 
+// Persistent lightweight worker thread pool for full-size 24-50 MP CPU export loops.
+// Workers sleep on a condition variable when idle (0% CPU) and re-entrant / concurrent callers
+// fall back to inline execution so nested calls can never deadlock.
+class PersistentWorkerPool {
+public:
+    static PersistentWorkerPool &instance() {
+        static PersistentWorkerPool pool;
+        return pool;
+    }
+
+    uint32_t max_threads() const { return uint32_t(workers_.size()) + 1u; }
+
+    void run(uint32_t count, uint32_t chunk, const std::function<void(uint32_t, uint32_t)> &fn) {
+        if (count == 0) return;
+        const uint32_t step = std::max<uint32_t>(1u, chunk);
+        if (workers_.empty() || count <= step || in_worker_ || busy_.exchange(true, std::memory_order_acquire)) {
+            fn(0, count);
+            return;
+        }
+        struct BusyGuard {
+            std::atomic<bool> &flag;
+            ~BusyGuard() { flag.store(false, std::memory_order_release); }
+        } guard{busy_};
+
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            task_fn_ = &fn;
+            task_count_ = count;
+            task_chunk_ = step;
+            task_next_.store(0, std::memory_order_relaxed);
+            first_error_ = nullptr;
+            active_workers_ = uint32_t(workers_.size());
+            ++generation_;
+        }
+        cv_work_.notify_all();
+
+        drain();
+
+        {
+            std::unique_lock<std::mutex> lock(mu_);
+            cv_done_.wait(lock, [&] { return active_workers_ == 0; });
+            task_fn_ = nullptr;
+        }
+        if (first_error_) {
+            std::exception_ptr err = first_error_;
+            first_error_ = nullptr;
+            std::rethrow_exception(err);
+        }
+    }
+
+private:
+    PersistentWorkerPool() {
+        const unsigned cores = std::thread::hardware_concurrency();
+        const uint32_t total = std::min<uint32_t>(8u, cores ? cores : 1u);
+        if (total <= 1u) return;
+        workers_.reserve(total - 1u);
+        for (uint32_t i = 1; i < total; ++i) {
+            try {
+                workers_.emplace_back([this] { worker_loop(); });
+            } catch (const std::system_error &) {
+                break;
+            }
+        }
+    }
+
+    ~PersistentWorkerPool() {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            stop_ = true;
+        }
+        cv_work_.notify_all();
+        for (auto &th : workers_) {
+            if (th.joinable()) th.join();
+        }
+    }
+
+    void drain() {
+        const auto *fn = task_fn_;
+        const uint32_t count = task_count_;
+        const uint32_t step = task_chunk_;
+        try {
+            for (;;) {
+                const uint32_t i0 = task_next_.fetch_add(step, std::memory_order_relaxed);
+                if (i0 >= count) return;
+                const uint32_t i1 = std::min(count, i0 + step);
+                (*fn)(i0, i1);
+            }
+        } catch (...) {
+            std::lock_guard<std::mutex> lock(err_mu_);
+            if (!first_error_) first_error_ = std::current_exception();
+        }
+    }
+
+    void worker_loop() {
+        in_worker_ = true;
+        uint64_t seen = 0;
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lock(mu_);
+                cv_work_.wait(lock, [&] { return stop_ || generation_ != seen; });
+                if (stop_) return;
+                seen = generation_;
+            }
+            drain();
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                if (--active_workers_ == 0) cv_done_.notify_one();
+            }
+        }
+    }
+
+    std::vector<std::thread> workers_;
+    std::mutex mu_;
+    std::mutex err_mu_;
+    std::condition_variable cv_work_;
+    std::condition_variable cv_done_;
+    std::atomic<bool> busy_{false};
+    std::atomic<uint32_t> task_next_{0};
+    const std::function<void(uint32_t, uint32_t)> *task_fn_ = nullptr;
+    uint32_t task_count_ = 0;
+    uint32_t task_chunk_ = 1;
+    uint32_t active_workers_ = 0;
+    uint64_t generation_ = 0;
+    bool stop_ = false;
+    std::exception_ptr first_error_;
+    static thread_local bool in_worker_;
+};
+
+thread_local bool PersistentWorkerPool::in_worker_ = false;
+
 // Full-size exports run these pixel loops over 24-50 MP on the CPU, and every row of those
 // loops is independent. Keep previews and thumbnails on the calling thread so a slider drag
-// never pays for a pool, and cap the workers so a phone does not fan out to every little core.
+// never pays synchronization overhead, and reuse the persistent pool for full-size work.
 template <typename Fn>
 static void for_each_row(uint32_t rows, uint32_t width, Fn fn) {
-    const unsigned cores = std::thread::hardware_concurrency();
-    const uint32_t workers = std::min<uint32_t>(8, cores ? cores : 1);
-    if (uint64_t(rows) * width < 2000000ull || workers <= 1 || rows < 64) {
+    if (uint64_t(rows) * width < 2000000ull || rows < 64) {
         for (uint32_t y = 0; y < rows; ++y) fn(y);
         return;
     }
-    const uint32_t count = std::min(workers, rows);
-    std::atomic<uint32_t> next{0};
-    std::exception_ptr first_error;
-    std::mutex error_mu;
-    auto work = [&] {
-        constexpr uint32_t kChunk = 16;
-        try {
-            for (;;) {
-                const uint32_t y0 = next.fetch_add(kChunk, std::memory_order_relaxed);
-                if (y0 >= rows) return;
-                const uint32_t y1 = std::min(rows, y0 + kChunk);
-                for (uint32_t y = y0; y < y1; ++y) fn(y);
-            }
-        } catch (...) {
-            std::lock_guard<std::mutex> lock(error_mu);
-            if (!first_error) first_error = std::current_exception();
-        }
-    };
-    std::vector<std::thread> pool;
-    pool.reserve(count - 1);
-    for (uint32_t i = 1; i < count; ++i) {
-        try {
-            pool.emplace_back(work);
-        } catch (const std::system_error &) {
-            // Out of threads under memory pressure: the calling thread finishes the rows.
-            break;
-        }
-    }
-    work();
-    for (auto &thread : pool) thread.join();
-    if (first_error) std::rethrow_exception(first_error);
+    PersistentWorkerPool::instance().run(rows, 16u, [&](uint32_t y0, uint32_t y1) {
+        for (uint32_t y = y0; y < y1; ++y) fn(y);
+    });
 }
 
 // Scan-side light added to the developed image. Legacy recipes keep their
@@ -1036,20 +1139,111 @@ float date_segment_distance(float x, float y, const SegRect &s) {
  * 单方向盒式模糊，前缀和实现：每行只扫两遍，代价与半径无关。
  * 边缘按「窗口截断后取平均」处理，和原来的 count 归一一致。
  */
-void blur_axis(std::vector<float> &v, int w, int h, int r, bool horizontal) {
-    int lines = horizontal ? h : w, n = horizontal ? w : h;
-    std::vector<double> prefix(size_t(n) + 1);
-    for (int line = 0; line < lines; line++) {
-        prefix[0] = 0;
-        for (int i = 0; i < n; i++)
-            prefix[i + 1] =
-                prefix[i] + (horizontal ? v[size_t(line) * w + i] : v[size_t(i) * w + line]);
-        for (int i = 0; i < n; i++) {
-            int lo = std::max(0, i - r), hi = std::min(n - 1, i + r);
-            float value = float((prefix[hi + 1] - prefix[lo]) / double(hi - lo + 1));
-            if (horizontal) v[size_t(line) * w + i] = value;
-            else v[size_t(i) * w + line] = value;
+// In-place horizontal sliding-window box blur: double accumulators, single-row scratch per chunk.
+void box_blur_h_inplace_f32(float *buf, uint32_t w, uint32_t h, int r, int ch) {
+    if (r <= 0 || w <= 1 || h == 0 || ch <= 0 || ch > 4) return;
+    const size_t row_floats = size_t(w) * size_t(ch);
+    auto blur_rows = [&](uint32_t y0, uint32_t y1) {
+        std::vector<float> row_in(row_floats);
+        for (uint32_t y = y0; y < y1; ++y) {
+            float *dst = buf + size_t(y) * row_floats;
+            std::memcpy(row_in.data(), dst, row_floats * sizeof(float));
+            double acc[4] = {0.0, 0.0, 0.0, 0.0};
+            const uint32_t init_end = std::min<uint32_t>(w - 1, uint32_t(r));
+            for (uint32_t x = 0; x <= init_end; ++x) {
+                const float *p = row_in.data() + size_t(x) * size_t(ch);
+                for (int c = 0; c < ch; ++c) acc[c] += p[c];
+            }
+            for (uint32_t x = 0; x < w; ++x) {
+                const int lo = std::max(0, int(x) - r);
+                const int hi = std::min(int(w) - 1, int(x) + r);
+                const double inv = 1.0 / double(hi - lo + 1);
+                float *out_p = dst + size_t(x) * size_t(ch);
+                for (int c = 0; c < ch; ++c) out_p[c] = float(acc[c] * inv);
+                const int add_x = int(x) + 1 + r;
+                if (add_x < int(w)) {
+                    const float *ap = row_in.data() + size_t(add_x) * size_t(ch);
+                    for (int c = 0; c < ch; ++c) acc[c] += ap[c];
+                }
+                const int sub_x = int(x) - r;
+                if (sub_x >= 0) {
+                    const float *sp = row_in.data() + size_t(sub_x) * size_t(ch);
+                    for (int c = 0; c < ch; ++c) acc[c] -= sp[c];
+                }
+            }
         }
+    };
+    if (uint64_t(w) * h * uint64_t(ch) >= 2000000ull && h >= 64) {
+        PersistentWorkerPool::instance().run(h, 16u, blur_rows);
+    } else {
+        blur_rows(0, h);
+    }
+}
+
+// Cache-friendly in-place vertical sliding-window box blur: processes disjoint 128-column tiles
+// strictly row-by-row so memory accesses stay L1-resident with zero full-image temp buffer.
+void box_blur_v_inplace_f32(float *buf, uint32_t w, uint32_t h, int r, int ch) {
+    if (r <= 0 || w == 0 || h <= 1 || ch <= 0 || ch > 4) return;
+    constexpr uint32_t kTileCols = 128u;
+    const uint32_t num_tiles = (w + kTileCols - 1u) / kTileCols;
+    const size_t row_floats = size_t(w) * size_t(ch);
+    auto blur_tiles = [&](uint32_t t0, uint32_t t1) {
+        double acc[kTileCols * 4];
+        std::vector<float> ring;
+        for (uint32_t t = t0; t < t1; ++t) {
+            const uint32_t x0 = t * kTileCols;
+            const uint32_t tw = std::min(kTileCols, w - x0);
+            const size_t tile_floats = size_t(tw) * size_t(ch);
+            const size_t x0_off = size_t(x0) * size_t(ch);
+            std::fill_n(acc, tile_floats, 0.0);
+
+            if (uint32_t(r) >= h) {
+                for (uint32_t y = 0; y < h; ++y) {
+                    const float *src = buf + size_t(y) * row_floats + x0_off;
+                    for (size_t i = 0; i < tile_floats; ++i) acc[i] += src[i];
+                }
+                const double inv = 1.0 / double(h);
+                for (uint32_t y = 0; y < h; ++y) {
+                    float *dst = buf + size_t(y) * row_floats + x0_off;
+                    for (size_t i = 0; i < tile_floats; ++i) dst[i] = float(acc[i] * inv);
+                }
+                continue;
+            }
+
+            const uint32_t ring_rows = uint32_t(r) + 1u;
+            const size_t ring_need = size_t(ring_rows) * tile_floats;
+            if (ring.size() < ring_need) ring.resize(ring_need);
+
+            const uint32_t init_end = std::min<uint32_t>(h - 1u, uint32_t(r));
+            for (uint32_t y = 0; y <= init_end; ++y) {
+                const float *src = buf + size_t(y) * row_floats + x0_off;
+                for (size_t i = 0; i < tile_floats; ++i) acc[i] += src[i];
+            }
+            for (uint32_t y = 0; y < h; ++y) {
+                const int lo = std::max(0, int(y) - r);
+                const int hi = std::min(int(h) - 1, int(y) + r);
+                const double inv = 1.0 / double(hi - lo + 1);
+                float *row = buf + size_t(y) * row_floats + x0_off;
+                float *slot = ring.data() + size_t(y % ring_rows) * tile_floats;
+                std::memcpy(slot, row, tile_floats * sizeof(float));
+                for (size_t i = 0; i < tile_floats; ++i) row[i] = float(acc[i] * inv);
+                const int add_y = int(y) + 1 + r;
+                if (add_y < int(h)) {
+                    const float *ap = buf + size_t(add_y) * row_floats + x0_off;
+                    for (size_t i = 0; i < tile_floats; ++i) acc[i] += ap[i];
+                }
+                const int sub_y = int(y) - r;
+                if (sub_y >= 0) {
+                    const float *sp = ring.data() + size_t(uint32_t(sub_y) % ring_rows) * tile_floats;
+                    for (size_t i = 0; i < tile_floats; ++i) acc[i] -= sp[i];
+                }
+            }
+        }
+    };
+    if (uint64_t(w) * h * uint64_t(ch) >= 2000000ull && num_tiles >= 4) {
+        PersistentWorkerPool::instance().run(num_tiles, 1u, blur_tiles);
+    } else {
+        blur_tiles(0, num_tiles);
     }
 }
 
@@ -1061,8 +1255,8 @@ void blur_axis(std::vector<float> &v, int w, int h, int r, bool horizontal) {
 void blur(std::vector<float> &v, int w, int h, int r, int passes = 1) {
     if (r < 1) return;
     for (int pass = 0; pass < passes; pass++) {
-        blur_axis(v, w, h, r, true);
-        blur_axis(v, w, h, r, false);
+        box_blur_h_inplace_f32(v.data(), w, h, r, 1);
+        box_blur_v_inplace_f32(v.data(), w, h, r, 1);
     }
 }
 
@@ -1256,6 +1450,230 @@ void Geometry::sample(uint32_t ox, uint32_t oy, double &sx, double &sy) const {
     sy = y + crop_h * .5 - sin_a * dx + cos_a * dy - .5;
 }
 namespace {
+struct CompositeImage {
+    std::string path;
+    int64_t mtime = 0;
+    uint64_t file_size = 0;
+    uint32_t w = 0, h = 0;
+    std::vector<uint8_t> rgb;  // tightly packed RGB8
+};
+
+std::shared_ptr<CompositeImage> load_composite_cached(const std::string &path) {
+    if (path.empty()) return {};
+    std::error_code ec;
+    const auto fsize = std::filesystem::file_size(path, ec);
+    if (ec || fsize == 0) return {};
+    const auto mtime = std::filesystem::last_write_time(path, ec).time_since_epoch().count();
+    if (ec) return {};
+    static std::mutex cache_mu;
+    static std::shared_ptr<CompositeImage> cached;
+    {
+        std::lock_guard<std::mutex> lk(cache_mu);
+        if (cached && cached->path == path && cached->mtime == int64_t(mtime)
+            && cached->file_size == uint64_t(fsize)) {
+            return cached;
+        }
+    }
+    int w = 0, h = 0, ch = 0;
+    unsigned char *raw = stbi_load(path.c_str(), &w, &h, &ch, 3);
+    if (!raw || w <= 0 || h <= 0) {
+        if (raw) stbi_image_free(raw);
+        return {};
+    }
+    auto img = std::make_shared<CompositeImage>();
+    img->path = path;
+    img->mtime = int64_t(mtime);
+    img->file_size = uint64_t(fsize);
+    img->w = uint32_t(w);
+    img->h = uint32_t(h);
+    img->rgb.assign(raw, raw + size_t(w) * size_t(h) * 3);
+    stbi_image_free(raw);
+    {
+        std::lock_guard<std::mutex> lk(cache_mu);
+        cached = img;
+    }
+    return img;
+}
+
+bool composite_active(const spk::Json &edits) {
+    const std::string mode = edits.at("composite_mode").as_string();
+    return mode == "half_frame";
+}
+
+void sample_rgb8_bilinear(const uint8_t *rgb, uint32_t sw, uint32_t sh,
+                          float sx, float sy, float out_rgb[3]) {
+    const float cx = std::clamp(sx, 0.f, float(sw - 1));
+    const float cy = std::clamp(sy, 0.f, float(sh - 1));
+    const uint32_t x0 = uint32_t(cx), y0 = uint32_t(cy);
+    const uint32_t x1 = std::min(x0 + 1, sw - 1), y1 = std::min(y0 + 1, sh - 1);
+    const float fx = cx - float(x0), fy = cy - float(y0);
+    const uint8_t *p00 = rgb + (size_t(y0) * sw + x0) * 3;
+    const uint8_t *p10 = rgb + (size_t(y0) * sw + x1) * 3;
+    const uint8_t *p01 = rgb + (size_t(y1) * sw + x0) * 3;
+    const uint8_t *p11 = rgb + (size_t(y1) * sw + x1) * 3;
+    const float w00 = (1.f - fx) * (1.f - fy);
+    const float w10 = fx * (1.f - fy);
+    const float w01 = (1.f - fx) * fy;
+    const float w11 = fx * fy;
+    constexpr float inv255 = 1.f / 255.f;
+    for (int k = 0; k < 3; ++k) {
+        out_rgb[k] = (w00 * p00[k] + w10 * p10[k] + w01 * p01[k] + w11 * p11[k]) * inv255;
+    }
+}
+
+void apply_composite(Image16 &out, uint32_t left, uint32_t top, uint32_t w, uint32_t h,
+                     const spk::Json &edits) {
+    if (!composite_active(edits) || w < 16 || h < 16) return;
+    const std::string second_path = edits.at("composite_second_path").as_string();
+    auto second = load_composite_cached(second_path);
+    if (!second_path.empty() && !second) throw std::runtime_error("Cannot read half-frame photo");
+    const auto &lut = silver_edr_lut();
+
+    const bool swap_sides = edits.at("half_frame_swap").as_bool(false);
+    const std::string div_style = edits.at("half_frame_divider").as_string();
+    const float ev_l = num(edits, "half_frame_ev_a", 0.f, -2.f, 2.f);
+    const float ev_r = num(edits, "half_frame_ev_b", 0.f, -2.f, 2.f);
+    const float gain_l = std::pow(2.f, ev_l);
+    const float gain_r = std::pow(2.f, ev_r);
+
+    const uint32_t div_w = (div_style == "none") ? 0u : std::max<uint32_t>(2u, uint32_t(std::lround(w * 0.024)));
+    const uint32_t slot_w = (w > div_w + 4) ? (w - div_w) / 2u : w / 2u;
+    const uint32_t right_x0 = slot_w + div_w;
+    const uint32_t right_w = w - right_x0;
+    const uint16_t div_val = (div_style == "white") ? uint16_t(62258) : uint16_t(4200);
+
+    auto draw_slot = [&](uint32_t dx0, uint32_t dw, bool use_primary, float gain) {
+        if (dw == 0) return;
+        const float slot_aspect = float(dw) / float(h);
+        const bool has_b = !use_primary && second && second->w > 0 && second->h > 0;
+        const uint32_t sw = use_primary ? w : (has_b ? second->w : 0);
+        const uint32_t sh = use_primary ? h : (has_b ? second->h : 0);
+        float crop_x0 = 0.f, crop_y0 = 0.f, crop_w = float(sw), crop_h = float(sh);
+        if (sw > 0 && sh > 0) {
+            const float src_aspect = float(sw) / float(sh);
+            if (src_aspect > slot_aspect) {
+                crop_w = float(sh) * slot_aspect;
+                crop_x0 = (float(sw) - crop_w) * 0.5f;
+            } else {
+                crop_h = float(sw) / slot_aspect;
+                crop_y0 = (float(sh) - crop_h) * 0.5f;
+            }
+        }
+        for_each_row(h, dw * 4, [&](uint32_t y) {
+            uint16_t *dst_row = &out.rgba[(size_t(top + y) * out.width + left + dx0) * 4];
+            const float fy = (float(y) + 0.5f) / float(h);
+            // A fills the entire height. Move its centre crop towards the outside
+            // in overlap-safe order, avoiding another full 16-bit frame (192 MB at 24 MP).
+            const uint16_t *src = dst_row - size_t(dx0) * 4;
+            for (uint32_t i = 0; i < dw; ++i) {
+                const uint32_t x = use_primary && dx0 ? dw - 1 - i : i;
+                const float fx = (float(x) + 0.5f) / float(dw);
+                float c[3];
+                if (use_primary) {
+                    const uint16_t *pixel = src + size_t(x + (w - dw) / 2) * 4;
+                    for (int k = 0; k < 3; ++k)
+                        c[k] = (w - dw) % 2 ? (pixel[k] + pixel[4 + k]) / 131070.f
+                                           : pixel[k] / 65535.f;
+                } else if (has_b) {
+                    sample_rgb8_bilinear(second->rgb.data(), second->w, second->h,
+                                         crop_x0 + fx * crop_w - 0.5f,
+                                         crop_y0 + fy * crop_h - 0.5f, c);
+                } else {
+                    // Refined darkroom unexposed half-frame slot placeholder until frame 2 is picked.
+                    const float min_dim = float(std::min(dw, h));
+                    const float px = float(x) + 0.5f;
+                    const float py = float(y) + 0.5f;
+                    const float fdw = float(dw), fh = float(h);
+                    // Gentle radial vignette over dark film base + micro 45-deg unexposed hatch
+                    const float vx = (fx - 0.5f) * 2.f, vy = (fy - 0.5f) * 2.f;
+                    const float vig = std::clamp(1.f - 0.22f * (vx * vx + vy * vy), 0.72f, 1.f);
+                    const float base = 0.078f + 0.026f * vig;
+                    const float diag = std::fmod(px + py, std::max(10.f, min_dim * 0.048f));
+                    const float hatch = (diag < std::max(1.2f, min_dim * 0.005f)) ? 0.011f : 0.f;
+                    float r = base + hatch;
+                    float g = (base + hatch) * 1.01f;
+                    float b = (base + hatch) * 1.06f;
+
+                    // Dashed inner viewfinder frame + 4 warm vermilion corner brackets
+                    const float inset = std::max(6.f, min_dim * 0.068f);
+                    const float thick = std::max(1.2f, min_dim * 0.0055f);
+                    const float corner_arm = std::max(12.f, min_dim * 0.095f);
+                    const float dash_period = std::max(10.f, min_dim * 0.048f);
+                    const bool in_x = (px >= inset && px <= fdw - inset);
+                    const bool in_y = (py >= inset && py <= fh - inset);
+                    const bool on_h_edge = in_x && (std::fabs(py - inset) < thick || std::fabs(py - (fh - inset)) < thick);
+                    const bool on_v_edge = in_y && (std::fabs(px - inset) < thick || std::fabs(px - (fdw - inset)) < thick);
+                    const bool near_corner_x = (px <= inset + corner_arm || px >= fdw - inset - corner_arm);
+                    const bool near_corner_y = (py <= inset + corner_arm || py >= fh - inset - corner_arm);
+                    if ((on_h_edge && near_corner_x) || (on_v_edge && near_corner_y)) {
+                        r = 0.62f; g = 0.22f; b = 0.15f;
+                    } else if ((on_h_edge && std::fmod(px, dash_period) < dash_period * 0.52f)
+                               || (on_v_edge && std::fmod(py, dash_period) < dash_period * 0.52f)) {
+                        r = 0.23f; g = 0.24f; b = 0.27f;
+                    }
+
+                    // Centered circular optical '+' emblem (shifted slightly up so guide pill sits cleanly below)
+                    const float ecx = fdw * 0.5f;
+                    const float ecy = fh * 0.43f;
+                    const float erad = std::max(16.f, min_dim * 0.135f);
+                    const float edx = px - ecx, edy = py - ecy;
+                    const float edist = std::sqrt(edx * edx + edy * edy);
+                    const float ring_w = std::max(1.5f, erad * 0.075f);
+                    if (edist < erad + ring_w * 0.5f) {
+                        if (edist >= erad - ring_w * 0.5f) {
+                            // Crisp warm vermilion optical ring
+                            r = 0.851f; g = 0.28f; b = 0.17f;
+                        } else {
+                            // Dark matte inner disc
+                            r = 0.125f; g = 0.132f; b = 0.155f;
+                            const float arm = erad * 0.42f;
+                            const float stroke = std::max(1.5f, erad * 0.085f);
+                            if ((std::fabs(edx) < stroke && std::fabs(edy) < arm)
+                                || (std::fabs(edy) < stroke && std::fabs(edx) < arm)) {
+                                r = 0.93f; g = 0.91f; b = 0.87f;
+                            }
+                        }
+                    } else if (edist < erad * 1.45f) {
+                        // Subtle outer warm halo around the emblem
+                        const float glow = (1.f - (edist - erad) / (erad * 0.45f));
+                        const float g2 = glow * glow * 0.11f;
+                        r = std::min(1.f, r + g2 * 0.88f);
+                        g = std::min(1.f, g + g2 * 0.26f);
+                        b = std::min(1.f, b + g2 * 0.14f);
+                    }
+                    c[0] = r; c[1] = g; c[2] = b;
+                }
+                if (std::fabs(gain - 1.f) > 1e-3f && (use_primary || has_b)) {
+                    for (int k = 0; k < 3; ++k) {
+                        const float lin = lut.to_lin(std::clamp(c[k], 0.f, 1.f)) * gain;
+                        c[k] = lut.to_srgb(std::clamp(lin, 0.f, 1.f));
+                    }
+                }
+                dst_row[x * 4 + 0] = quant(c[0]);
+                dst_row[x * 4 + 1] = quant(c[1]);
+                dst_row[x * 4 + 2] = quant(c[2]);
+                dst_row[x * 4 + 3] = 65535;
+            }
+        });
+    };
+
+    if (swap_sides) draw_slot(right_x0, right_w, true, gain_r);
+    else draw_slot(0, slot_w, true, gain_l);
+    if (div_w > 0) {
+        for (uint32_t y = 0; y < h; ++y) {
+            uint16_t *dst_row = &out.rgba[(size_t(top + y) * out.width + left + slot_w) * 4];
+            for (uint32_t x = 0; x < div_w; ++x) {
+                dst_row[x * 4 + 0] = div_val;
+                dst_row[x * 4 + 1] = div_val;
+                dst_row[x * 4 + 2] = div_val;
+                dst_row[x * 4 + 3] = 65535;
+            }
+        }
+    }
+    if (swap_sides) draw_slot(0, slot_w, false, gain_l);
+    else draw_slot(right_x0, right_w, false, gain_r);
+}
+
 bool identity_geometry(const Geometry &geo) {
     return geo.x == 0 && geo.y == 0 && geo.crop_w == geo.source_w && geo.crop_h == geo.source_h &&
            geo.out_w == geo.source_w && geo.out_h == geo.source_h && geo.angle == 0 &&
@@ -1270,7 +1688,7 @@ bool identity_non_geometry(const spk::Json &edits, const Grade &grade, bool fram
     const bool silver_edr = edits.at("silver_highlight_edr").as_bool();
     const bool guard = !silver_edr && foliage_gate && foliage_gate->active();
     return !silver_edr && !guard && grade.identity() && frame_identity
-        && !date_active(edits) && !leak.active() && !seasonal.active();
+        && !composite_active(edits) && !date_active(edits) && !leak.active() && !seasonal.active();
 }
 }  // namespace
 
@@ -1354,10 +1772,64 @@ FoliageGateMap build_foliage_gate(const float *rgb, uint32_t width, uint32_t hei
     return map;
 }
 
-/**
- * Bins the sRGB photo inside the composed preview. Frame base, perforations, captions and the
- * date watermark sit outside this rectangle, so they never enter the histogram.
- */
+FoliageGateMap build_foliage_gate_srgb16(const uint16_t *rgba, uint32_t width, uint32_t height,
+                                         uint32_t stride) {
+    FoliageGateMap map;
+    if (!rgba || !width || !height || stride < width) return map;
+    constexpr uint32_t kMaxGateEdge = 2048;
+    const uint32_t long_edge = std::max(width, height);
+    uint32_t gw = width, gh = height;
+    if (long_edge > kMaxGateEdge) {
+        const double scale = double(kMaxGateEdge) / double(long_edge);
+        gw = std::max<uint32_t>(1, uint32_t(std::lround(width * scale)));
+        gh = std::max<uint32_t>(1, uint32_t(std::lround(height * scale)));
+    }
+    map.width = gw;
+    map.height = gh;
+    map.data.assign(size_t(gw) * gh * 2, 0);
+    const auto &lut = silver_edr_lut();
+    constexpr float inv65535 = 1.f / 65535.f;
+    const bool exact = (gw == width && gh == height);
+    std::atomic<bool> found{false};
+    for_each_row(gh, gw * 4, [&](uint32_t gy) {
+        const uint32_t sy = exact ? gy : std::min(height - 1, uint32_t((gy + .5) * double(height) / double(gh)));
+        const uint16_t *src_row = rgba + size_t(sy) * stride * 4;
+        uint8_t *dst_row = &map.data[size_t(gy) * gw * 2];
+        bool row_has_green = false;
+        for (uint32_t gx = 0; gx < gw; ++gx) {
+            const uint32_t sx = exact ? gx : std::min(width - 1, uint32_t((gx + .5) * double(width) / double(gw)));
+            const uint16_t *p = src_row + size_t(sx) * 4;
+            const float r = lut.to_lin(p[0] * inv65535);
+            const float g = lut.to_lin(p[1] * inv65535);
+            const float b = lut.to_lin(p[2] * inv65535);
+            float L_s, a_s, b_s;
+            linear_srgb_to_oklab(r, g, b, L_s, a_s, b_s);
+            const float c_s = std::hypot(a_s, b_s);
+            if (c_s <= .018f) continue;
+            float h_s = std::atan2(b_s, a_s) * (180.f / pi);
+            if (h_s < 0.f) h_s += 360.f;
+            if (h_s <= kFoliageHueMin || h_s >= kFoliageHueMin + kFoliageHueSpan) continue;
+            const float w_hue = smooth(102.f, 114.f, h_s) * (1.f - smooth(152.f, 172.f, h_s));
+            const float w_src = w_hue * smooth(.018f, .055f, c_s);
+            const int gq = int(std::lround(sat(w_src) * 255.f));
+            if (gq <= 0) continue;
+            const int hq = int(std::lround(sat((h_s - kFoliageHueMin) / kFoliageHueSpan) * 255.f));
+            dst_row[size_t(gx) * 2] = uint8_t(gq);
+            dst_row[size_t(gx) * 2 + 1] = uint8_t(hq);
+            row_has_green = true;
+        }
+        if (row_has_green) found.store(true, std::memory_order_relaxed);
+    });
+    map.has_green = found.load(std::memory_order_relaxed);
+    if (!map.has_green) map.clear();
+    return map;
+}
+
+void parallel_for(uint32_t count, uint32_t chunk,
+                  const std::function<void(uint32_t, uint32_t)> &fn) {
+    PersistentWorkerPool::instance().run(count, chunk, fn);
+}
+
 static void analyze_photo(PreviewAnalysis &analysis, const Image16 &image,
                           uint32_t left, uint32_t top, uint32_t width, uint32_t height) {
     auto &data = analysis.data;
@@ -1591,6 +2063,7 @@ static Image16 apply_edits_impl(const uint16_t *pixels, uint32_t w, uint32_t h, 
             }
         });
     }
+    apply_composite(out, f.left, f.top, geo.out_w, geo.out_h, edits);
     if (seasonal.active()) seasonal.apply(out, f.left, f.top, geo.out_w, geo.out_h, resources);
     // When the caller only wants histogram statistics (opening the histogram panel), apply the
     // light leak strictly inside the photo frame in-place, analyze, and skip all border/date work.
@@ -1640,6 +2113,9 @@ HdrExportResult apply_edits_hdr_gainmap(const uint16_t *src_sdr, const uint16_t 
         throw std::runtime_error("No rendered pixels");
     if (!(ratio_max > 1.0))
         throw std::runtime_error("Gain map ratio_max must exceed 1");
+    // The original gain map no longer aligns after the two independent slot crops.
+    // Use the same edited-luminance shoulder as for positive scans.
+    if (composite_active(edits)) synthetic_highlight = true;
     DateCoverage date_cov;
     HdrExportResult result;
     result.sdr = apply_edits_impl(src_sdr, w, h, stride, edits, transparent_frame, foliage_gate,
@@ -1996,13 +2472,6 @@ public:
     void commit() {
         if (committed_) return;
         bool ok = std::fflush(fp_) == 0;
-#ifndef _WIN32
-        if (ok && !is_path_) {
-            if (::fsync(::fileno(fp_)) != 0 && errno != EINVAL && errno != ENOTSUP) ok = false;
-        } else if (ok && is_path_) {
-            (void)::fsync(::fileno(fp_));
-        }
-#endif
         if (std::fclose(fp_) != 0) ok = false;
         fp_ = nullptr;
         if (!ok) {
@@ -2317,8 +2786,6 @@ void write_png16_streaming(const uint16_t *rgba, uint32_t w, uint32_t h, uint32_
     };
 
     uLong total_adler = 1;
-    std::exception_ptr fatal;
-    std::mutex fatal_mu;
 
     const uint32_t max_batch = (uint64_t(w) * h >= 500000ull && workers > 1 && num_stripes > 1)
                                    ? std::min(workers, num_stripes)
@@ -2333,107 +2800,93 @@ void write_png16_streaming(const uint16_t *rgba, uint32_t w, uint32_t h, uint32_
             batch[idx].adler = 1;
             batch[idx].raw_len = 0;
         }
-        std::atomic<uint32_t> next{0};
-        auto encode_worker = [&] {
+        auto encode_range = [&](uint32_t i0, uint32_t i1) {
             std::vector<uint8_t> raw, row_be(row_payload);
-            for (;;) {
-                const uint32_t idx = next.fetch_add(1, std::memory_order_relaxed);
-                if (idx >= count) return;
-                try {
-                    const uint32_t s = base + idx;
-                    const uint32_t y0 = s * kStripeRows;
-                    const uint32_t rows = std::min(kStripeRows, h - y0);
-                    const size_t rlen = size_t(rows) * row_bytes;
-                    raw.resize(rlen);
-                    for (uint32_t ry = 0; ry < rows; ++ry) {
-                        uint8_t *dst = raw.data() + size_t(ry) * row_bytes;
-                        const uint16_t *src = rgba + size_t(y0 + ry) * stride * 4;
-                        // PNG Filter 1 (Sub, bpp = 6): cut entropy nearly in half for fast level-1 deflate.
-                        dst[0] = 1;
-                        uint8_t *p = dst + 1;
-                        uint8_t *be = row_be.data();
-                        uint32_t x = 0;
+            for (uint32_t idx = i0; idx < i1; ++idx) {
+                const uint32_t s = base + idx;
+                const uint32_t y0 = s * kStripeRows;
+                const uint32_t rows = std::min(kStripeRows, h - y0);
+                const size_t rlen = size_t(rows) * row_bytes;
+                raw.resize(rlen);
+                for (uint32_t ry = 0; ry < rows; ++ry) {
+                    uint8_t *dst = raw.data() + size_t(ry) * row_bytes;
+                    const uint16_t *src = rgba + size_t(y0 + ry) * stride * 4;
+                    // PNG Filter 1 (Sub, bpp = 6): cut entropy nearly in half for fast level-1 deflate.
+                    dst[0] = 1;
+                    uint8_t *p = dst + 1;
+                    uint8_t *be = row_be.data();
+                    uint32_t x = 0;
 #if defined(__ARM_NEON) || defined(__aarch64__)
-                        for (; x + 8 <= w; x += 8, src += 32) {
-                            const uint16x8x4_t px = vld4q_u16(src);
-                            uint16x8x3_t rgb_be;
-                            rgb_be.val[0] = vreinterpretq_u16_u8(vrev16q_u8(vreinterpretq_u8_u16(px.val[0])));
-                            rgb_be.val[1] = vreinterpretq_u16_u8(vrev16q_u8(vreinterpretq_u8_u16(px.val[1])));
-                            rgb_be.val[2] = vreinterpretq_u16_u8(vrev16q_u8(vreinterpretq_u8_u16(px.val[2])));
-                            vst3q_u16(reinterpret_cast<uint16_t *>(be + size_t(x) * 6), rgb_be);
-                        }
+                    for (; x + 8 <= w; x += 8, src += 32) {
+                        const uint16x8x4_t px = vld4q_u16(src);
+                        uint16x8x3_t rgb_be;
+                        rgb_be.val[0] = vreinterpretq_u16_u8(vrev16q_u8(vreinterpretq_u8_u16(px.val[0])));
+                        rgb_be.val[1] = vreinterpretq_u16_u8(vrev16q_u8(vreinterpretq_u8_u16(px.val[1])));
+                        rgb_be.val[2] = vreinterpretq_u16_u8(vrev16q_u8(vreinterpretq_u8_u16(px.val[2])));
+                        vst3q_u16(reinterpret_cast<uint16_t *>(be + size_t(x) * 6), rgb_be);
+                    }
 #endif
-                        for (; x < w; ++x, src += 4) {
-                            uint8_t *q = be + size_t(x) * 6;
-                            q[0] = uint8_t(src[0] >> 8); q[1] = uint8_t(src[0]);
-                            q[2] = uint8_t(src[1] >> 8); q[3] = uint8_t(src[1]);
-                            q[4] = uint8_t(src[2] >> 8); q[5] = uint8_t(src[2]);
-                        }
-                        const size_t first = std::min<size_t>(6, row_payload);
-                        std::memcpy(p, be, first);
-                        size_t b = 6;
+                    for (; x < w; ++x, src += 4) {
+                        uint8_t *q = be + size_t(x) * 6;
+                        q[0] = uint8_t(src[0] >> 8); q[1] = uint8_t(src[0]);
+                        q[2] = uint8_t(src[1] >> 8); q[3] = uint8_t(src[1]);
+                        q[4] = uint8_t(src[2] >> 8); q[5] = uint8_t(src[2]);
+                    }
+                    const size_t first = std::min<size_t>(6, row_payload);
+                    std::memcpy(p, be, first);
+                    size_t b = 6;
 #if defined(__ARM_NEON) || defined(__aarch64__)
-                        for (; b + 16 <= row_payload; b += 16) {
-                            const uint8x16_t cur = vld1q_u8(be + b);
-                            const uint8x16_t prv = vld1q_u8(be + b - 6);
-                            vst1q_u8(p + b, vsubq_u8(cur, prv));
-                        }
+                    for (; b + 16 <= row_payload; b += 16) {
+                        const uint8x16_t cur = vld1q_u8(be + b);
+                        const uint8x16_t prv = vld1q_u8(be + b - 6);
+                        vst1q_u8(p + b, vsubq_u8(cur, prv));
+                    }
 #endif
-                        for (; b < row_payload; ++b) p[b] = uint8_t(be[b] - be[b - 6]);
-                    }
-
-                    StripeOut &so = batch[idx];
-                    so.raw_len = rlen;
-                    so.adler = adler32(1L, raw.data(), uInt(rlen));
-
-                    z_stream zs{};
-                    if (deflateInit2(&zs, 1, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY) != Z_OK)
-                        throw std::runtime_error("PNG16 deflateInit2 failed");
-                    struct ZGuard {
-                        z_stream *s;
-                        ~ZGuard() { deflateEnd(s); }
-                    } z_guard{&zs};
-
-                    const bool is_first = (s == 0);
-                    const bool is_last = (s + 1 == num_stripes);
-                    const size_t head = is_first ? 2u : 0u;
-                    const uLong bound = deflateBound(&zs, uLong(rlen)) + 64u;
-                    so.idat_payload.resize(head + bound);
-                    if (is_first) {
-                        // RFC 1950 zlib header for 32K window / fast deflate (30721 % 31 == 0).
-                        so.idat_payload[0] = 0x78;
-                        so.idat_payload[1] = 0x01;
-                    }
-                    zs.next_in = raw.data();
-                    zs.avail_in = uInt(rlen);
-                    zs.next_out = so.idat_payload.data() + head;
-                    zs.avail_out = uInt(bound);
-                    const int flush = is_last ? Z_FINISH : Z_SYNC_FLUSH;
-                    const int status = deflate(&zs, flush);
-                    if (zs.avail_in != 0 || status != (is_last ? Z_STREAM_END : Z_OK))
-                        throw std::runtime_error("PNG16 compression failed");
-                    so.idat_payload.resize(head + zs.total_out);
-
-                    uLong crc = crc32(0L, reinterpret_cast<const Bytef *>("IDAT"), 4);
-                    crc = crc32(crc, so.idat_payload.data(), uInt(so.idat_payload.size()));
-                    so.crc = uint32_t(crc);
-                } catch (...) {
-                    std::lock_guard<std::mutex> lock(fatal_mu);
-                    if (!fatal) fatal = std::current_exception();
+                    for (; b < row_payload; ++b) p[b] = uint8_t(be[b] - be[b - 6]);
                 }
+
+                StripeOut &so = batch[idx];
+                so.raw_len = rlen;
+                so.adler = adler32(1L, raw.data(), uInt(rlen));
+
+                z_stream zs{};
+                if (deflateInit2(&zs, 1, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY) != Z_OK)
+                    throw std::runtime_error("PNG16 deflateInit2 failed");
+                struct ZGuard {
+                    z_stream *s;
+                    ~ZGuard() { deflateEnd(s); }
+                } z_guard{&zs};
+
+                const bool is_first = (s == 0);
+                const bool is_last = (s + 1 == num_stripes);
+                const size_t head = is_first ? 2u : 0u;
+                const uLong bound = deflateBound(&zs, uLong(rlen)) + 64u;
+                so.idat_payload.resize(head + bound);
+                if (is_first) {
+                    // RFC 1950 zlib header for 32K window / fast deflate (30721 % 31 == 0).
+                    so.idat_payload[0] = 0x78;
+                    so.idat_payload[1] = 0x01;
+                }
+                zs.next_in = raw.data();
+                zs.avail_in = uInt(rlen);
+                zs.next_out = so.idat_payload.data() + head;
+                zs.avail_out = uInt(bound);
+                const int flush = is_last ? Z_FINISH : Z_SYNC_FLUSH;
+                const int status = deflate(&zs, flush);
+                if (zs.avail_in != 0 || status != (is_last ? Z_STREAM_END : Z_OK))
+                    throw std::runtime_error("PNG16 compression failed");
+                so.idat_payload.resize(head + zs.total_out);
+
+                uLong crc = crc32(0L, reinterpret_cast<const Bytef *>("IDAT"), 4);
+                crc = crc32(crc, so.idat_payload.data(), uInt(so.idat_payload.size()));
+                so.crc = uint32_t(crc);
             }
         };
-        std::vector<std::thread> pool;
-        for (uint32_t i = 1; i < count; ++i) {
-            try {
-                pool.emplace_back(encode_worker);
-            } catch (const std::system_error &) {
-                break;
-            }
+        if (count <= 1) {
+            encode_range(0, count);
+        } else {
+            PersistentWorkerPool::instance().run(count, 1u, encode_range);
         }
-        encode_worker();
-        for (auto &th : pool) th.join();
-        if (fatal) std::rethrow_exception(fatal);
 
         for (uint32_t idx = 0; idx < count; ++idx) {
             const StripeOut &so = batch[idx];
@@ -2456,62 +2909,189 @@ void write_png16_streaming(const uint16_t *rgba, uint32_t w, uint32_t h, uint32_
 
 struct JpgBitWriter {
     std::vector<uint8_t> out;
+    size_t len = 0;
     uint64_t buf = 0;
     int cnt = 0;
 
-    void put(uint32_t bits, int n) {
-        buf = (buf << n) | bits;
-        cnt += n;
-        flush32();
+    void reserve(size_t bytes) {
+        if (out.size() < bytes) out.resize(bytes);
     }
 
-    void put2(uint32_t code, int code_len, uint32_t val, int val_len) {
-        const int total = code_len + val_len;
-        buf = (buf << total) | ((uint64_t(code) << val_len) | val);
-        cnt += total;
-        flush32();
+    inline void ensure(size_t extra) {
+        if (len + extra > out.size()) {
+            const size_t next = std::max(len + extra + 4096u, out.size() + (out.size() >> 1) + 4096u);
+            out.resize(next);
+        }
     }
 
-    void flush32() {
+    inline void push_byte(uint8_t c) {
+        ensure(2);
+        out[len++] = c;
+        if (c == 0xFF) out[len++] = 0;
+    }
+
+    inline void push_raw(uint8_t c) {
+        ensure(1);
+        out[len++] = c;
+    }
+
+    inline void flush32_unchecked() {
         while (cnt >= 32) {
             cnt -= 32;
             const uint32_t w = uint32_t(buf >> cnt);
+            uint8_t *p = out.data() + len;
             const uint32_t inv = ~w;
             if (((inv - 0x01010101u) & w & 0x80808080u) == 0u) {
-                const size_t pos = out.size();
-                out.resize(pos + 4);
-                out[pos + 0] = uint8_t(w >> 24);
-                out[pos + 1] = uint8_t(w >> 16);
-                out[pos + 2] = uint8_t(w >> 8);
-                out[pos + 3] = uint8_t(w);
+#if defined(__GNUC__) || defined(__clang__)
+                const uint32_t be = __builtin_bswap32(w);
+                std::memcpy(p, &be, 4);
+#else
+                p[0] = uint8_t(w >> 24);
+                p[1] = uint8_t(w >> 16);
+                p[2] = uint8_t(w >> 8);
+                p[3] = uint8_t(w);
+#endif
+                len += 4;
             } else {
-                for (int s = 24; s >= 0; s -= 8) {
-                    const uint8_t c = uint8_t(w >> s);
-                    out.push_back(c);
-                    if (c == 0xFF) out.push_back(0);
-                }
+                const uint8_t b0 = uint8_t(w >> 24);
+                *p++ = b0; if (b0 == 0xFF) *p++ = 0;
+                const uint8_t b1 = uint8_t(w >> 16);
+                *p++ = b1; if (b1 == 0xFF) *p++ = 0;
+                const uint8_t b2 = uint8_t(w >> 8);
+                *p++ = b2; if (b2 == 0xFF) *p++ = 0;
+                const uint8_t b3 = uint8_t(w);
+                *p++ = b3; if (b3 == 0xFF) *p++ = 0;
+                len = size_t(p - out.data());
             }
         }
+    }
+
+    inline void put_unchecked(uint32_t bits, int n) {
+        buf = (buf << n) | bits;
+        cnt += n;
+        flush32_unchecked();
+    }
+
+    inline void put2_unchecked(uint32_t code, int code_len, uint32_t val, int val_len) {
+        const int total = code_len + val_len;
+        buf = (buf << total) | ((uint64_t(code) << val_len) | val);
+        cnt += total;
+        flush32_unchecked();
+    }
+
+    inline void put(uint32_t bits, int n) {
+        ensure(16);
+        put_unchecked(bits, n);
+    }
+
+    inline void put2(uint32_t code, int code_len, uint32_t val, int val_len) {
+        ensure(16);
+        put2_unchecked(code, code_len, val, val_len);
     }
 
     void flush_align() {
         while (cnt >= 8) {
             cnt -= 8;
-            const uint8_t c = uint8_t(buf >> cnt);
-            out.push_back(c);
-            if (c == 0xFF) out.push_back(0);
+            push_byte(uint8_t(buf >> cnt));
         }
         if (cnt > 0) {
             const int pad = 8 - cnt;
-            const uint8_t c = uint8_t(((buf << pad) | ((1u << pad) - 1u)) & 0xFFu);
-            out.push_back(c);
-            if (c == 0xFF) out.push_back(0);
+            push_byte(uint8_t(((buf << pad) | ((1u << pad) - 1u)) & 0xFFu));
         }
         buf = 0;
         cnt = 0;
     }
+
+    std::vector<uint8_t> take() {
+        out.resize(len);
+        return std::move(out);
+    }
 };
 
+#if defined(__ARM_NEON) || defined(__aarch64__)
+inline void jpg_dct8_vec4(float32x4_t &r0, float32x4_t &r1, float32x4_t &r2, float32x4_t &r3,
+                          float32x4_t &r4, float32x4_t &r5, float32x4_t &r6, float32x4_t &r7) {
+    const float32x4_t tmp0 = vaddq_f32(r0, r7), tmp7 = vsubq_f32(r0, r7);
+    const float32x4_t tmp1 = vaddq_f32(r1, r6), tmp6 = vsubq_f32(r1, r6);
+    const float32x4_t tmp2 = vaddq_f32(r2, r5), tmp5 = vsubq_f32(r2, r5);
+    const float32x4_t tmp3 = vaddq_f32(r3, r4), tmp4 = vsubq_f32(r3, r4);
+
+    const float32x4_t tmp10 = vaddq_f32(tmp0, tmp3), tmp13 = vsubq_f32(tmp0, tmp3);
+    const float32x4_t tmp11 = vaddq_f32(tmp1, tmp2), tmp12 = vsubq_f32(tmp1, tmp2);
+    r0 = vaddq_f32(tmp10, tmp11);
+    r4 = vsubq_f32(tmp10, tmp11);
+    const float32x4_t z1 = vmulq_n_f32(vaddq_f32(tmp12, tmp13), 0.707106781f);
+    r2 = vaddq_f32(tmp13, z1);
+    r6 = vsubq_f32(tmp13, z1);
+
+    const float32x4_t o10 = vaddq_f32(tmp4, tmp5);
+    const float32x4_t o11 = vaddq_f32(tmp5, tmp6);
+    const float32x4_t o12 = vaddq_f32(tmp6, tmp7);
+    const float32x4_t z5 = vmulq_n_f32(vsubq_f32(o10, o12), 0.382683433f);
+    const float32x4_t z2 = vfmaq_n_f32(z5, o10, 0.541196100f);
+    const float32x4_t z4 = vfmaq_n_f32(z5, o12, 1.306562965f);
+    const float32x4_t z3 = vmulq_n_f32(o11, 0.707106781f);
+    const float32x4_t z11 = vaddq_f32(tmp7, z3), z13 = vsubq_f32(tmp7, z3);
+    r5 = vaddq_f32(z13, z2);
+    r3 = vsubq_f32(z13, z2);
+    r1 = vaddq_f32(z11, z4);
+    r7 = vsubq_f32(z11, z4);
+}
+
+inline void transpose4x4_f32(float32x4_t &a0, float32x4_t &a1, float32x4_t &a2, float32x4_t &a3) {
+#if defined(__aarch64__)
+    const float32x4_t t0 = vtrn1q_f32(a0, a1);
+    const float32x4_t t1 = vtrn2q_f32(a0, a1);
+    const float32x4_t t2 = vtrn1q_f32(a2, a3);
+    const float32x4_t t3 = vtrn2q_f32(a2, a3);
+    a0 = vcombine_f32(vget_low_f32(t0), vget_low_f32(t2));
+    a1 = vcombine_f32(vget_low_f32(t1), vget_low_f32(t3));
+    a2 = vcombine_f32(vget_high_f32(t0), vget_high_f32(t2));
+    a3 = vcombine_f32(vget_high_f32(t1), vget_high_f32(t3));
+#else
+    const float32x4x2_t p01 = vtrnq_f32(a0, a1);
+    const float32x4x2_t p23 = vtrnq_f32(a2, a3);
+    a0 = vcombine_f32(vget_low_f32(p01.val[0]), vget_low_f32(p23.val[0]));
+    a1 = vcombine_f32(vget_low_f32(p01.val[1]), vget_low_f32(p23.val[1]));
+    a2 = vcombine_f32(vget_high_f32(p01.val[0]), vget_high_f32(p23.val[0]));
+    a3 = vcombine_f32(vget_high_f32(p01.val[1]), vget_high_f32(p23.val[1]));
+#endif
+}
+
+inline int32x4_t round_away_zero_f32(float32x4_t v) {
+#if defined(__aarch64__)
+    return vcvtaq_s32_f32(v);
+#else
+    const float32x4_t zero = vdupq_n_f32(0.f);
+    const float32x4_t bias = vbslq_f32(vcltq_f32(v, zero), vdupq_n_f32(-0.5f), vdupq_n_f32(0.5f));
+    return vcvtq_s32_f32(vaddq_f32(v, bias));
+#endif
+}
+
+inline void jpg_subsample_16x16_to_8x8(const float *src, float *dst) {
+    for (int yy = 0; yy < 8; ++yy) {
+        const float *r0 = src + yy * 32;
+        const float *r1 = r0 + 16;
+        const float32x4_t s0 = vaddq_f32(vld1q_f32(r0 + 0),  vld1q_f32(r1 + 0));
+        const float32x4_t s1 = vaddq_f32(vld1q_f32(r0 + 4),  vld1q_f32(r1 + 4));
+        const float32x4_t s2 = vaddq_f32(vld1q_f32(r0 + 8),  vld1q_f32(r1 + 8));
+        const float32x4_t s3 = vaddq_f32(vld1q_f32(r0 + 12), vld1q_f32(r1 + 12));
+#if defined(__aarch64__)
+        const float32x4_t p0 = vmulq_n_f32(vpaddq_f32(s0, s1), 0.25f);
+        const float32x4_t p1 = vmulq_n_f32(vpaddq_f32(s2, s3), 0.25f);
+#else
+        const float32x2_t a0 = vpadd_f32(vget_low_f32(s0), vget_high_f32(s0));
+        const float32x2_t a1 = vpadd_f32(vget_low_f32(s1), vget_high_f32(s1));
+        const float32x2_t a2 = vpadd_f32(vget_low_f32(s2), vget_high_f32(s2));
+        const float32x2_t a3 = vpadd_f32(vget_low_f32(s3), vget_high_f32(s3));
+        const float32x4_t p0 = vmulq_n_f32(vcombine_f32(a0, a1), 0.25f);
+        const float32x4_t p1 = vmulq_n_f32(vcombine_f32(a2, a3), 0.25f);
+#endif
+        vst1q_f32(dst + yy * 8 + 0, p0);
+        vst1q_f32(dst + yy * 8 + 4, p1);
+    }
+}
+#else
 inline void jpg_dct(float *d0p, float *d1p, float *d2p, float *d3p,
                     float *d4p, float *d5p, float *d6p, float *d7p) {
     const float d0 = *d0p, d1 = *d1p, d2 = *d2p, d3 = *d3p;
@@ -2539,24 +3119,82 @@ inline void jpg_dct(float *d0p, float *d1p, float *d2p, float *d3p,
     *d7p = z11 - z4;
 }
 
+inline void jpg_subsample_16x16_to_8x8(const float *src, float *dst) {
+    for (int yy = 0, pos = 0; yy < 8; ++yy) {
+        for (int xx = 0; xx < 8; ++xx, ++pos) {
+            const int j = yy * 32 + xx * 2;
+            dst[pos] = (src[j] + src[j + 1] + src[j + 16] + src[j + 17]) * 0.25f;
+        }
+    }
+}
+#endif
+
 inline void jpg_calc_bits(int val, uint16_t bits[2]) {
-    int mag = val < 0 ? -val : val;
-    const int encoded = val < 0 ? val - 1 : val;
-    uint16_t n = 1;
-    while (mag >>= 1) ++n;
+    const int mask = val >> 31;
+    const unsigned mag = unsigned((val ^ mask) - mask);
+    const uint16_t n = uint16_t(std::bit_width(mag));
     bits[1] = n;
-    bits[0] = uint16_t(encoded & ((1 << n) - 1));
+    bits[0] = uint16_t((val + mask) & int((1u << n) - 1u));
 }
 
 int jpg_process_du(JpgBitWriter &bw, float *cdu, int du_stride, const float fdtbl[64], int dc,
                    const uint16_t htdc[12][2], const uint16_t htac[256][2]) {
+    int du[64];
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    // Transposed zigzag indices: allows single-transpose 2D AAN DCT (Col -> Transpose -> Row == D^T).
+    static constexpr uint8_t kZigZagT[64] = {
+        0,  2,  3,  9,  10, 20, 21, 35, 1,  4,  8,  11, 19, 22, 34, 36,
+        5,  7,  12, 18, 23, 33, 37, 48, 6,  13, 17, 24, 32, 38, 47, 49,
+        14, 16, 25, 31, 39, 46, 50, 57, 15, 26, 30, 40, 45, 51, 56, 58,
+        27, 29, 41, 44, 52, 55, 59, 62, 28, 42, 43, 53, 54, 60, 61, 63,
+    };
+    float32x4_t l0 = vld1q_f32(cdu + 0 * du_stride + 0), r0 = vld1q_f32(cdu + 0 * du_stride + 4);
+    float32x4_t l1 = vld1q_f32(cdu + 1 * du_stride + 0), r1 = vld1q_f32(cdu + 1 * du_stride + 4);
+    float32x4_t l2 = vld1q_f32(cdu + 2 * du_stride + 0), r2 = vld1q_f32(cdu + 2 * du_stride + 4);
+    float32x4_t l3 = vld1q_f32(cdu + 3 * du_stride + 0), r3 = vld1q_f32(cdu + 3 * du_stride + 4);
+    float32x4_t l4 = vld1q_f32(cdu + 4 * du_stride + 0), r4 = vld1q_f32(cdu + 4 * du_stride + 4);
+    float32x4_t l5 = vld1q_f32(cdu + 5 * du_stride + 0), r5 = vld1q_f32(cdu + 5 * du_stride + 4);
+    float32x4_t l6 = vld1q_f32(cdu + 6 * du_stride + 0), r6 = vld1q_f32(cdu + 6 * du_stride + 4);
+    float32x4_t l7 = vld1q_f32(cdu + 7 * du_stride + 0), r7 = vld1q_f32(cdu + 7 * du_stride + 4);
+
+    // Pass 1: 8-point column DCT across all 8 columns (4 lanes at a time)
+    jpg_dct8_vec4(l0, l1, l2, l3, l4, l5, l6, l7);
+    jpg_dct8_vec4(r0, r1, r2, r3, r4, r5, r6, r7);
+
+    // Single in-register 8x8 transpose: 4 quadrants + swap off-diagonal TR <-> BL
+    transpose4x4_f32(l0, l1, l2, l3);
+    transpose4x4_f32(r0, r1, r2, r3);
+    transpose4x4_f32(l4, l5, l6, l7);
+    transpose4x4_f32(r4, r5, r6, r7);
+    std::swap(r0, l4); std::swap(r1, l5); std::swap(r2, l6); std::swap(r3, l7);
+
+    // Pass 2: 8-point row DCT (now stored along columns -> yields D^T)
+    jpg_dct8_vec4(l0, l1, l2, l3, l4, l5, l6, l7);
+    jpg_dct8_vec4(r0, r1, r2, r3, r4, r5, r6, r7);
+
+    // Quantize with fdtbl (symmetric in transpose: fdtbl_T[i] == fdtbl_transposed[i]) and scatter.
+    alignas(16) int32_t qbuf[64];
+    auto quant_row = [&](int row_idx, float32x4_t lo, float32x4_t hi) {
+        const int off = row_idx * 8;
+        vst1q_s32(qbuf + off + 0, round_away_zero_f32(vmulq_f32(lo, vld1q_f32(fdtbl + off + 0))));
+        vst1q_s32(qbuf + off + 4, round_away_zero_f32(vmulq_f32(hi, vld1q_f32(fdtbl + off + 4))));
+    };
+    quant_row(0, l0, r0); quant_row(1, l1, r1); quant_row(2, l2, r2); quant_row(3, l3, r3);
+    quant_row(4, l4, r4); quant_row(5, l5, r5); quant_row(6, l6, r6); quant_row(7, l7, r7);
+    uint64_t nz = 0;
+    for (int j = 0; j < 64; ++j) {
+        const int v = qbuf[j];
+        const unsigned zz = kZigZagT[j];
+        du[zz] = v;
+        nz |= uint64_t(v != 0) << zz;
+    }
+#else
     static constexpr uint8_t kZigZag[64] = {
         0,  1,  5,  6,  14, 15, 27, 28, 2,  4,  7,  13, 16, 26, 29, 42,
         3,  8,  12, 17, 25, 30, 41, 43, 9,  11, 18, 24, 31, 40, 44, 53,
         10, 19, 23, 32, 39, 45, 52, 54, 20, 22, 33, 38, 46, 51, 55, 60,
         21, 34, 37, 47, 50, 56, 59, 61, 35, 36, 48, 49, 57, 58, 62, 63,
     };
-    int du[64];
     for (int y = 0; y < 8; ++y) {
         float *row = cdu + y * du_stride;
         jpg_dct(row, row + 1, row + 2, row + 3, row + 4, row + 5, row + 6, row + 7);
@@ -2567,43 +3205,50 @@ int jpg_process_du(JpgBitWriter &bw, float *cdu, int du_stride, const float fdtb
                 col + du_stride * 4, col + du_stride * 5, col + du_stride * 6,
                 col + du_stride * 7);
     }
+    uint64_t nz = 0;
     for (int y = 0, j = 0; y < 8; ++y) {
         const float *row = cdu + y * du_stride;
         for (int x = 0; x < 8; ++x, ++j) {
-            const float v = row[x] * fdtbl[j];
-            du[kZigZag[j]] = int(v < 0 ? v - 0.5f : v + 0.5f);
+            const float fv = row[x] * fdtbl[j];
+            const int v = int(fv < 0 ? fv - 0.5f : fv + 0.5f);
+            const unsigned zz = kZigZag[j];
+            du[zz] = v;
+            nz |= uint64_t(v != 0) << zz;
         }
     }
+#endif
+    // Reserve worst-case space for one 8x8 DU (64 coeffs * <=27 bits * 2x 0xFF stuffing < 512 B).
+    bw.ensure(512);
     const int diff = std::clamp(du[0] - dc, -2047, 2047);
     if (diff == 0) {
-        bw.put(htdc[0][0], htdc[0][1]);
+        bw.put_unchecked(htdc[0][0], htdc[0][1]);
     } else {
         uint16_t bits[2];
         jpg_calc_bits(diff, bits);
-        bw.put2(htdc[bits[1]][0], htdc[bits[1]][1], bits[0], bits[1]);
+        bw.put2_unchecked(htdc[bits[1]][0], htdc[bits[1]][1], bits[0], bits[1]);
     }
     const int next_dc = dc + diff;
-    int end0pos = 63;
-    while (end0pos > 0 && du[end0pos] == 0) --end0pos;
-    if (end0pos == 0) {
-        bw.put(htac[0x00][0], htac[0x00][1]);
+    nz &= ~1ull;
+    if (nz == 0) {
+        bw.put_unchecked(htac[0x00][0], htac[0x00][1]);
         return next_dc;
     }
-    for (int i = 1; i <= end0pos; ++i) {
-        const int startpos = i;
-        while (du[i] == 0 && i <= end0pos) ++i;
-        int nrzeroes = i - startpos;
-        if (nrzeroes >= 16) {
-            const int lng = nrzeroes >> 4;
-            for (int m = 0; m < lng; ++m) bw.put(htac[0xF0][0], htac[0xF0][1]);
-            nrzeroes &= 15;
+    int prev = 0;
+    while (nz) {
+        const int idx = std::countr_zero(nz);
+        nz &= nz - 1;
+        int nrzeroes = idx - prev - 1;
+        prev = idx;
+        while (nrzeroes >= 16) {
+            bw.put_unchecked(htac[0xF0][0], htac[0xF0][1]);
+            nrzeroes -= 16;
         }
         uint16_t bits[2];
-        jpg_calc_bits(std::clamp(du[i], -1023, 1023), bits);
+        jpg_calc_bits(std::clamp(du[idx], -1023, 1023), bits);
         const auto &ac = htac[(nrzeroes << 4) + bits[1]];
-        bw.put2(ac[0], ac[1], bits[0], bits[1]);
+        bw.put2_unchecked(ac[0], ac[1], bits[0], bits[1]);
     }
-    if (end0pos != 63) bw.put(htac[0x00][0], htac[0x00][1]);
+    if (prev != 63) bw.put_unchecked(htac[0x00][0], htac[0x00][1]);
     return next_dc;
 }
 
@@ -2616,20 +3261,17 @@ inline void rgb16_to_ycc8(const uint16_t *p, float *Y, float *U, float *V) {
     const uint16x8_t r16 = vmovl_u8(r8);
     const uint16x8_t g16 = vmovl_u8(g8);
     const uint16x8_t b16 = vmovl_u8(b8);
-    auto conv4 = [](uint16x4_t rc, uint16x4_t gc, uint16x4_t bc, float *yo, float *uo, float *vo) {
+    const float32x4_t c_neg128 = vdupq_n_f32(-128.f);
+    auto conv4 = [&](uint16x4_t rc, uint16x4_t gc, uint16x4_t bc, float *yo, float *uo, float *vo) {
         const float32x4_t rf = vcvtq_f32_u32(vmovl_u16(rc));
         const float32x4_t gf = vcvtq_f32_u32(vmovl_u16(gc));
         const float32x4_t bf = vcvtq_f32_u32(vmovl_u16(bc));
-        const float32x4_t y = vsubq_f32(
-            vaddq_f32(vaddq_f32(vmulq_n_f32(rf, 0.29900f), vmulq_n_f32(gf, 0.58700f)),
-                      vmulq_n_f32(bf, 0.11400f)),
-            vdupq_n_f32(128.f));
-        const float32x4_t u = vaddq_f32(
-            vaddq_f32(vmulq_n_f32(rf, -0.16874f), vmulq_n_f32(gf, -0.33126f)),
-            vmulq_n_f32(bf, 0.50000f));
-        const float32x4_t v = vaddq_f32(
-            vaddq_f32(vmulq_n_f32(rf, 0.50000f), vmulq_n_f32(gf, -0.41869f)),
-            vmulq_n_f32(bf, -0.08131f));
+        const float32x4_t y = vfmaq_n_f32(
+            vfmaq_n_f32(vfmaq_n_f32(c_neg128, rf, 0.29900f), gf, 0.58700f), bf, 0.11400f);
+        const float32x4_t u = vfmaq_n_f32(
+            vfmaq_n_f32(vmulq_n_f32(rf, -0.16874f), gf, -0.33126f), bf, 0.50000f);
+        const float32x4_t v = vfmaq_n_f32(
+            vfmaq_n_f32(vmulq_n_f32(rf, 0.50000f), gf, -0.41869f), bf, -0.08131f);
         vst1q_f32(yo, y);
         vst1q_f32(uo, u);
         vst1q_f32(vo, v);
@@ -2747,7 +3389,7 @@ void write_jpeg_streaming(const uint16_t *rgba, uint32_t w, uint32_t h, uint32_t
     const bool subsample = q <= 90;
     const int qscale = q < 50 ? 5000 / q : 200 - q * 2;
     uint8_t YTable[64], UVTable[64];
-    float fdtbl_Y[64], fdtbl_UV[64];
+    alignas(16) float fdtbl_Y[64], fdtbl_UV[64];
     for (int i = 0; i < 64; ++i) {
         const int yti = (YQT[i] * qscale + 50) / 100;
         const int uvti = (UVQT[i] * qscale + 50) / 100;
@@ -2756,8 +3398,14 @@ void write_jpeg_streaming(const uint16_t *rgba, uint32_t w, uint32_t h, uint32_t
     }
     for (int row = 0, k = 0; row < 8; ++row) {
         for (int col = 0; col < 8; ++col, ++k) {
-            fdtbl_Y[k] = 1.f / (YTable[kZigZag[k]] * aasf[row] * aasf[col]);
-            fdtbl_UV[k] = 1.f / (UVTable[kZigZag[k]] * aasf[row] * aasf[col]);
+#if defined(__ARM_NEON) || defined(__aarch64__)
+            // Pre-transpose fdtbl so the single-transpose NEON 2D DCT (yielding D^T) matches YQT[row,col] exactly!
+            const int dst_k = col * 8 + row;
+#else
+            const int dst_k = k;
+#endif
+            fdtbl_Y[dst_k] = 1.f / (YTable[kZigZag[k]] * aasf[row] * aasf[col]);
+            fdtbl_UV[dst_k] = 1.f / (UVTable[kZigZag[k]] * aasf[row] * aasf[col]);
         }
     }
 
@@ -2848,16 +3496,13 @@ void write_jpeg_streaming(const uint16_t *rgba, uint32_t w, uint32_t h, uint32_t
     writer.write(kSos, sizeof kSos);
 
     std::vector<std::vector<uint8_t>> stripe_bytes(num_stripes);
-    std::atomic<uint32_t> next{0};
-    std::exception_ptr fatal;
-    std::mutex fatal_mu;
 
     auto encode_stripe = [&](uint32_t s) {
         const uint32_t mcu_y0 = s * strip_mcu_rows;
         const uint32_t mcu_y1 = std::min(mcu_rows, mcu_y0 + strip_mcu_rows);
         JpgBitWriter bw;
         const size_t approx_pixels = size_t(mcu_y1 - mcu_y0) * mcu_h * w;
-        bw.out.reserve(std::max<size_t>(4096, approx_pixels / 2));
+        bw.reserve(std::max<size_t>(4096, approx_pixels / 2));
 
         int dc_y = 0, dc_u = 0, dc_v = 0;
         const uint32_t w_edge = w - 1, h_edge = h - 1;
@@ -2895,14 +3540,9 @@ void write_jpeg_streaming(const uint16_t *rgba, uint32_t w, uint32_t h, uint32_t
                     dc_y = jpg_process_du(bw, Y + 8,   16, fdtbl_Y, dc_y, YDC_HT, YAC_HT);
                     dc_y = jpg_process_du(bw, Y + 128, 16, fdtbl_Y, dc_y, YDC_HT, YAC_HT);
                     dc_y = jpg_process_du(bw, Y + 136, 16, fdtbl_Y, dc_y, YDC_HT, YAC_HT);
-                    float subU[64], subV[64];
-                    for (int yy = 0, pos = 0; yy < 8; ++yy) {
-                        for (int xx = 0; xx < 8; ++xx, ++pos) {
-                            const int j = yy * 32 + xx * 2;
-                            subU[pos] = (U[j] + U[j + 1] + U[j + 16] + U[j + 17]) * 0.25f;
-                            subV[pos] = (V[j] + V[j + 1] + V[j + 16] + V[j + 17]) * 0.25f;
-                        }
-                    }
+                    alignas(16) float subU[64], subV[64];
+                    jpg_subsample_16x16_to_8x8(U, subU);
+                    jpg_subsample_16x16_to_8x8(V, subV);
                     dc_u = jpg_process_du(bw, subU, 8, fdtbl_UV, dc_u, UVDC_HT, UVAC_HT);
                     dc_v = jpg_process_du(bw, subV, 8, fdtbl_UV, dc_v, UVDC_HT, UVAC_HT);
                 }
@@ -2943,39 +3583,18 @@ void write_jpeg_streaming(const uint16_t *rgba, uint32_t w, uint32_t h, uint32_t
         }
         bw.flush_align();
         if (s + 1 < num_stripes) {
-            bw.out.push_back(0xFF);
-            bw.out.push_back(uint8_t(0xD0 + (s & 7)));
+            bw.push_raw(0xFF);
+            bw.push_raw(uint8_t(0xD0 + (s & 7)));
         }
-        stripe_bytes[s] = std::move(bw.out);
+        stripe_bytes[s] = bw.take();
     };
 
     if (num_stripes <= 1) {
         encode_stripe(0);
     } else {
-        const uint32_t count = std::min(workers, num_stripes);
-        auto worker = [&] {
-            try {
-                for (;;) {
-                    const uint32_t s = next.fetch_add(1, std::memory_order_relaxed);
-                    if (s >= num_stripes) return;
-                    encode_stripe(s);
-                }
-            } catch (...) {
-                std::lock_guard<std::mutex> lock(fatal_mu);
-                if (!fatal) fatal = std::current_exception();
-            }
-        };
-        std::vector<std::thread> pool;
-        for (uint32_t i = 1; i < count; ++i) {
-            try {
-                pool.emplace_back(worker);
-            } catch (const std::system_error &) {
-                break;
-            }
-        }
-        worker();
-        for (auto &th : pool) th.join();
-        if (fatal) std::rethrow_exception(fatal);
+        PersistentWorkerPool::instance().run(num_stripes, 1u, [&](uint32_t s0, uint32_t s1) {
+            for (uint32_t s = s0; s < s1; ++s) encode_stripe(s);
+        });
     }
 
     for (uint32_t s = 0; s < num_stripes; ++s) {
