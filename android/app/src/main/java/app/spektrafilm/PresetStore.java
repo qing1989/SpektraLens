@@ -42,7 +42,7 @@ final class PresetStore {
 
   private static Set<String> lookKeys() {
     Set<String> keys = new LinkedHashSet<>(Arrays.asList(
-        "film_stock", "print_stock", "camera_filter", "paper_grade", "film_format_mm",
+        "film_stock", "film_strength", "print_stock", "camera_filter", "paper_grade", "film_format_mm",
         "exposure_compensation_ev", "scene_highlight_latitude", "scene_shadow_latitude",
         "print_brightness", "m_filter_shift", "y_filter_shift", "preflash_exposure",
         "grain_amount", "halation_amount", "halation_scatter_amount", "halation_boost_ev",

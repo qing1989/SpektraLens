@@ -897,6 +897,7 @@ public final class MainActivity extends Activity {
       }
     }
     putDefault("print_stock", "kodak_portra_endura");
+    putDefault("film_strength", 100);
     putDefault("exposure_compensation_ev", 0);
     putDefault(SceneLatitudePolicy.KEY_HIGHLIGHT, 0);
     putDefault(SceneLatitudePolicy.KEY_SHADOW, 0);
@@ -941,6 +942,7 @@ public final class MainActivity extends Activity {
     return switch (key) {
       case "grain_amount", "halation_amount", "glare_amount", "dir_couplers_amount",
           "halation_scatter_amount", "density_curve_gamma", "date_size", "date_intensity" -> 1;
+      case "film_strength" -> 100;
       case "halation_headroom_ev" -> 4;
       case "grade_vignette_midpoint" -> 50;
       case "edge_amount" -> 6;
@@ -3550,9 +3552,9 @@ public final class MainActivity extends Activity {
         thumbSizePx = dp(thumbSize);
       }
 
-      // 展开态把三根显影滑块固定在右栏底部，滚动网格时也一直可见。
+      // 短窗口让四根滑块跟随画廊滚动，避免固定底栏挤掉胶片网格。
       LinearLayout filmSliderHost = editor;
-      if (wideFilmHeader) {
+      if (wideFilmHeader && editorHeightDp() >= 640) {
         LinearLayout filmFooter = vertical();
         filmFooter.setPadding(dp(16), dp(10), dp(16), dp(8));
         panel.addView(filmFooter, new LinearLayout.LayoutParams(-1, -2));
@@ -3560,19 +3562,14 @@ public final class MainActivity extends Activity {
       } else {
         gap(editor, 12);
       }
-      if (noFilm()) {
-        LinearLayout filmOnlyBox = vertical();
-        slider(filmOnlyBox, "exposure_compensation_ev", "胶片曝光", -3, 3, .1, " EV");
-        slider(filmOnlyBox, SceneLatitudePolicy.KEY_HIGHLIGHT, "高光宽容度", 0, 100, 1, " %");
-        slider(filmOnlyBox, SceneLatitudePolicy.KEY_SHADOW, "暗部宽容度", 0, 100, 1, " %");
-        disableFilmOnlyGroup(filmOnlyBox);
-        add(filmSliderHost, filmOnlyBox, -1, -2);
-      } else {
-        if (monochromeFilm()) blackWhiteFilterChoice();
-        slider(filmSliderHost, "exposure_compensation_ev", "胶片曝光", -3, 3, .1, " EV");
-        slider(filmSliderHost, SceneLatitudePolicy.KEY_HIGHLIGHT, "高光宽容度", 0, 100, 1, " %");
-        slider(filmSliderHost, SceneLatitudePolicy.KEY_SHADOW, "暗部宽容度", 0, 100, 1, " %");
-      }
+      LinearLayout filmControls = vertical();
+      slider(filmControls, "film_strength", "胶片强度", 0, 100, 1, " %");
+      if (monochromeFilm()) blackWhiteFilterChoice(filmControls);
+      slider(filmControls, "exposure_compensation_ev", "胶片曝光", -3, 3, .1, " EV");
+      slider(filmControls, SceneLatitudePolicy.KEY_HIGHLIGHT, "高光宽容度", 0, 100, 1, " %");
+      slider(filmControls, SceneLatitudePolicy.KEY_SHADOW, "暗部宽容度", 0, 100, 1, " %");
+      if (noFilm()) disableFilmOnlyGroup(filmControls);
+      add(filmSliderHost, filmControls, -1, -2);
 
     } else if (selectedTab == 1) {
       if (noFilm()) {
@@ -3880,7 +3877,7 @@ public final class MainActivity extends Activity {
     gap(editor, 12);
   }
 
-  private void blackWhiteFilterChoice() {
+  private void blackWhiteFilterChoice(LinearLayout parent) {
     String[] ids = {"", "w8", "w21", "w25", "w58", "w47"};
     String[] values = {"无", "黄色", "橙色", "红色", "绿色", "蓝色"};
     String[] names = {
@@ -3904,8 +3901,8 @@ public final class MainActivity extends Activity {
     TextView value = text(values[selected], AppStyle.TYPE_MICRO, GOLD);
     AppStyle.setTypeface(value, AppStyle.FONT_SEMIBOLD);
     header.addView(value, new LinearLayout.LayoutParams(-2, -2));
-    add(editor, header, -1, 24);
-    gap(editor, 8);
+    add(parent, header, -1, 24);
+    gap(parent, 8);
 
     LinearLayout rings = horizontal();
     rings.setGravity(Gravity.CENTER_VERTICAL);
@@ -3930,8 +3927,8 @@ public final class MainActivity extends Activity {
       rings.addView(dot, dlp);
     }
     rings.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
-    add(editor, rings, -1, 30);
-    gap(editor, 10);
+    add(parent, rings, -1, 30);
+    gap(parent, 10);
   }
 
   private void paperGradeChoice() {

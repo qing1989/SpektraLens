@@ -52,12 +52,14 @@ FoliageGateMap build_foliage_gate_srgb16(const uint16_t *rgba, uint32_t width, u
                                          uint32_t stride);
 void parallel_for(uint32_t count, uint32_t chunk,
                   const std::function<void(uint32_t, uint32_t)> &fn);
+float film_strength_ratio(const spk::Json &edits);
+// The optional original is the ungraded sRGB16 source, before orientation/crop edits.
 Image16 apply_edits(const uint16_t *rgba, uint32_t width, uint32_t height, uint32_t stride,
                     const spk::Json &edits, bool transparent_frame = false,
                     const FoliageGateMap *foliage_gate = nullptr,
                     const std::string &resources = "",
                     PreviewAnalysis *analysis = nullptr,
-                    bool analysis_only = false);
+                    bool analysis_only = false, const Image16 *original = nullptr);
 struct HdrExportResult {
     Image16 sdr;
     uint32_t gain_width = 0, gain_height = 0;
@@ -74,7 +76,7 @@ HdrExportResult apply_edits_hdr_gainmap(const uint16_t *src_sdr, const uint16_t 
                                         bool transparent_frame = false,
                                         const FoliageGateMap *foliage_gate = nullptr,
                                         const std::string &resources = "",
-                                        bool synthetic_highlight = false);
+                                        bool synthetic_highlight = false, const Image16 *original = nullptr);
 bool is_identity_edits(const spk::Json &edits, const FoliageGateMap *foliage_gate = nullptr);
 spk::Json output_dimensions(uint32_t width, uint32_t height, const spk::Json &edits);
 void write_image_strided(const uint16_t *rgba, uint32_t width, uint32_t height, uint32_t stride,

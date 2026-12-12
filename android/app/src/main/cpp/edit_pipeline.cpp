@@ -1685,14 +1685,20 @@ bool date_active(const spk::Json &edits) {
 bool identity_non_geometry(const spk::Json &edits, const Grade &grade, bool frame_identity,
                            const LightLeak &leak, const SeasonalOverlay &seasonal,
                            const FoliageGateMap *foliage_gate) {
-    const bool silver_edr = edits.at("silver_highlight_edr").as_bool();
+    const bool silver_edr = edits.at("silver_highlight_edr").as_bool() && film_strength_ratio(edits) > 0.f;
     const bool guard = !silver_edr && foliage_gate && foliage_gate->active();
     return !silver_edr && !guard && grade.identity() && frame_identity
         && !composite_active(edits) && !date_active(edits) && !leak.active() && !seasonal.active();
 }
 }  // namespace
 
+float film_strength_ratio(const spk::Json &edits) {
+    return num(edits, "film_strength", 100.f, 0.f, 100.f) / 100.f;
+}
+
 bool is_identity_edits(const spk::Json &edits, const FoliageGateMap *foliage_gate) {
+    const float strength = film_strength_ratio(edits);
+    if (strength > 0.f && strength < 1.f) return false;
     const float gx = num(edits, "geo_x", 0, 0, .999);
     const float gy = num(edits, "geo_y", 0, 0, .999);
     const float gw = num(edits, "geo_w", 1, .001, 1);
@@ -1847,11 +1853,37 @@ static void analyze_photo(PreviewAnalysis &analysis, const Image16 &image,
     }
 }
 
+static inline void sample_srgb16(const uint16_t *pixels, uint32_t w, uint32_t h,
+                                 uint32_t stride, double x, double y, float c[3]) {
+    x = std::clamp(x, 0., double(w - 1));
+    y = std::clamp(y, 0., double(h - 1));
+    const uint32_t x0 = uint32_t(x), y0 = uint32_t(y);
+    const auto *p00 = pixels + (size_t(y0) * stride + x0) * 4;
+    const float fx = float(x - x0), fy = float(y - y0);
+    if (fx == 0.f && fy == 0.f) {
+        for (int k = 0; k < 3; ++k) c[k] = p00[k] / 65535.f;
+        return;
+    }
+    const auto *p10 = x0 + 1 < w ? p00 + 4 : p00;
+    const auto *p01 = y0 + 1 < h ? p00 + size_t(stride) * 4 : p00;
+    const auto *p11 = x0 + 1 < w ? p01 + 4 : p01;
+    for (int k = 0; k < 3; ++k) {
+        float a = p00[k] * (1 - fx) + p10[k] * fx;
+        float b = p01[k] * (1 - fx) + p11[k] * fx;
+        c[k] = (a * (1 - fy) + b * fy) / 65535.f;
+    }
+}
+
 static Image16 apply_edits_impl(const uint16_t *pixels, uint32_t w, uint32_t h, uint32_t stride,
                                 const spk::Json &edits, bool transparent_frame,
                                 const FoliageGateMap *foliage_gate, const std::string &resources,
                                 PreviewAnalysis *analysis, bool analysis_only,
-                                DateCoverage *date_cov) {
+                                DateCoverage *date_cov, const Image16 *original) {
+    const float strength = film_strength_ratio(edits);
+    const bool blend = original && strength < 1.f;
+    if (blend && (!original->width || !original->height ||
+                  original->rgba.size() < size_t(original->width) * original->height * 4))
+        throw std::runtime_error("Missing original for film strength");
     if (!w || !h || !pixels)
         throw std::runtime_error("No rendered pixels");
     Geometry geo(edits, w, h);
@@ -1859,13 +1891,13 @@ static Image16 apply_edits_impl(const uint16_t *pixels, uint32_t w, uint32_t h, 
     FrameLayout f(geo.out_w, geo.out_h, edits);
     LightLeak leak(edits);
     SeasonalOverlay seasonal(edits);
-    const bool silver_edr = edits.at("silver_highlight_edr").as_bool();
+    const bool silver_edr = edits.at("silver_highlight_edr").as_bool() && film_strength_ratio(edits) > 0.f;
     const bool guard = !silver_edr && foliage_gate && foliage_gate->active();
     if (uint64_t(f.width) * f.height > 300000000ull)
         throw std::runtime_error("Edited output exceeds 300 megapixels");
     // Keep this predicate in sync with every visual key consumed below. A new overlay or
     // crop field must make identity() false, otherwise the fast path would silently skip it.
-    if (identity_geometry(geo) &&
+    if (!blend && identity_geometry(geo) &&
         identity_non_geometry(edits, grade, f.identity(), leak, seasonal, foliage_gate)) {
         Image16 out;
         out.width = w;
@@ -1927,14 +1959,14 @@ static Image16 apply_edits_impl(const uint16_t *pixels, uint32_t w, uint32_t h, 
         }
     }
     const bool id_geo = identity_geometry(geo);
-    if (id_geo && !silver_edr && !guard && grade.identity()) {
+    if (id_geo && !blend && !silver_edr && !guard && grade.identity()) {
         const size_t row_values = size_t(w) * 4;
         for_each_row(h, w, [&](uint32_t y) {
             auto *dst = &out.rgba[(size_t(y + f.top) * out.width + f.left) * 4];
             std::memcpy(dst, pixels + size_t(y) * stride * 4, row_values * sizeof(uint16_t));
             for (size_t i = 3; i < row_values; i += 4) dst[i] = 65535;
         });
-    } else if (id_geo) {
+    } else if (id_geo && !blend) {
         constexpr float inv65535 = 1.f / 65535.f;
         const float inv_w = 1.f / float(w), inv_h = 1.f / float(h);
         const bool grade_active = !grade.identity();
@@ -2033,27 +2065,28 @@ static Image16 apply_edits_impl(const uint16_t *pixels, uint32_t w, uint32_t h, 
             const float ny = (y + .5f) * inv_h;
             auto *dst = &out.rgba[(size_t(y + f.top) * out.width + f.left) * 4];
             for (uint32_t x = 0; x < geo.out_w; x++, dst += 4) {
-                double sx, sy;
-                geo.sample(x, y, sx, sy);
+                double sx = x, sy = y;
+                if (!id_geo) geo.sample(x, y, sx, sy);
                 sx = std::clamp(sx, 0., double(w - 1));
                 sy = std::clamp(sy, 0., double(h - 1));
-                uint32_t x0 = uint32_t(sx), y0 = uint32_t(sy), x1 = std::min(x0 + 1, w - 1),
-                         y1 = std::min(y0 + 1, h - 1);
-                float fx = float(sx - x0), fy = float(sy - y0), c[3];
-                const auto *p00 = pixels + (size_t(y0) * stride + x0) * 4;
-                const auto *p10 = pixels + (size_t(y0) * stride + x1) * 4;
-                const auto *p01 = pixels + (size_t(y1) * stride + x0) * 4;
-                const auto *p11 = pixels + (size_t(y1) * stride + x1) * 4;
-                for (int k = 0; k < 3; k++) {
-                    float a = p00[k] * (1 - fx) + p10[k] * fx;
-                    float b = p01[k] * (1 - fx) + p11[k] * fx;
-                    c[k] = (a * (1 - fy) + b * fy) / 65535.f;
-                }
+                float c[3];
+                sample_srgb16(pixels, w, h, stride, sx, sy, c);
                 if (silver_edr) apply_silver_highlight_edr(c);
                 if (guard) {
                     float w_src, h_src;
                     if (sample_foliage_gate(*foliage_gate, sx, sy, w, h, w_src, h_src))
                         apply_foliage_guard_pixel(c, w_src, h_src);
+                }
+                // Blend the two aligned scans before user grading. Reuse the output pass
+                // instead of allocating a second full-size intermediate for large exports.
+                if (blend) {
+                    float src[3];
+                    const double ox = (sx + .5) * original->width / w - .5;
+                    const double oy = (sy + .5) * original->height / h - .5;
+                    sample_srgb16(original->rgba.data(), original->width, original->height,
+                                  original->width, ox, oy, src);
+                    for (int k = 0; k < 3; ++k)
+                        c[k] = src[k] * (1.f - strength) + c[k] * strength;
                 }
                 grade.apply(c, (x + .5f) * inv_w, ny);
                 dst[0] = quant(c[0]);
@@ -2099,16 +2132,17 @@ static Image16 apply_edits_impl(const uint16_t *pixels, uint32_t w, uint32_t h, 
 Image16 apply_edits(const uint16_t *pixels, uint32_t w, uint32_t h, uint32_t stride,
                     const spk::Json &edits, bool transparent_frame,
                     const FoliageGateMap *foliage_gate, const std::string &resources,
-                    PreviewAnalysis *analysis, bool analysis_only) {
+                    PreviewAnalysis *analysis, bool analysis_only, const Image16 *original) {
     return apply_edits_impl(pixels, w, h, stride, edits, transparent_frame, foliage_gate,
-                            resources, analysis, analysis_only, nullptr);
+                            resources, analysis, analysis_only, nullptr, original);
 }
 
 HdrExportResult apply_edits_hdr_gainmap(const uint16_t *src_sdr, const uint16_t *src_hdr,
                                         uint32_t w, uint32_t h, uint32_t stride,
                                         const spk::Json &edits, double ratio_max,
                                         bool transparent_frame, const FoliageGateMap *foliage_gate,
-                                        const std::string &resources, bool synthetic_highlight) {
+                                        const std::string &resources, bool synthetic_highlight,
+                                        const Image16 *original) {
     if (!src_sdr || !w || !h)
         throw std::runtime_error("No rendered pixels");
     if (!(ratio_max > 1.0))
@@ -2119,7 +2153,7 @@ HdrExportResult apply_edits_hdr_gainmap(const uint16_t *src_sdr, const uint16_t 
     DateCoverage date_cov;
     HdrExportResult result;
     result.sdr = apply_edits_impl(src_sdr, w, h, stride, edits, transparent_frame, foliage_gate,
-                                  resources, nullptr, false, &date_cov);
+                                  resources, nullptr, false, &date_cov, original);
     const uint32_t gw = (result.sdr.width + 3) / 4;
     const uint32_t gh = (result.sdr.height + 3) / 4;
     result.gain_width = gw;
@@ -2133,10 +2167,11 @@ HdrExportResult apply_edits_hdr_gainmap(const uint16_t *src_sdr, const uint16_t 
     LightLeak leak(edits);
     SeasonalOverlay seasonal(edits);
     const bool id_geo = identity_geometry(geo);
-    const bool silver_edr = edits.at("silver_highlight_edr").as_bool();
+    const bool silver_edr = edits.at("silver_highlight_edr").as_bool() && film_strength_ratio(edits) > 0.f;
     const bool guard = !silver_edr && foliage_gate && foliage_gate->active();
     const bool has_date = !date_cov.weight.empty();
-    const bool sdr_photo_unchanged = id_geo && !silver_edr && !guard && grade.identity() &&
+    const float strength = original ? film_strength_ratio(edits) : 1.f;
+    const bool sdr_photo_unchanged = strength == 1.f && id_geo && !silver_edr && !guard && grade.identity() &&
         !leak.active() && !seasonal.active() && !has_date && f.film == FilmBorder::None;
     const auto &lut = silver_edr_lut();
     const double inv_log = 1.0 / std::log(ratio_max);
@@ -2249,6 +2284,12 @@ HdrExportResult apply_edits_hdr_gainmap(const uint16_t *src_sdr, const uint16_t 
                             const float grade_gate = smooth(.10f, .35f, dst_peak);
                             ratio = 1.f + (raw_ratio - 1.f) * grade_gate;
                         }
+                    }
+                    // At zero strength the original uses the synthetic highlight shoulder.
+                    // Fade the print gain towards that same endpoint with the SDR image.
+                    if (!synthetic_highlight && strength < 1.f) {
+                        const float base = 1.f + .95f * smooth(.62f, .98f, dst_y);
+                        ratio = base + (ratio - base) * strength;
                     }
                     if (ratio > 1.0001f && has_date) {
                         const uint8_t dw = date_cov.sample(int(x), int(y));

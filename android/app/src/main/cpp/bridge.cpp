@@ -432,7 +432,7 @@ mobile::Image16 render_edit(Context *c, const std::string &p, const spk::Json &e
                           bool cache_preview = false,
                           bool analysis_only = false) {
     if (full) c->clear_preview();
-    if (is_no_film_params(p)) {
+    if (is_no_film_params(p) || mobile::film_strength_ratio(edits) == 0.f) {
         if (c->source_srgb16.rgba.empty()) throw std::runtime_error("No photograph loaded");
         if (timings) {
             timings->set("set_params_ms", spk::Json(0.0));
@@ -456,7 +456,8 @@ mobile::Image16 render_edit(Context *c, const std::string &p, const spk::Json &e
         auto start = Clock::now();
         auto out = mobile::apply_edits(source.rgba16, source.width, source.height,
                                        source.row_stride_px, edits, transparent_frame,
-                                       foliage_gate, c->resources, analysis, analysis_only);
+                                       foliage_gate, c->resources, analysis, analysis_only,
+                                       &c->source_srgb16);
         if (timings) timings->set("edits_ms", spk::Json(elapsed_ms(start)));
         return out;
     };
@@ -537,7 +538,7 @@ void put_pair_stats(const spk_result &sdr, const spk_result &hdr, spk::Json *tim
 mobile::HdrExportResult render_edit_hdr(Context *c, const std::string &p, const spk::Json &edits,
                                         spk::Json *timings) {
     c->clear_preview();
-    if (is_no_film_params(p)) {
+    if (is_no_film_params(p) || mobile::film_strength_ratio(edits) == 0.f) {
         if (c->source_srgb16.rgba.empty()) throw std::runtime_error("No photograph loaded");
         if (timings) {
             timings->set("spectral_ms", spk::Json(0.0));
@@ -580,7 +581,7 @@ mobile::HdrExportResult render_edit_hdr(Context *c, const std::string &p, const 
         start = Clock::now();
         auto out = mobile::apply_edits_hdr_gainmap(
             s.rgba16, hdr_ptr, s.width, s.height, s.row_stride_px, edits,
-            kHdrRatioMax, false, gate, c->resources, synthetic);
+            kHdrRatioMax, false, gate, c->resources, synthetic, &c->source_srgb16);
         if (timings) timings->set("edits_ms", spk::Json(elapsed_ms(start)));
         spk_result_free(&s);
         spk_result_free(&h);
@@ -867,7 +868,7 @@ std::string export_sdr_result(Context *c, const std::string &p_str, const spk::J
     uint64_t out_bytes = 0;
     const bool want_sha = j.at("export_compute_sha256").as_bool(false);
     std::string *sha_out = want_sha ? &sha_hex : nullptr;
-    const bool no_film = is_no_film_params(p_str);
+    const bool no_film = is_no_film_params(p_str) || mobile::film_strength_ratio(j) == 0.f;
     const bool need_gate = !no_film && !is_monochrome_params(p_str, j);
     if (need_gate) ensure_foliage_gate(c);
     const mobile::FoliageGateMap *gate = need_gate ? &c->foliage_gate : nullptr;

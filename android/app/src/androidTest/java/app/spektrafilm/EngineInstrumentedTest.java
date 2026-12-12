@@ -143,9 +143,81 @@ public final class EngineInstrumentedTest extends InstrumentationTestCase {
     valid.recycle();
   }
 
+  public void testFilmStrengthPreviewAndExport() throws Exception {
+    Bitmap input = chart();
+    String film = params("{}");
+    NativeEngine.open(engine, input, film);
+    String half = "{\"film_strength\":50}";
+    Bitmap full = NativeEngine.renderEdited(engine, film, "{}", false, true);
+    Bitmap mid = NativeEngine.renderAnalyzed(engine, film, half, new int[772], true);
+    Bitmap zero = NativeEngine.renderEdited(engine, film, "{\"film_strength\":0}", false, true);
+    assertEquals(0, differences(input, zero));
+    assertTrue(differences(mid, full) > 100);
+    assertTrue(differences(mid, zero) > 100);
+    for (int y = 0; y < mid.getHeight(); ++y)
+      for (int x = 0; x < mid.getWidth(); ++x)
+        for (int shift = 0; shift <= 16; shift += 8) {
+          int expected = ((zero.getPixel(x, y) >> shift & 255) + (full.getPixel(x, y) >> shift & 255));
+          assertTrue(Math.abs(2 * (mid.getPixel(x, y) >> shift & 255) - expected) <= 2);
+        }
+    Bitmap restored = NativeEngine.renderEdited(engine, film, "{\"film_strength\":100}", false, true);
+    assertEquals(0, differences(full, restored));
+    Bitmap target = NativeEngine.renderEdited(engine, film, half, true);
+    File dir = getInstrumentation().getTargetContext().getCacheDir();
+    for (String format : new String[] {"jpeg", "png", "tiff"}) {
+      File file = new File(dir, "strength." + format);
+      try {
+        NativeEngine.exportImage(engine, film, half, file.getAbsolutePath(), format);
+        Bitmap saved = RasterDecoder.decode(file, 0).bitmap;
+        assertEquals(target.getWidth(), saved.getWidth());
+        assertEquals(target.getHeight(), saved.getHeight());
+        assertTrue(Math.abs(brightness(saved) - brightness(target)) <= 1);
+        int maxError = 0;
+        for (int y = 0; y < target.getHeight(); ++y)
+          for (int x = 0; x < target.getWidth(); ++x)
+            for (int shift = 0; shift <= 16; shift += 8)
+              maxError = Math.max(maxError, Math.abs((target.getPixel(x, y) >> shift & 255)
+                  - (saved.getPixel(x, y) >> shift & 255)));
+        android.os.Bundle report = new android.os.Bundle();
+        report.putString("stream", format + " maxError=" + maxError
+            + " differingPixels=" + differences(target, saved) + "\n");
+        getInstrumentation().sendStatus(0, report);
+        // ImageDecoder can round PNG16 to an adjacent 8-bit code. The TIFF decoder
+        // uses the same conversion as the renderer. JPEG is lossy on this chart.
+        int limit = format.equals("jpeg") ? 12 : format.equals("png") ? 1 : 0;
+        assertTrue(format + " max error " + maxError, maxError <= limit);
+        assertTrue(differences(input, saved) > 100);
+        saved.recycle();
+      } finally {
+        file.delete();
+      }
+    }
+    File prefix = new File(dir, "strength-hdr");
+    try {
+      JSONObject layers = new JSONObject(
+          NativeEngine.exportImage(engine, film, half, prefix.getPath(), "hdr"));
+      byte[] rgb = java.nio.file.Files.readAllBytes(new File(layers.getString("sdr_path")).toPath());
+      assertEquals(target.getWidth() * target.getHeight() * 3, rgb.length);
+      int offset = 0;
+      for (int y = 0; y < target.getHeight(); ++y)
+        for (int x = 0; x < target.getWidth(); ++x)
+          for (int shift = 16; shift >= 0; shift -= 8)
+            assertTrue(Math.abs((rgb[offset++] & 255) - (target.getPixel(x, y) >> shift & 255)) <= 1);
+      assertTrue(new File(layers.getString("gainmap_path")).length() > 0);
+    } finally {
+      for (String suffix : new String[] {".sdr.rgb8", ".gainmap.gray8", ".exif.bin"})
+        new File(prefix.getPath() + suffix).delete();
+    }
+    String mono = stockParams("kodak_tmax_p3200", FilmStockPolicy.SILVER_PAPER, false);
+    Bitmap bw = NativeEngine.renderEdited(engine, mono,
+        "{\"film_strength\":0,\"silver_highlight_edr\":true}", true);
+    assertEquals(0, differences(input, bw));
+    for (Bitmap b : new Bitmap[] {input, full, mid, zero, restored, target, bw}) b.recycle();
+  }
+
   public void testDirectPresetIsolation() throws Exception {
     JSONObject src = new JSONObject().put("film_stock", "kodak_tmax_p3200")
-        .put("hsl_green_hue", 14).put("grade_white", 8).put("balance_master_luminance", 5)
+        .put("film_strength", 42).put("hsl_green_hue", 14).put("grade_white", 8).put("balance_master_luminance", 5)
         .put("edge_style", "super_8").put("edge_frame_number", 6)
         .put("half_frame_photo", "private").put("geo_w", .25).put("source_make", "private");
     for (boolean border : new boolean[] {true, false}) {
@@ -159,6 +231,7 @@ public final class EngineInstrumentedTest extends InstrumentationTestCase {
           .put("geo_w", .75);
       PresetStore.applyTo(restored, target);
       assertFalse(target.has("grade_contrast"));
+      assertEquals(42, target.getInt("film_strength"));
       assertEquals(14, target.getInt("hsl_green_hue"));
       assertEquals(8, target.getInt("grade_white"));
       assertEquals(5, target.getInt("balance_master_luminance"));

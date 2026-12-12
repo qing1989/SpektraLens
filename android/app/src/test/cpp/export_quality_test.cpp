@@ -1057,6 +1057,56 @@ static void test_preview_analysis() {
     std::cout << "Preview RGB analysis: bins, rotated crop, light leak and unchanged composition\n";
 }
 
+void check_film_strength() {
+    constexpr uint32_t w = 32, h = 16, stride = w + 3;
+    mobile::Image16 original;
+    original.width = w;
+    original.height = h;
+    original.rgba.assign(w * h * 4, 65535);
+    std::vector<uint16_t> film(stride * h * 4, 65535), hdr(stride * h * 4, 14000);
+    for (uint32_t y = 0; y < h; ++y)
+        for (uint32_t x = 0; x < w; ++x)
+            for (int k = 0; k < 3; ++k) {
+                original.rgba[(y * w + x) * 4 + k] = 4000 + 500 * x + 200 * y;
+                film[(y * stride + x) * 4 + k] = 38000 + 200 * x;
+            }
+    auto edits = spk::Json::object();
+    auto render = [&]() {
+        return mobile::apply_edits(film.data(), w, h, stride, edits, false, nullptr,
+                                   "", nullptr, false, &original);
+    };
+    const auto full = render();
+    edits.set("film_strength", spk::Json(100.0));
+    check(render().rgba == full.rgba, "Legacy strength must be 100%");
+    edits.set("film_strength", spk::Json(-1.0));
+    check(render().rgba == original.rgba, "Zero strength must keep original");
+    edits.set("film_strength", spk::Json(50.0));
+    check(!mobile::is_identity_edits(edits), "Partial film strength cannot bypass blending");
+    const auto half = render();
+    for (size_t i = 0; i < half.rgba.size(); ++i)
+        check(half.rgba[i] == (original.rgba[i] + full.rgba[i]) / 2, "Strength midpoint");
+    auto pair = mobile::apply_edits_hdr_gainmap(film.data(), hdr.data(), w, h, stride,
+        edits, 4.0, false, nullptr, "", false, &original);
+    check(pair.sdr.rgba == half.rgba, "HDR and SDR must share the strength-adjusted base");
+    check(*std::max_element(pair.gain_gray8.begin(), pair.gain_gray8.end()) > 0, "Missing HDR gain");
+    edits.set("geo_turns", spk::Json(1.0));
+    edits.set("geo_w", spk::Json(.5));
+    edits.set("grade_exposure", spk::Json(.4));
+    auto ref = mobile::apply_edits(half.rgba.data(), w, h, w, edits);
+    auto actual = render();
+    check(actual.width == ref.width && actual.height == ref.height, "Strength changed crop size");
+    for (size_t i = 0; i < ref.rgba.size(); ++i)
+        check(std::abs(int(actual.rgba[i]) - int(ref.rgba[i])) <= 1, "Misaligned strength crop");
+    original.width = 1;
+    original.height = 1;
+    original.rgba = {2000, 3000, 4000, 65535};
+    edits = spk::Json::object();
+    edits.set("film_strength", spk::Json(50.0));
+    auto scaled = render();
+    check(scaled.rgba[0] == 20000 && scaled.rgba.back() == 65535, "Preview resampling");
+    std::cout << "Film strength: endpoints, strided blend, HDR, geometry and scale passed\n";
+}
+
 void check_synthetic_hdr() {
     const double ratio_max = std::pow(2.0, 1.4);
 
@@ -2064,6 +2114,7 @@ int main(int argc, char **argv) {
         }
 
         check_hdr_edit(directory);
+        check_film_strength();
         check_synthetic_hdr();
         check_engine_hdr_params(argv[1]);
         check_fast_codecs(directory, argv[1]);
