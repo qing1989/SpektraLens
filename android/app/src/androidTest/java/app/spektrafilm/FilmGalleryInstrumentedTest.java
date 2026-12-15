@@ -88,6 +88,19 @@ public final class FilmGalleryInstrumentedTest
         () -> (Boolean) field("ready") && field("source") != null);
   }
 
+  @Override
+  protected void tearDown() throws Exception {
+    try {
+      // finish() is asynchronous. Do not let this editor claim the next test's renderer.
+      if (activity != null) {
+        main(activity::finish);
+        await("Previous editor released its renderer", activity::isDestroyed);
+      }
+    } finally {
+      super.tearDown();
+    }
+  }
+
   private Map<String, Bitmap> cache() throws Exception {
     return (Map<String, Bitmap>) field("filmThumbs");
   }
@@ -113,7 +126,7 @@ public final class FilmGalleryInstrumentedTest
     HorizontalScrollView scroll = (HorizontalScrollView) field("filmScrollRef");
     List<String> stocks = (List<String>) field("thumbStocksRef");
     int stride = (Integer) field("thumbStridePx"), size = (Integer) field("thumbSizePx");
-    int margin = Math.round(60 * activity.getResources().getDisplayMetrics().density);
+    int margin = Math.round(160 * activity.getResources().getDisplayMetrics().density);
     int left = scroll.getScrollX() - margin, right = scroll.getScrollX() + scroll.getWidth() + margin;
     for (int i = 0; i < stocks.size(); i++)
       if (!FilmStockPolicy.isNone(stocks.get(i)) && i * stride + size >= left
@@ -225,10 +238,24 @@ public final class FilmGalleryInstrumentedTest
         (long) read(() -> (Long) field("thumbRenderCount")));
   }
 
+  private android.os.Bundle lastOpenArgs() throws Exception {
+    Field last = SpectralRenderer.class.getDeclaredField("lastOpenState");
+    last.setAccessible(true);
+    Object state = last.get(field("renderer"));
+    Field args = state.getClass().getDeclaredField("args");
+    args.setAccessible(true);
+    return (android.os.Bundle) args.get(state);
+  }
+
   public void testSquareCardsSelectionCurrentPhotoAndLazyScroll() throws Exception {
     importPhoto(false);
     int initial = read(() -> cache().size());
-    assertTrue("Only visible cards plus small buffer rendered", initial >= 3 && initial <= 6);
+    int limit = read(() -> {
+      HorizontalScrollView strip = (HorizontalScrollView) field("filmScrollRef");
+      int margin = Math.round(160 * activity.getResources().getDisplayMetrics().density);
+      return 1 + (strip.getWidth() + margin) / (Integer) field("thumbStridePx");
+    });
+    assertTrue("Only visible cards plus prefetch rendered: " + initial, initial >= 3 && initial <= limit);
     main(
         () -> {
           try {
@@ -253,19 +280,19 @@ public final class FilmGalleryInstrumentedTest
                 assertEquals(
                     "Gold selection stroke",
                     AppStyle.GOLD,
-                    pixels.getPixel(pixels.getWidth() / 2, 1));
+                    pixels.getPixel(pixels.getWidth() / 2, Math.round(2 * activity.getResources().getDisplayMetrics().density)));
                 pixels.recycle();
               }
             }
             assertTrue(selected);
-            SpectralRenderer renderer = (SpectralRenderer) field("renderer");
-            Field last = SpectralRenderer.class.getDeclaredField("lastOpen");
-            last.setAccessible(true);
-            android.os.Bundle opened = (android.os.Bundle) last.get(renderer);
-            assertEquals(((File) field("sourceFile")).getAbsolutePath(), opened.getString("path"));
+            assertSame("Gallery uses the current oriented photo", field("source"), field("thumbSource"));
+            android.os.Bundle opened = lastOpenArgs();
+            Bitmap thumbnailSource = opened.getParcelable("bitmap");
+            assertNotNull(thumbnailSource);
+            int sourceEdge = (Integer) call("gallerySourceEdge", new Class<?>[] {});
+            assertEquals(sourceEdge, Math.max(thumbnailSource.getWidth(), thumbnailSource.getHeight()));
             JSONObject open = new JSONObject(opened.getString("params"));
             assertEquals(800, open.getInt("preview_long_edge"));
-            assertEquals(1024, opened.getInt("edge"));
             assertTrue(open.getBoolean("product_defaults"));
             assertNull("Thumbnails invalidate main engine state", field("openedSource"));
             long cacheBytes = 0;
@@ -424,12 +451,10 @@ public final class FilmGalleryInstrumentedTest
     });
     await("Uncached stocks render after editing", () -> cache().size() > beforeScroll && !(Boolean) field("thumbBusy"));
     read(() -> {
-      SpectralRenderer renderer = (SpectralRenderer) field("renderer");
-      Field last = SpectralRenderer.class.getDeclaredField("lastOpen");
-      last.setAccessible(true);
-      JSONObject neutral = new JSONObject(((android.os.Bundle) last.get(renderer)).getString("params"));
+      JSONObject neutral = new JSONObject(lastOpenArgs().getString("params"));
       assertEquals("New gallery entries ignore user exposure", 0.0, neutral.getDouble("exposure_compensation_ev"), 0.0001);
-      assertEquals("New gallery entries retain default grain", 1.0, neutral.getDouble("grain_amount"), 0.0001);
+      assertEquals("New gallery entries retain default grain",
+          FilmStockPolicy.grainAmount(neutral.getString("film_stock"), 1.0), neutral.getDouble("grain_amount"), 0.0001);
       return null;
     });
     Map<String, Bitmap> firstPhoto = read(() -> new HashMap<>(cache()));
@@ -607,18 +632,17 @@ public final class FilmGalleryInstrumentedTest
             View edge = null;
             for (int i = 0; i < cards.getChildCount(); i++) {
               View c = cards.getChildAt(i);
-              if (c.getLeft() < scroll.getWidth() && c.getRight() > scroll.getWidth() - 1) {
-                edge = c;
-                break;
-              }
+              if (c.getLeft() >= scroll.getWidth() - 1) break;
+              edge = c;
             }
-            assertNotNull("A card cut by the right edge exists", edge);
+            assertNotNull("The rightmost visible card exists", edge);
             edge.performClick();
           } catch (Exception e) {
             throw new RuntimeException(e);
           }
         });
-    await("Right-edge tap advances exactly one card", () -> galleryScrollX() > start);
+    int stride = read(() -> (Integer) field("thumbStridePx"));
+    await("Right-edge tap advances exactly one card", () -> galleryScrollX() == start + stride);
   }
 
   /** 每个分类各自记住停留位置：切走再切回回到原处，没动过的分类从第一张开始。 */

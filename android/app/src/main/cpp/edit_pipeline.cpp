@@ -361,20 +361,6 @@ private:
 
 thread_local bool PersistentWorkerPool::in_worker_ = false;
 
-// Full-size exports run these pixel loops over 24-50 MP on the CPU, and every row of those
-// loops is independent. Keep previews and thumbnails on the calling thread so a slider drag
-// never pays synchronization overhead, and reuse the persistent pool for full-size work.
-template <typename Fn>
-static void for_each_row(uint32_t rows, uint32_t width, Fn fn) {
-    if (uint64_t(rows) * width < 2000000ull || rows < 64) {
-        for (uint32_t y = 0; y < rows; ++y) fn(y);
-        return;
-    }
-    PersistentWorkerPool::instance().run(rows, 16u, [&](uint32_t y0, uint32_t y1) {
-        for (uint32_t y = y0; y < y1; ++y) fn(y);
-    });
-}
-
 // Scan-side light added to the developed image. Legacy recipes keep their
 // seeded strength-and-shape render; the fixed presets use a placement slot so
 // "换一个" always changes the picture without a strength slider.
@@ -1455,7 +1441,7 @@ struct CompositeImage {
     int64_t mtime = 0;
     uint64_t file_size = 0;
     uint32_t w = 0, h = 0;
-    std::vector<uint8_t> rgb;  // tightly packed RGB8
+    std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> rgb{nullptr, stbi_image_free};
 };
 
 std::shared_ptr<CompositeImage> load_composite_cached(const std::string &path) {
@@ -1475,19 +1461,14 @@ std::shared_ptr<CompositeImage> load_composite_cached(const std::string &path) {
         }
     }
     int w = 0, h = 0, ch = 0;
-    unsigned char *raw = stbi_load(path.c_str(), &w, &h, &ch, 3);
-    if (!raw || w <= 0 || h <= 0) {
-        if (raw) stbi_image_free(raw);
-        return {};
-    }
     auto img = std::make_shared<CompositeImage>();
+    img->rgb.reset(stbi_load(path.c_str(), &w, &h, &ch, 3));
+    if (!img->rgb || w <= 0 || h <= 0) return {};
     img->path = path;
     img->mtime = int64_t(mtime);
     img->file_size = uint64_t(fsize);
     img->w = uint32_t(w);
     img->h = uint32_t(h);
-    img->rgb.assign(raw, raw + size_t(w) * size_t(h) * 3);
-    stbi_image_free(raw);
     {
         std::lock_guard<std::mutex> lk(cache_mu);
         cached = img;
@@ -1575,7 +1556,7 @@ void apply_composite(Image16 &out, uint32_t left, uint32_t top, uint32_t w, uint
                         c[k] = (w - dw) % 2 ? (pixel[k] + pixel[4 + k]) / 131070.f
                                            : pixel[k] / 65535.f;
                 } else if (has_b) {
-                    sample_rgb8_bilinear(second->rgb.data(), second->w, second->h,
+                    sample_rgb8_bilinear(second->rgb.get(), second->w, second->h,
                                          crop_x0 + fx * crop_w - 0.5f,
                                          crop_y0 + fy * crop_h - 0.5f, c);
                 } else {
@@ -1717,10 +1698,9 @@ bool is_identity_edits(const spk::Json &edits, const FoliageGateMap *foliage_gat
     return identity_non_geometry(edits, grade, frame_identity, leak, seasonal, foliage_gate);
 }
 
-FoliageGateMap build_foliage_gate(const float *rgb, uint32_t width, uint32_t height,
-                                  bool linear_prophoto) {
+template <typename ReadLinear>
+static FoliageGateMap build_gate(uint32_t width, uint32_t height, const ReadLinear &read_linear) {
     FoliageGateMap map;
-    if (!rgb || !width || !height) return map;
     constexpr uint32_t kMaxGateEdge = 2048;
     const uint32_t long_edge = std::max(width, height);
     uint32_t gw = width, gh = height;
@@ -1732,29 +1712,16 @@ FoliageGateMap build_foliage_gate(const float *rgb, uint32_t width, uint32_t hei
     map.width = gw;
     map.height = gh;
     map.data.assign(size_t(gw) * gh * 2, 0);
-    const auto &lut = silver_edr_lut();
     const bool exact = (gw == width && gh == height);
     std::atomic<bool> found{false};
     for_each_row(gh, gw * 4, [&](uint32_t gy) {
         const uint32_t sy = exact ? gy : std::min(height - 1, uint32_t((gy + .5) * double(height) / double(gh)));
-        const float *src_row = rgb + size_t(sy) * width * 3;
         uint8_t *dst_row = &map.data[size_t(gy) * gw * 2];
         bool row_has_green = false;
         for (uint32_t gx = 0; gx < gw; ++gx) {
             const uint32_t sx = exact ? gx : std::min(width - 1, uint32_t((gx + .5) * double(width) / double(gw)));
-            const float *p = src_row + size_t(sx) * 3;
             float r, g, b;
-            if (linear_prophoto) {
-                // Exact SpektraLab ProPhoto RGB -> linear sRGB matrix (Bradford D50 -> D65).
-                const float pr = p[0], pg = p[1], pb = p[2];
-                r = std::max(0.f,  2.03649172f * pr - 0.73759065f * pg - 0.29925987f * pb);
-                g = std::max(0.f, -0.22571798f * pr + 1.22317653f * pg + 0.00272522f * pb);
-                b = std::max(0.f, -0.01054513f * pr - 0.13487985f * pg + 1.14521015f * pb);
-            } else {
-                r = lut.to_lin(p[0]);
-                g = lut.to_lin(p[1]);
-                b = lut.to_lin(p[2]);
-            }
+            read_linear(sx, sy, r, g, b);
             float L_s, a_s, b_s;
             linear_srgb_to_oklab(r, g, b, L_s, a_s, b_s);
             const float c_s = std::hypot(a_s, b_s);
@@ -1778,57 +1745,37 @@ FoliageGateMap build_foliage_gate(const float *rgb, uint32_t width, uint32_t hei
     return map;
 }
 
+FoliageGateMap build_foliage_gate(const float *rgb, uint32_t width, uint32_t height,
+                                  bool linear_prophoto) {
+    if (!rgb || !width || !height) return {};
+    const auto &lut = silver_edr_lut();
+    return build_gate(width, height, [&](uint32_t x, uint32_t y, float &r, float &g, float &b) {
+        const float *p = rgb + (size_t(y) * width + x) * 3;
+        if (linear_prophoto) {
+            // Exact SpektraLab ProPhoto RGB -> linear sRGB matrix (Bradford D50 -> D65).
+            const float pr = p[0], pg = p[1], pb = p[2];
+            r = std::max(0.f,  2.03649172f * pr - 0.73759065f * pg - 0.29925987f * pb);
+            g = std::max(0.f, -0.22571798f * pr + 1.22317653f * pg + 0.00272522f * pb);
+            b = std::max(0.f, -0.01054513f * pr - 0.13487985f * pg + 1.14521015f * pb);
+        } else {
+            r = lut.to_lin(p[0]);
+            g = lut.to_lin(p[1]);
+            b = lut.to_lin(p[2]);
+        }
+    });
+}
+
 FoliageGateMap build_foliage_gate_srgb16(const uint16_t *rgba, uint32_t width, uint32_t height,
                                          uint32_t stride) {
-    FoliageGateMap map;
-    if (!rgba || !width || !height || stride < width) return map;
-    constexpr uint32_t kMaxGateEdge = 2048;
-    const uint32_t long_edge = std::max(width, height);
-    uint32_t gw = width, gh = height;
-    if (long_edge > kMaxGateEdge) {
-        const double scale = double(kMaxGateEdge) / double(long_edge);
-        gw = std::max<uint32_t>(1, uint32_t(std::lround(width * scale)));
-        gh = std::max<uint32_t>(1, uint32_t(std::lround(height * scale)));
-    }
-    map.width = gw;
-    map.height = gh;
-    map.data.assign(size_t(gw) * gh * 2, 0);
+    if (!rgba || !width || !height || stride < width) return {};
     const auto &lut = silver_edr_lut();
-    constexpr float inv65535 = 1.f / 65535.f;
-    const bool exact = (gw == width && gh == height);
-    std::atomic<bool> found{false};
-    for_each_row(gh, gw * 4, [&](uint32_t gy) {
-        const uint32_t sy = exact ? gy : std::min(height - 1, uint32_t((gy + .5) * double(height) / double(gh)));
-        const uint16_t *src_row = rgba + size_t(sy) * stride * 4;
-        uint8_t *dst_row = &map.data[size_t(gy) * gw * 2];
-        bool row_has_green = false;
-        for (uint32_t gx = 0; gx < gw; ++gx) {
-            const uint32_t sx = exact ? gx : std::min(width - 1, uint32_t((gx + .5) * double(width) / double(gw)));
-            const uint16_t *p = src_row + size_t(sx) * 4;
-            const float r = lut.to_lin(p[0] * inv65535);
-            const float g = lut.to_lin(p[1] * inv65535);
-            const float b = lut.to_lin(p[2] * inv65535);
-            float L_s, a_s, b_s;
-            linear_srgb_to_oklab(r, g, b, L_s, a_s, b_s);
-            const float c_s = std::hypot(a_s, b_s);
-            if (c_s <= .018f) continue;
-            float h_s = std::atan2(b_s, a_s) * (180.f / pi);
-            if (h_s < 0.f) h_s += 360.f;
-            if (h_s <= kFoliageHueMin || h_s >= kFoliageHueMin + kFoliageHueSpan) continue;
-            const float w_hue = smooth(102.f, 114.f, h_s) * (1.f - smooth(152.f, 172.f, h_s));
-            const float w_src = w_hue * smooth(.018f, .055f, c_s);
-            const int gq = int(std::lround(sat(w_src) * 255.f));
-            if (gq <= 0) continue;
-            const int hq = int(std::lround(sat((h_s - kFoliageHueMin) / kFoliageHueSpan) * 255.f));
-            dst_row[size_t(gx) * 2] = uint8_t(gq);
-            dst_row[size_t(gx) * 2 + 1] = uint8_t(hq);
-            row_has_green = true;
-        }
-        if (row_has_green) found.store(true, std::memory_order_relaxed);
+    return build_gate(width, height, [&](uint32_t x, uint32_t y, float &r, float &g, float &b) {
+        const uint16_t *p = rgba + (size_t(y) * stride + x) * 4;
+        constexpr float inv65535 = 1.f / 65535.f;
+        r = lut.to_lin(p[0] * inv65535);
+        g = lut.to_lin(p[1] * inv65535);
+        b = lut.to_lin(p[2] * inv65535);
     });
-    map.has_green = found.load(std::memory_order_relaxed);
-    if (!map.has_green) map.clear();
-    return map;
 }
 
 void parallel_for(uint32_t count, uint32_t chunk,
@@ -2455,7 +2402,6 @@ public:
         fp_ = spkhost::open_file(partial_, "wb");
         if (!fp_)
             throw std::runtime_error("cannot create " + spkhost::path_utf8(partial_));
-        io_buf_.resize(256u * 1024u);
         std::setvbuf(fp_, io_buf_.data(), _IOFBF, io_buf_.size());
     }
 
@@ -2474,7 +2420,6 @@ public:
             ::close(owned);
             throw std::runtime_error("cannot open output stream");
         }
-        io_buf_.resize(256u * 1024u);
         std::setvbuf(fp_, io_buf_.data(), _IOFBF, io_buf_.size());
 #endif
     }
@@ -2559,7 +2504,8 @@ private:
     std::filesystem::path target_, partial_;
     bool overwrite_ = false, committed_ = false, is_path_ = true, hash_enabled_ = false;
     std::FILE *fp_ = nullptr;
-    std::vector<char> io_buf_;
+    // Allocate before opening a file or truncating a caller-provided descriptor.
+    std::vector<char> io_buf_ = std::vector<char>(256 * size_t(1024));
     Sha256 sha_;
     uint64_t bytes_written_ = 0;
 };
@@ -2572,7 +2518,7 @@ public:
         v.push_back(0);
         add(tag, 2, uint32_t(v.size()), v);
     }
-    void shorts(uint16_t tag, std::vector<uint16_t> values) {
+    void shorts(uint16_t tag, const std::vector<uint16_t> &values) {
         std::vector<uint8_t> v;
         v.reserve(values.size() * 2);
         for (uint16_t x : values) {

@@ -13,6 +13,7 @@ final class GalleryPaging {
   private final int pageSize;
   private int offset;
   private boolean fullScanUsed;
+  private long previousFirstId = -1;
 
   GalleryPaging(int pageSize) {
     if (pageSize <= 0) throw new IllegalArgumentException("pageSize");
@@ -31,19 +32,15 @@ final class GalleryPaging {
    * @param rows provider rows in the accepted page
    * @param supported rows that passed the format allow-list
    * @param added photos that were not already listed
+   * @param firstRowId first provider ID before filtering unsupported photos or sorting
    */
-  int accept(int rows, int supported, int added) {
-    // Nothing left, or the provider ignored QUERY_ARG_LIMIT and already returned everything.
-    if (rows <= 0 || rows > pageSize) return DONE;
-    if (rows < pageSize) return DONE;
-    if (supported <= 0) {
-      // A whole page of unsupported files (GIF, WebP, vendor formats) is not the end of the album.
-      offset += rows;
-      return MORE;
-    }
-    if (added <= 0) {
-      // A full page of already-listed rows means this provider ignores QUERY_ARG_OFFSET.
-      if (offset == 0 || fullScanUsed) return DONE;
+  int accept(int rows, int supported, int added, long firstRowId) {
+    if (rows != pageSize || fullScanUsed) return DONE;
+    // An ignored offset can return a full page of GIFs forever, with no visible IDs to dedupe.
+    boolean repeated = firstRowId >= 0 && firstRowId == previousFirstId;
+    previousFirstId = firstRowId;
+    if (added <= 0 && (supported > 0 || repeated)) {
+      if (offset == 0) return DONE;
       fullScanUsed = true;
       offset = 0;
       return FULL_SCAN;

@@ -2,8 +2,8 @@
 
 **把一间光谱胶片实验室装进口袋。**
 
-[![版本](https://img.shields.io/badge/version-0.7.2-f0523d?style=flat-square)](CHANGELOG.md)
-[![下载](https://img.shields.io/badge/download-APK%20v0.7.2-2ea44f?style=flat-square&logo=android&logoColor=white)](https://github.com/qing1989/SpektraLens/releases/latest)
+[![版本](https://img.shields.io/badge/version-0.7.5-f0523d?style=flat-square)](CHANGELOG.md)
+[![下载](https://img.shields.io/badge/download-APK%20v0.7.5-2ea44f?style=flat-square&logo=android&logoColor=white)](https://github.com/qing1989/SpektraLens/releases/latest)
 [![平台](https://img.shields.io/badge/Android-10%2B-3ddc84?style=flat-square&logo=android&logoColor=white)](#兼容性)
 [![渲染](https://img.shields.io/badge/Vulkan-GPU%20%2B%20CPU%20%E5%9B%9E%E9%80%80-4a90d9?style=flat-square)](#工作原理)
 [![离线](https://img.shields.io/badge/100%25-%E6%9C%AC%E5%9C%B0%E6%98%BE%E5%BD%B1-8a8a8a?style=flat-square)](#为什么不是滤镜)
@@ -15,7 +15,7 @@ SpektraLens 是一个**跑在手机上的光谱胶片模拟器**。它不做 3×
 RAW 解码、光谱显影、相纸印相、裁切调色、颗粒与光晕合成、观片台排版与编码写盘全部在设备端完成。**没有服务器、没有账号、不上传照片**；只有检查更新和下载新版本时会联网。
 
 <p align="center">
-  <b>25</b> 款胶片 &nbsp;·&nbsp; <b>9</b> 款相纸 &nbsp;·&nbsp; <b>10</b> 款片边 &nbsp;·&nbsp; <b>81</b> 个波长 &nbsp;·&nbsp; <b>0</b> 次上传
+  <b>37</b> 款胶片 &nbsp;·&nbsp; <b>9</b> 款相纸 &nbsp;·&nbsp; <b>14</b> 款片边 &nbsp;·&nbsp; <b>81</b> 个波长 &nbsp;·&nbsp; <b>0</b> 次上传
 </p>
 
 <p align="center">
@@ -46,7 +46,7 @@ RAW 解码、光谱显影、相纸印相、裁切调色、颗粒与光晕合成�
   <img src="docs/images/06-crop.jpg" width="28%" alt="全屏裁切与拉直" />
 </p>
 <p align="center">
-  <sub><b>胶片</b> 25 款实时显影画廊与长按收藏 &nbsp;·&nbsp; <b>调整</b> 全宽游标滑块、快速切图条与曲线 / HSL &nbsp;·&nbsp; <b>裁切</b> 全屏拉直、常用比例、旋转与翻转</sub>
+  <sub><b>胶片</b> 37 款实时显影画廊与长按收藏 &nbsp;·&nbsp; <b>调整</b> 全宽游标滑块、快速切图条与曲线 / HSL &nbsp;·&nbsp; <b>裁切</b> 全屏拉直、常用比例、旋转与翻转</sub>
 </p>
 
 <p align="center">
@@ -55,7 +55,7 @@ RAW 解码、光谱显影、相纸印相、裁切调色、颗粒与光晕合成�
   <img src="docs/images/09-export.jpg" width="28%" alt="原尺寸导出" />
 </p>
 <p align="center">
-  <sub><b>边框</b> 10 款拟真胶片片边（含胶片白卡/黑卡）与光晕七段日期 &nbsp;·&nbsp; <b>质感</b> 银盐颗粒、光晕与彩光 / 开卷漏光 &nbsp;·&nbsp; <b>导出</b> JPEG / PNG16 / TIFF16 与体积估算</sub>
+  <sub><b>边框</b> 14 款拟真胶片片边（含胶片白卡/黑卡）与光晕七段日期 &nbsp;·&nbsp; <b>质感</b> 银盐颗粒、光晕与彩光 / 开卷漏光 &nbsp;·&nbsp; <b>导出</b> JPEG / PNG16 / TIFF16 与体积估算</sub>
 </p>
 
 <p align="center">
@@ -95,12 +95,13 @@ RAW 解码、光谱显影、相纸印相、裁切调色、颗粒与光晕合成�
 
 **胶片与相纸**
 
-- 21 款彩色胶片：Kodak Portra 160 / 400 / 800（含 800 Push 1、Push 2）、Ektar 100、Gold 200、Ultramax 400、Ektachrome 100、Kodachrome 64、Vision3 50D / 200T / 250D / 500T、Verita 200D、CineStill 800T；Fujifilm C200、Pro 400H、X-Tra 400、Provia 100F、Velvia 100
-- 4 款黑白胶片：Kodak Tri-X 400、T-Max 100、Fujifilm Neopan 100 Acros II、Ilford HP5 Plus 400，附带六项镜头滤镜与五档相纸反差；颗粒强度按各胶片上游值校准
+- 30 款彩色胶片：Kodak Portra 160 / 160NC / 400 / 400VC / 800（含 800 Push 1、Push 2）、Pro Image 100、Ektar 100、Gold 200、Ultramax 400、Ektachrome 100、Kodachrome 64、Vision3 50D / 200T / 250D / 500T、Verita 200D、CineStill 800T；Fujifilm C200、400、Pro 400H、X-Tra 400、Provia 100F / 400F、Velvia 100、Astia 100F、Eterna 250D、Eterna Vivid 160、Reala 500D
+- 7 款黑白胶片：Kodak Tri-X 400、T-Max 100、T-Max P3200、Double-X 5222、Fujifilm Neopan 100 Acros II、Ilford HP5 Plus 400、Ortho Plus 80，附带六项镜头滤镜与五档相纸反差；颗粒强度按各胶片上游值校准
 - 9 款相纸与拷贝片：Kodak Professional Endura Premier / Supra Endura / Ultra Endura / Portra Endura、Ektacolor Edge、Vision 2383 / Premier 2393、Fujifilm Crystal Archive Type II、Ilford Multigrade IV RC
 - 重构高光渲染与彩色护绿：8 款彩色相纸默认开启上游标定扩展动态范围，黑白银盐相纸采用线性高光肩部舒展，亮部自然过渡不再发灰；彩色胶片内置源色相门控护绿，绿叶与草地不再偏黄变暗，肤色与暖调不受影响
 - 负片走完整印相链路（亮度 + 洋红 / 黄色滤色），反转片直接扫描；切换胶片时相纸与分类自动联动
 - CineStill 800T 带无防光晕层的高光余量，可在「质感」中调整 0–8 EV
+- 选中胶片后可在 0% 到 100% 之间调节强度。通过「胶片 → 预设」保存并复用调色，可选边框和日期样式，保留目标照片的裁切与日期文字。
 - 胶片画廊缩略图按当前照片现场显影，长按胶片卡片即可收藏并在「收藏」分类快速筛选
 
 **照片库与批量操作**
@@ -123,7 +124,8 @@ RAW 解码、光谱显影、相纸印相、裁切调色、颗粒与光晕合成�
 - 银盐颗粒、高光光晕、光晕曝光增益、乳剂散射、防光晕层、显影耦合、密度曲线、镜头 / 扫描柔化、相纸炫光与预闪
 - 物理画幅（135 / 120 等）、自动测光（默认关闭，可手动开启）
 - 「彩光」64 档与「开卷」16 档固定漏光预设，一键「换一个」切换分布：彩光含奶白橙红、深红、琥珀与冷蓝白四组，开卷固定从左侧入光；效果可自然延伸到 135 胶片片基，旧版强度配方继续按原样显影
-- 10 款拟真胶片边框：全新「暗房托盘」实景边框画廊，以当前照片现场顺序生成 135 齿孔（黑色 / 暖色）、135 银盐黑白、35mm 档案正片夹、120 中画幅、4×5 大画幅、白色留边、即时相纸及「胶片白卡 / 胶片黑卡」（内置 25 款胶片暗盒图标与规格排印）的真实比例悬浮预览，支持零闪烁原地切换；附带经典暖橙双层光晕七段数码日期水印（位置、颜色、字号与亮度可调）
+- 半格拼图支持左右互换、黑白或无中缝，两张照片可分别调节曝光。
+- 14 款拟真胶片边框：全新「暗房托盘」实景边框画廊，以当前照片现场顺序生成 135 齿孔（黑色 / 暖色）、135 银盐黑白、35mm 档案正片夹、120 中画幅、4×5 大画幅、645 中画幅、135 全幅、Super 8、4×5 缺口码、白色留边、即时相纸及「胶片白卡 / 胶片黑卡」（内置 37 款胶片暗盒图标与规格排印）的真实比例悬浮预览，支持零闪烁原地切换；附带经典暖橙双层光晕七段数码日期水印（位置、颜色、字号与亮度可调）
 
 **输入与输出**
 
@@ -168,11 +170,11 @@ flowchart LR
 | RAW | LibRaw 0.22.2（固定源码随仓库） |
 | CPU 回退 | SwiftShader（双 ABI 预编译 + 完整源码 ZIP） |
 | 构建 | Gradle 8.11.1 / AGP 8.9.2 / NDK 27.2.12479018 / CMake 3.22.1 |
-| 体积 | APK 约 25.7 MB |
+| 体积 | APK 约 26.9 MB |
 
 ## 下载安装
 
-从 [Releases](https://github.com/qing1989/SpektraLens/releases/latest) 下载最新 `SpektraLens-v0.7.2.apk`：
+从 [Releases](https://github.com/qing1989/SpektraLens/releases/latest) 下载最新 `SpektraLens-v0.7.5.apk`：
 
 - 要求 Android 10+、arm64 设备；允许「安装未知来源应用」后直接安装
 - 装好之后可以直接在应用内更新：「设置 → 关于 SpektraLens → 检查更新」，不必再访问网页
@@ -227,7 +229,7 @@ design/           启动图标与视觉设计稿
 ## 文档
 
 - [胶片显影对照](docs/胶片显影对照.md) — 原始 Python / 桌面 Metal / Android Vulkan 三端数值核对
-- [黑白胶片](docs/黑白胶片.md) — 四款黑白胶片、银盐相纸与镜头滤镜的接入规则
+- [黑白胶片](docs/黑白胶片.md) — 七款黑白胶片、银盐相纸与镜头滤镜的接入规则
 - [观片台可行性评估](docs/观片台可行性评估.md) — 实体灯箱、透光齿孔、3× 放大镜与品牌印样海报
 - [收藏、设置与首页导航](docs/收藏、设置与首页导航.md) — 3-Tab 导航、双主题设置页与胶片收藏
 - [最近照片与批量导入](docs/最近照片与批量导入.md) — 导入、照片管理与批量粘贴
@@ -236,7 +238,7 @@ design/           启动图标与视觉设计稿
 - [胶片画廊与缩略图](docs/胶片画廊与缩略图.md) · [缩略图性能优化](docs/缩略图性能优化.md) — 有界解码、缓存与失效规则
 - [兼容显影实现](docs/兼容显影实现.md) — SwiftShader CPU 后端
 - [移动 GPU 移植](docs/移动GPU移植.md) — 社区 GPU 代码的适配范围与差异
-- [配色与字体](docs/配色与字体.md) · [胶卷图标说明](docs/图标映射.md) — 视觉规范与 25 款胶卷图标清单
+- [配色与字体](docs/配色与字体.md) · [胶卷图标说明](docs/图标映射.md) — 视觉规范与 37 款胶卷图标清单
 - [照片预览与资源校验](docs/照片预览与资源校验.md) — 手势、缩放与启动时资源校验
 - [导出性能排查](docs/导出性能排查.md) — 逐阶段耗时与优化记录
 - [应用内更新与发版](docs/应用内更新与发版.md) — 清单格式、校验与发版记录

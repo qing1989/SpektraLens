@@ -107,18 +107,31 @@ public final class FilmParityInstrumentedTest extends InstrumentationTestCase {
           defaults.put("glare_active", true);
           Bitmap textured = NativeEngine.render(engine, defaults.toString(), true);
           try {
-            for (int y = 0; y < textured.getHeight(); y++)
-              for (int x = 0; x < textured.getWidth(); x++) {
-                int pixel = textured.getPixel(x, y);
-                assertTrue(name + " neutral default effects",
-                    Math.abs(Color.red(pixel) - Color.green(pixel)) <= 2
-                        && Math.abs(Color.blue(pixel) - Color.green(pixel)) <= 2);
-              }
+            assertNeutral(name, textured);
             File texturedExport = new File(output, name + "-default.png");
             if (texturedExport.exists()) assertTrue(texturedExport.delete());
             NativeEngine.exportImage(
                 engine, defaults.toString(), "{}", texturedExport.getAbsolutePath(), "png");
-            assertExportMatches(textured, texturedExport);
+            // The print stage samples a fresh glare field on every pass. Check both
+            // realizations for neutrality, then compare the same negative without glare.
+            Bitmap print = BitmapFactory.decodeFile(texturedExport.getAbsolutePath());
+            assertNotNull(print);
+            try {
+              assertNeutral(name, print);
+            } finally {
+              print.recycle();
+            }
+            defaults.put("glare_active", false);
+            Bitmap stable = NativeEngine.renderEdited(engine, defaults.toString(), "{}", true, false);
+            try {
+              File stableExport = new File(output, name + "-without-glare.png");
+              if (stableExport.exists()) assertTrue(stableExport.delete());
+              NativeEngine.exportImage(
+                  engine, defaults.toString(), "{}", stableExport.getAbsolutePath(), "png");
+              assertExportMatches(stable, stableExport);
+            } finally {
+              stable.recycle();
+            }
           } finally {
             textured.recycle();
           }
@@ -142,6 +155,16 @@ public final class FilmParityInstrumentedTest extends InstrumentationTestCase {
       }
     }
     assertEquals(failed.toString(), 0, failed.length());
+  }
+
+  private void assertNeutral(String name, Bitmap image) {
+    for (int y = 0; y < image.getHeight(); y++)
+      for (int x = 0; x < image.getWidth(); x++) {
+        int pixel = image.getPixel(x, y);
+        assertTrue(name + " neutral default effects",
+            Math.abs(Color.red(pixel) - Color.green(pixel)) <= 2
+                && Math.abs(Color.blue(pixel) - Color.green(pixel)) <= 2);
+      }
   }
 
   private void assertExportMatches(Bitmap preview, File file) {

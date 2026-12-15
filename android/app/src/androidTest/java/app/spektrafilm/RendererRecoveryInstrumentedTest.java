@@ -20,11 +20,7 @@ public final class RendererRecoveryInstrumentedTest extends InstrumentationTestC
   protected void setUp() throws Exception {
     super.setUp();
     context = getInstrumentation().getTargetContext();
-    resources = new File(context.getFilesDir(), "recovery_engine_v023");
-    if (!new File(resources, ".ready").exists()) {
-      copy("engine", resources);
-      new File(resources, ".ready").createNewFile();
-    }
+    resources = EngineResources.prepare(context, new File(context.getFilesDir(), "recovery_engine_v023"));
     output = new File(context.getFilesDir(), "renderer-recovery");
     output.mkdirs();
   }
@@ -32,20 +28,6 @@ public final class RendererRecoveryInstrumentedTest extends InstrumentationTestC
   protected void tearDown() throws Exception {
     if (renderer != null) renderer.close();
     super.tearDown();
-  }
-
-  private void copy(String path, File dest) throws IOException {
-    String[] children = context.getAssets().list(path);
-    if (children != null && children.length > 0) {
-      dest.mkdirs();
-      for (String child : children) copy(path + "/" + child, new File(dest, child));
-    } else
-      try (InputStream in = context.getAssets().open(path);
-          OutputStream out = new FileOutputStream(dest)) {
-        byte[] b = new byte[65536];
-        int n;
-        while ((n = in.read(b)) != -1) out.write(b, 0, n);
-      }
   }
 
   private String params() {
@@ -80,6 +62,21 @@ public final class RendererRecoveryInstrumentedTest extends InstrumentationTestC
     return v / (3 * b.getWidth() * b.getHeight());
   }
 
+  private void assertBackendParity(Bitmap a, Bitmap b) {
+    assertEquals(a.getWidth(), b.getWidth());
+    assertEquals(a.getHeight(), b.getHeight());
+    int worst = 0, changed = 0;
+    for (int y = 0; y < a.getHeight(); y++) {
+      for (int x = 0; x < a.getWidth(); x++) {
+        int p = a.getPixel(x, y), q = b.getPixel(x, y);
+        if (p != q) changed++;
+        for (int shift = 0; shift <= 16; shift += 8)
+          worst = Math.max(worst, Math.abs(((p >> shift) & 255) - ((q >> shift) & 255)));
+      }
+    }
+    assertTrue("CPU vs Vulkan max delta " + worst + ", changed pixels " + changed, worst <= 2);
+  }
+
   public void testBundledCpuRendersMatchesReferenceAndWritesPng16() throws Exception {
     renderer = new SpectralRenderer(context);
     String capabilities = renderer.start(resources.getAbsolutePath(), "cpu");
@@ -95,17 +92,8 @@ public final class RendererRecoveryInstrumentedTest extends InstrumentationTestC
     long reference = NativeEngine.create(resources.getAbsolutePath());
     try {
       NativeEngine.open(reference, input, params());
-      Bitmap gpu = NativeEngine.render(reference, params(), true);
-      int worst = 0;
-      for (int y = 0; y < 64; y++)
-        for (int x = 0; x < 96; x++) {
-          int a = cpu.getPixel(x, y), b = gpu.getPixel(x, y);
-          worst = Math.max(worst, Math.abs(Color.red(a) - Color.red(b)));
-          worst = Math.max(worst, Math.abs(Color.green(a) - Color.green(b)));
-          worst = Math.max(worst, Math.abs(Color.blue(a) - Color.blue(b)));
-        }
-      assertTrue(
-          "Bundled CPU vs existing Vulkan reference <=2 counts, actual " + worst, worst <= 2);
+      Bitmap gpu = NativeEngine.renderEdited(reference, params(), "{}", true, false);
+      assertBackendParity(cpu, gpu);
       gpu.recycle();
     } finally {
       NativeEngine.destroy(reference);
@@ -275,7 +263,35 @@ public final class RendererRecoveryInstrumentedTest extends InstrumentationTestC
     Bitmap actual = renderer.render(params(), "{}", true);
     assertEquals("cpu", renderer.backend());
     assertTrue(renderer.fallbackReason().length() > 0);
-    assertTrue(expected.sameAs(actual));
+    assertBackendParity(expected, actual);
+    renderer.open(input, params());
+    Bitmap fresh = renderer.render(params(), "{}", true);
+    assertTrue("Recovered and fresh CPU renders must be identical", fresh.sameAs(actual));
+    fresh.recycle();
+    input.recycle();
+    expected.recycle();
+    actual.recycle();
+  }
+
+  public void testRejectedOpenDoesNotReplaceRecoverySource() throws Exception {
+    renderer = new SpectralRenderer(context);
+    renderer.start(resources.getAbsolutePath(), "gpu");
+    Bitmap input = chart();
+    renderer.open(input, params());
+    Bitmap expected = renderer.render(params(), "{}", true);
+    try {
+      renderer.openFile(new File(output, "nonexistent.jpg").getAbsolutePath(), params());
+      fail("Missing photo must be rejected");
+    } catch (IllegalStateException expectedFailure) {
+      // A subsequent process restart must recover the original bitmap.
+    }
+    android.os.Process.killProcess(renderer.processId());
+    Bitmap actual = renderer.render(params(), "{}", true);
+    assertBackendParity(expected, actual);
+    renderer.open(input, params());
+    Bitmap fresh = renderer.render(params(), "{}", true);
+    assertTrue("Recovered and fresh CPU renders must be identical", fresh.sameAs(actual));
+    fresh.recycle();
     input.recycle();
     expected.recycle();
     actual.recycle();

@@ -7,7 +7,6 @@
 #include "spektrafilm/spk_engine.h"
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <chrono>
 #include <android/bitmap.h>
 #include <cmath>
@@ -17,8 +16,6 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
-#include <system_error>
-#include <thread>
 #include <vector>
 #if defined(__ARM_NEON) || defined(__aarch64__)
 #include <arm_neon.h>
@@ -209,7 +206,7 @@ std::string sanitize_open_params(const std::string &p) {
     }
     return p;
 }
-void cache_source_srgb16(Context *c, const float *rgb, uint32_t w, uint32_t h,
+mobile::Image16 make_source_srgb16(Context *c, const float *rgb, uint32_t w, uint32_t h,
                          bool linear_prophoto) {
     mobile::Image16 im;
     im.width = w;
@@ -269,7 +266,7 @@ void cache_source_srgb16(Context *c, const float *rgb, uint32_t w, uint32_t h,
             convert_rows(0, h);
         }
     }
-    c->source_srgb16 = std::move(im);
+    return im;
 }
 bool should_skip_initial_foliage_gate(const std::string &p) {
     if (is_no_film_params(p)) return true;
@@ -294,7 +291,7 @@ void open_rgb(Context *c, const float *rgb, uint32_t w, uint32_t h, const std::s
     // Release any retained mapped preview buffer BEFORE spk_open triggers trim_pool(0) /
     // pipeline allocation, avoiding live buffer reuse or peak memory doubling.
     c->clear_preview();
-    cache_source_srgb16(c, rgb, w, h, linear_prophoto);
+    auto source = make_source_srgb16(c, rgb, w, h, linear_prophoto);
     const std::string open_p = sanitize_open_params(p);
     spk_image image{rgb, w, h, 3};
     char *reply = nullptr;
@@ -306,12 +303,13 @@ void open_rgb(Context *c, const float *rgb, uint32_t w, uint32_t h, const std::s
     if (c->session)
         spk_session_release(c->session);
     c->session = next;
+    // Never pair the previous session with a new source after a failed spk_open.
+    c->source_srgb16 = std::move(source);
+    c->foliage_gate.clear();
+    c->foliage_gate_ready = false;
     remember_engine_params(c);
     remember_app_keys(c, open_p);
-    if (should_skip_initial_foliage_gate(p)) {
-        c->foliage_gate.clear();
-        c->foliage_gate_ready = false;
-    } else {
+    if (!should_skip_initial_foliage_gate(p)) {
         c->foliage_gate = mobile::build_foliage_gate(rgb, w, h, linear_prophoto);
         c->foliage_gate_ready = true;
     }
@@ -635,37 +633,7 @@ Java_app_spektrafilm_NativeEngine_rawPreview(JNIEnv *e, jclass, jlong p, jstring
         auto c = ctx(p);
         auto name = utf(e, path);
         auto raw = mobile::decode_raw(name, std::max(1, edge));
-        char *reply = nullptr;
-        const float *cmax = nullptr;
-        uint32_t count = 0;
-        const int rc = spk_output_transform(c->engine, "ProPhoto RGB", "sRGB",
-                                            "{\"algorithm\":\"off\"}", &reply, &cmax, &count);
-        std::string encoded = reply ? reply : "";
-        spk_string_free(reply);
-        check(c, rc);
-        auto transform = json(encoded);
-        const auto &m = transform.at("matrix").items();
-        if (m.size() < 9)
-            throw std::runtime_error("output transform matrix is incomplete");
-        float mat[9];
-        for (int idx = 0; idx < 9; idx++)
-            mat[idx] = float(m[idx].as_double());
-        mobile::Image16 im;
-        im.width = raw.width;
-        im.height = raw.height;
-        im.rgba.resize(size_t(im.width) * im.height * 4);
-        const size_t total = size_t(im.width) * im.height;
-        for (size_t i = 0; i < total; i++) {
-            const float r0 = raw.rgb[i * 3 + 0];
-            const float g0 = raw.rgb[i * 3 + 1];
-            const float b0 = raw.rgb[i * 3 + 2];
-            for (int k = 0; k < 3; k++) {
-                float v = mat[k * 3 + 0] * r0 + mat[k * 3 + 1] * g0 + mat[k * 3 + 2] * b0;
-                im.rgba[i * 4 + k] = uint16_t(
-                    std::lround(std::clamp(spkhost::cctf_encode_mode(v, 0), 0.f, 1.f) * 65535));
-            }
-            im.rgba[i * 4 + 3] = 65535;
-        }
+        auto im = make_source_srgb16(c, raw.rgb.data(), raw.width, raw.height, true);
         c->raw_preview = std::move(raw);
         c->raw_path = name;
         c->raw_preview_edge = std::max(1, edge);
@@ -743,32 +711,11 @@ Java_app_spektrafilm_NativeEngine_open(JNIEnv *e, jclass, jlong p, jobject sourc
                 dst[x * 3 + 2] = kByteToFloat[row[x * 4 + 2]];
             }
         };
-        const unsigned cores = std::thread::hardware_concurrency();
-        const uint32_t workers = std::min<uint32_t>(8, cores ? cores : 1);
-        if (uint64_t(info.width) * info.height >= 2000000ull && workers > 1 && info.height >= 64) {
-            std::atomic<uint32_t> next{0};
-            auto work = [&] {
-                constexpr uint32_t kChunk = 16;
-                for (;;) {
-                    const uint32_t y0 = next.fetch_add(kChunk, std::memory_order_relaxed);
-                    if (y0 >= info.height) return;
-                    const uint32_t y1 = std::min<uint32_t>(info.height, y0 + kChunk);
-                    for (uint32_t y = y0; y < y1; ++y) convert_row(y);
-                }
-            };
-            std::vector<std::thread> pool;
-            const uint32_t count = std::min<uint32_t>(workers, info.height);
-            for (uint32_t i = 1; i < count; ++i) {
-                try {
-                    pool.emplace_back(work);
-                } catch (const std::system_error &) {
-                    break;
-                }
-            }
-            work();
-            for (auto &th : pool) th.join();
-        } else {
-            for (uint32_t y = 0; y < info.height; y++) convert_row(y);
+        try {
+            mobile::for_each_row(info.height, info.width, convert_row);
+        } catch (...) {
+            AndroidBitmap_unlockPixels(e, source);
+            throw;
         }
         AndroidBitmap_unlockPixels(e, source);
         open_rgb(c, rgb.data(), info.width, info.height, utf(e, params), false);

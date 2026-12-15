@@ -52,6 +52,19 @@ FoliageGateMap build_foliage_gate_srgb16(const uint16_t *rgba, uint32_t width, u
                                          uint32_t stride);
 void parallel_for(uint32_t count, uint32_t chunk,
                   const std::function<void(uint32_t, uint32_t)> &fn);
+// Each row must be independent. RAW area downscaling visits all source pixels,
+// so use the input work estimate even for a small destination.
+template <typename Fn>
+void for_each_row(uint32_t rows, uint32_t width, const Fn &fn, uint64_t source_pixels = 0) {
+    if (rows < 64 || (source_pixels < 2000000ull && uint64_t(rows) * width < 2000000ull)) {
+        for (uint32_t y = 0; y < rows; ++y) fn(y);
+        return;
+    }
+    parallel_for(rows, 16u, [&](uint32_t y0, uint32_t y1) {
+        for (uint32_t y = y0; y < y1; ++y) fn(y);
+    });
+}
+
 float film_strength_ratio(const spk::Json &edits);
 // The optional original is the ungraded sRGB16 source, before orientation/crop edits.
 Image16 apply_edits(const uint16_t *rgba, uint32_t width, uint32_t height, uint32_t stride,

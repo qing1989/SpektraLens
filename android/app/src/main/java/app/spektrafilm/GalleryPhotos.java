@@ -125,11 +125,13 @@ final class GalleryPhotos {
   static final class Page {
     final List<Photo> photos;
     final int rows;
+    final long firstRowId;
     final boolean complete;
 
-    Page(List<Photo> photos, int rows, boolean complete) {
+    Page(List<Photo> photos, int rows, long firstRowId, boolean complete) {
       this.photos = photos;
       this.rows = rows;
+      this.firstRowId = firstRowId;
       this.complete = complete;
     }
   }
@@ -137,7 +139,7 @@ final class GalleryPhotos {
   /** Reads at most {@code limit} rows starting at {@code offset}; {@code limit} 0 reads them all. */
   static Page page(Context context, CancellationSignal cancellation, int offset, int limit) {
     List<Photo> photos = new ArrayList<>();
-    if (access(context) == Access.NONE) return new Page(photos, 0, true);
+    if (access(context) == Access.NONE) return new Page(photos, 0, -1, true);
     Uri collection = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL);
     Bundle args = new Bundle();
     // The Images collection already excludes video. Query every still and apply the shared
@@ -152,29 +154,19 @@ final class GalleryPhotos {
       args.putInt(ContentResolver.QUERY_ARG_LIMIT, limit);
       args.putInt(ContentResolver.QUERY_ARG_OFFSET, Math.max(0, offset));
     }
-    Cursor cursor = null;
-    try {
-      cursor = context.getContentResolver().query(collection, PROJECTION, args, cancellation);
-    } catch (android.os.OperationCanceledException canceled) {
-      throw canceled;
-    } catch (RuntimeException error) {
-      // A provider that rejects the paging arguments still gets one unpaged attempt.
-      if (!windowed) throw error;
-      args.remove(ContentResolver.QUERY_ARG_LIMIT);
-      args.remove(ContentResolver.QUERY_ARG_OFFSET);
-      windowed = false;
-      cursor = context.getContentResolver().query(collection, PROJECTION, args, cancellation);
-    }
     int rows = 0;
-    try (Cursor read = cursor) {
-      if (read == null) return new Page(photos, 0, true);
+    long firstRowId = -1;
+    try (Cursor read = query(context, collection, args, cancellation)) {
+      if (read == null) return new Page(photos, 0, -1, true);
       while (read.moveToNext()) {
         cancellation.throwIfCanceled();
+        long mediaId = read.getLong(0);
+        if (rows == 0) firstRowId = mediaId;
         rows++;
         String name = read.getString(1);
         String mime = read.getString(2);
         if (!PhotoFormatPolicy.supported(name, mime)) continue;
-        Uri uri = ContentUris.withAppendedId(collection, read.getLong(0));
+        Uri uri = ContentUris.withAppendedId(collection, mediaId);
         String album = read.getString(3), label = read.getString(4);
         photos.add(
             new Photo(
@@ -185,13 +177,29 @@ final class GalleryPhotos {
                 label == null ? "其他照片" : label,
                 null,
                 photoTime(read.getLong(5), read.getLong(6), read.getLong(7)),
-                read.getLong(0),
+                mediaId,
                 mime));
       }
     }
     // Vendor providers can ignore the requested sort. Enforce order after normalizing ms/seconds.
     photos.sort(NEWEST_FIRST);
-    return new Page(photos, rows, !windowed || rows < limit);
+    boolean complete = !args.containsKey(ContentResolver.QUERY_ARG_LIMIT) || rows < limit;
+    return new Page(photos, rows, firstRowId, complete);
+  }
+
+  private static Cursor query(
+      Context context, Uri collection, Bundle args, CancellationSignal cancellation) {
+    try {
+      return context.getContentResolver().query(collection, PROJECTION, args, cancellation);
+    } catch (android.os.OperationCanceledException canceled) {
+      throw canceled;
+    } catch (RuntimeException error) {
+      // A provider that rejects the paging arguments still gets one unpaged attempt.
+      if (!args.containsKey(ContentResolver.QUERY_ARG_LIMIT)) throw error;
+      args.remove(ContentResolver.QUERY_ARG_LIMIT);
+      args.remove(ContentResolver.QUERY_ARG_OFFSET);
+      return context.getContentResolver().query(collection, PROJECTION, args, cancellation);
+    }
   }
 
   /** Whole-library read; used by tests and by the paging fallback. */

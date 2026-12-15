@@ -7,17 +7,13 @@
 #include "stb_image.h"
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cmath>
 #include <cstdint>
-#include <exception>
 #include <filesystem>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
-#include <system_error>
-#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -142,46 +138,6 @@ const Gamma22Luts &gamma22_luts() {
     return luts;
 }
 
-template <typename Fn>
-void run_rows(uint32_t rows, uint32_t width, Fn fn) {
-    const unsigned cores = std::thread::hardware_concurrency();
-    const uint32_t workers = std::min<uint32_t>(8, cores ? cores : 1);
-    if (uint64_t(rows) * width < 2000000ull || workers <= 1 || rows < 64) {
-        for (uint32_t y = 0; y < rows; ++y) fn(y);
-        return;
-    }
-    const uint32_t count = std::min(workers, rows);
-    std::atomic<uint32_t> next{0};
-    std::exception_ptr first_error;
-    std::mutex error_mu;
-    auto work = [&] {
-        constexpr uint32_t kChunk = 16;
-        try {
-            for (;;) {
-                const uint32_t y0 = next.fetch_add(kChunk, std::memory_order_relaxed);
-                if (y0 >= rows) return;
-                const uint32_t y1 = std::min(rows, y0 + kChunk);
-                for (uint32_t y = y0; y < y1; ++y) fn(y);
-            }
-        } catch (...) {
-            std::lock_guard<std::mutex> lock(error_mu);
-            if (!first_error) first_error = std::current_exception();
-        }
-    };
-    std::vector<std::thread> pool;
-    pool.reserve(count - 1);
-    for (uint32_t i = 1; i < count; ++i) {
-        try {
-            pool.emplace_back(work);
-        } catch (const std::system_error &) {
-            break;
-        }
-    }
-    work();
-    for (auto &th : pool) th.join();
-    if (first_error) std::rethrow_exception(first_error);
-}
-
 } // namespace
 
 SeasonalOverlay::SeasonalOverlay(const spk::Json &edits) {
@@ -223,7 +179,7 @@ void SeasonalOverlay::apply(Image16 &image, uint32_t left, uint32_t top, uint32_
     constexpr float kKappa = 0.84f;
     constexpr float kInv65535 = 1.f / 65535.f;
 
-    run_rows(height, width, [&](uint32_t row) {
+    for_each_row(height, width, [&](uint32_t row) {
         const float v = (float(row) + 0.5f - oy) * inv_map_h;
         if (thumb_mode && (v < 0.f || v > 1.f)) return;
 

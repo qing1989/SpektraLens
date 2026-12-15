@@ -531,7 +531,7 @@ final class GallerySheet extends Dialog {
     int next =
         result.complete
             ? GalleryPaging.DONE
-            : paging.accept(result.rows, result.photos.size(), added);
+            : paging.accept(result.rows, result.photos.size(), added, result.firstRowId);
 
     boolean canIncremental =
         !wasLoading

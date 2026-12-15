@@ -24,6 +24,7 @@ public final class GalleryLargeLibraryInstrumentedTest extends InstrumentationTe
 
   private final class FakeMediaProvider extends ContentProvider {
     int xmpQueries, queries, lastRows = -1;
+    boolean repeatFilteredPage;
 
     public boolean onCreate() {
       return true;
@@ -54,13 +55,15 @@ public final class GalleryLargeLibraryInstrumentedTest extends InstrumentationTe
     private Cursor cursor(String[] projection, int start, int end) {
       MatrixCursor cursor = new MatrixCursor(projection);
       for (int index = Math.max(0, start); index < Math.min(TOTAL, end); index++) {
+        boolean gif = repeatFilteredPage && index < GalleryPhotos.PAGE_SIZE;
         Object[] row = new Object[projection.length];
         for (int column = 0; column < projection.length; column++) {
           String name = projection[column];
           if (MediaStore.Images.Media._ID.equals(name)) row[column] = (long) index + 1;
           else if (MediaStore.Images.Media.DISPLAY_NAME.equals(name))
-            row[column] = "IMG_" + (index + 1) + ".jpg";
-          else if (MediaStore.Images.Media.MIME_TYPE.equals(name)) row[column] = "image/jpeg";
+            row[column] = "IMG_" + (index + 1) + (gif ? ".gif" : ".jpg");
+          else if (MediaStore.Images.Media.MIME_TYPE.equals(name))
+            row[column] = gif ? "image/gif" : "image/jpeg";
           else if (MediaStore.Images.Media.BUCKET_ID.equals(name)) row[column] = "camera";
           else if (MediaStore.Images.Media.BUCKET_DISPLAY_NAME.equals(name)) row[column] = "相机";
           else if (MediaStore.Images.Media.DATE_TAKEN.equals(name))
@@ -80,6 +83,7 @@ public final class GalleryLargeLibraryInstrumentedTest extends InstrumentationTe
       count(projection);
       int offset = args == null ? 0 : args.getInt(ContentResolver.QUERY_ARG_OFFSET, 0);
       int limit = args == null ? -1 : args.getInt(ContentResolver.QUERY_ARG_LIMIT, -1);
+      if (repeatFilteredPage) offset = 0;
       return cursor(projection, offset, limit <= 0 ? TOTAL : offset + limit);
     }
 
@@ -136,6 +140,22 @@ public final class GalleryLargeLibraryInstrumentedTest extends InstrumentationTe
         second.photos.get(0).mediaId != first.photos.get(0).mediaId);
   }
 
+  public void testRepeatedFilteredPageFallsBackOnce() {
+    provider.repeatFilteredPage = true;
+    CancellationSignal signal = new CancellationSignal();
+    GalleryPaging paging = new GalleryPaging(GalleryPhotos.PAGE_SIZE);
+    for (int expected : new int[] {GalleryPaging.MORE, GalleryPaging.FULL_SCAN}) {
+      GalleryPhotos.Page page = GalleryPhotos.page(context, signal, paging.offset(), paging.pageSize());
+      assertTrue(page.photos.isEmpty());
+      assertEquals(1L, page.firstRowId);
+      assertEquals(expected, paging.accept(page.rows, page.photos.size(), 0, page.firstRowId));
+    }
+    GalleryPhotos.Page all = GalleryPhotos.page(context, signal, paging.offset(), 0);
+    assertTrue(all.complete);
+    assertEquals(TOTAL - GalleryPhotos.PAGE_SIZE, all.photos.size());
+    assertEquals(3, provider.queries);
+  }
+
   public void testPagingPolicyWalksTheWholeLibrary() {
     CancellationSignal signal = new CancellationSignal();
     GalleryPaging paging = new GalleryPaging(GalleryPhotos.PAGE_SIZE);
@@ -148,7 +168,7 @@ public final class GalleryLargeLibraryInstrumentedTest extends InstrumentationTe
       queries++;
       int added = 0;
       for (GalleryPhotos.Photo photo : page.photos) if (seen.add(photo.key())) added++;
-      int next = paging.accept(page.rows, page.photos.size(), added);
+      int next = paging.accept(page.rows, page.photos.size(), added, page.firstRowId);
       if (next == GalleryPaging.DONE) break;
       assertEquals(GalleryPaging.MORE, next);
       assertTrue("paging must terminate", queries < 64);

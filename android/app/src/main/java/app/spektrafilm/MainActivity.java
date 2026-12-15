@@ -3005,7 +3005,7 @@ public final class MainActivity extends Activity {
     if (panel == null) return;
     // Keep the deferred crop tool's ID reserved without exposing its panel.
     if (selectedTab == 3) selectedTab = 0;
-    // 换照片从「全部」开头展示；未编辑照片默认选 C200（当前第二张），已编辑照片保留参数。
+    // 换照片从「全部」开头展示；未编辑照片默认选「无」，已编辑照片保留参数。
     String sessionKey = sourceFile == null ? "internal" : sourceFile.getAbsolutePath();
     if (!sessionKey.equals(filmSessionKey)) {
       filmSessionKey = sessionKey;
@@ -4681,8 +4681,13 @@ public final class MainActivity extends Activity {
 
   private void buildPresetGallery(int size, int height) {
     if (!presetsLoaded) {
-      userPresets.addAll(PresetStore.load(presetsFile()));
-      presetsLoaded = true;
+      try {
+        userPresets.addAll(PresetStore.load(presetsFile()));
+        presetsLoaded = true;
+      } catch (IOException | JSONException error) {
+        add(editor, text("预设读取失败，已保留原文件", AppStyle.TYPE_MICRO, MUTED), -1, height);
+        return;
+      }
     }
     HorizontalScrollView scroll = new HorizontalScrollView(this);
     AppStyle.hideScrollBars(scroll);
@@ -7176,7 +7181,7 @@ public final class MainActivity extends Activity {
     }
   }
 
-  /** Render visible cards plus a 60dp buffer, never all stocks up front. */
+  /** Render visible cards plus a 160dp buffer, never all stocks up front. */
   private void fillVisibleThumbs(
       HorizontalScrollView scroll,
       List<ImageView> views,

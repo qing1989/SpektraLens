@@ -30,7 +30,9 @@ final class PresetStore {
       this.name = name;
       this.createdAt = createdAt;
       this.includeBorder = includeBorder;
-      this.params = params;
+      this.params = new JSONObject();
+      copyKeys(params, this.params, LOOK_KEYS);
+      if (includeBorder) copyKeys(params, this.params, BORDER_KEYS);
     }
 
     String filmStockId() {
@@ -71,11 +73,8 @@ final class PresetStore {
 
   static Preset captureFrom(JSONObject settings, String rawName, boolean includeBorder, long nowMs) {
     String name = sanitizeName(rawName);
-    JSONObject out = new JSONObject();
-    copyKeys(settings, out, LOOK_KEYS);
-    if (includeBorder) copyKeys(settings, out, BORDER_KEYS);
     String id = "preset_" + nowMs + "_" + Math.abs(name.hashCode() % 10000);
-    return new Preset(id, name, nowMs, includeBorder, out);
+    return new Preset(id, name, nowMs, includeBorder, settings);
   }
 
   static void applyTo(Preset preset, JSONObject targetSettings) {
@@ -87,15 +86,9 @@ final class PresetStore {
     if (preset.includeBorder) copyKeys(preset.params, targetSettings, BORDER_KEYS);
   }
 
-  static List<Preset> load(File file) {
-    List<Preset> list = new ArrayList<>();
-    if (file == null || !file.isFile()) return list;
-    try {
-      String text = new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8);
-      return parse(text);
-    } catch (IOException ignored) {
-      return list;
-    }
+  static List<Preset> load(File file) throws IOException, JSONException {
+    if (Files.notExists(file.toPath())) return new ArrayList<>();
+    return parse(new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8));
   }
 
   static boolean save(File file, List<Preset> presets) {
@@ -116,26 +109,19 @@ final class PresetStore {
     }
   }
 
-  static List<Preset> parse(String jsonText) {
+  static List<Preset> parse(String jsonText) throws JSONException {
+    // Never present an unreadable library as empty: the next save would overwrite it.
+    JSONObject root = new JSONObject(jsonText);
+    if (root.optInt("schema_version", 1) != 1) throw new JSONException("Unsupported preset version");
+    JSONArray arr = root.getJSONArray("presets");
     List<Preset> list = new ArrayList<>();
-    if (jsonText == null || jsonText.trim().isEmpty()) return list;
-    try {
-      JSONObject root = new JSONObject(jsonText);
-      JSONArray arr = root.optJSONArray("presets");
-      if (arr == null) return list;
-      for (int i = 0; i < arr.length(); i++) {
-        JSONObject item = arr.optJSONObject(i);
-        if (item == null) continue;
-        String id = item.optString("id", "");
-        String name = sanitizeName(item.optString("name", ""));
-        long createdAt = item.optLong("created_at", 0L);
-        boolean includeBorder = item.optBoolean("include_border", false);
-        JSONObject params = item.optJSONObject("params");
-        if (id.isEmpty() || params == null) continue;
-        list.add(new Preset(id, name, createdAt, includeBorder, deepCopy(params)));
-      }
-    } catch (JSONException ignored) {
-      // Corrupt file falls back cleanly to empty preset list.
+    for (int i = 0; i < arr.length(); i++) {
+      JSONObject item = arr.getJSONObject(i);
+      String id = item.optString("id", "");
+      if (id.isEmpty()) throw new JSONException("Missing preset ID");
+      list.add(new Preset(id, sanitizeName(item.optString("name", "")),
+          item.optLong("created_at", 0L), item.optBoolean("include_border", false),
+          item.getJSONObject("params")));
     }
     return list;
   }
@@ -153,7 +139,7 @@ final class PresetStore {
           item.put("name", sanitizeName(p.name));
           item.put("created_at", p.createdAt);
           item.put("include_border", p.includeBorder);
-          item.put("params", p.params == null ? new JSONObject() : p.params);
+          item.put("params", p.params);
           arr.put(item);
         }
       }
@@ -186,14 +172,6 @@ final class PresetStore {
         }
       } catch (JSONException ignored) {
       }
-    }
-  }
-
-  private static JSONObject deepCopy(JSONObject src) {
-    try {
-      return new JSONObject(src.toString());
-    } catch (JSONException ex) {
-      return new JSONObject();
     }
   }
 }

@@ -193,13 +193,18 @@ final class SpectralRenderer implements AutoCloseable {
     if (openedExportSessionKey != null) closeImage();
   }
 
+  private void openSession(int code, Bundle args, long deadline) {
+    openedExportSessionKey = null;
+    // Recovery must replay the last successful open, never a rejected photo or recipe.
+    request(code, args, deadline);
+    lastOpenState = new OpenState(code, args);
+  }
+
   void open(Bitmap bitmap, String params) {
     Bundle a = new Bundle();
     a.putParcelable("bitmap", bitmap);
     a.putString("params", params);
-    openedExportSessionKey = null;
-    lastOpenState = new OpenState(RendererService.OPEN, a);
-    request(RendererService.OPEN, a, 60000);
+    openSession(RendererService.OPEN, a, 60000);
   }
 
   void openFile(String path, String params) {
@@ -215,9 +220,7 @@ final class SpectralRenderer implements AutoCloseable {
     a.putString("path", path);
     a.putString("params", params);
     if (targetLongEdge > 0) a.putInt("edge", targetLongEdge);
-    openedExportSessionKey = null;
-    lastOpenState = new OpenState(RendererService.OPEN_FILE, a);
-    request(RendererService.OPEN_FILE, a, 120000);
+    openSession(RendererService.OPEN_FILE, a, 120000);
   }
 
   void openRaw(String path, String params, int edge) {
@@ -225,9 +228,7 @@ final class SpectralRenderer implements AutoCloseable {
     a.putString("path", path);
     a.putString("params", params);
     a.putInt("edge", edge);
-    openedExportSessionKey = null;
-    lastOpenState = new OpenState(RendererService.OPEN_RAW, a);
-    request(RendererService.OPEN_RAW, a, 120000);
+    openSession(RendererService.OPEN_RAW, a, 120000);
   }
 
   Bitmap rawPreview(String path, int edge) {

@@ -143,6 +143,27 @@ public final class EngineInstrumentedTest extends InstrumentationTestCase {
     valid.recycle();
   }
 
+  public void testFailedOpenKeepsOriginalAndFilmTogether() throws Exception {
+    Bitmap input = chart();
+    Bitmap other = Bitmap.createBitmap(input.getWidth(), input.getHeight(), Bitmap.Config.ARGB_8888);
+    other.eraseColor(Color.MAGENTA);
+    String film = params("{}");
+    String half = "{\"film_strength\":50}";
+    NativeEngine.open(engine, input, film);
+    Bitmap before = NativeEngine.renderEdited(engine, film, half, false, true);
+    try {
+      NativeEngine.open(engine, other, "{\"not_a_real_parameter\":true}");
+      fail("An invalid recipe should reject the new photo");
+    } catch (IllegalStateException expected) {
+      // The previous session and its original must still refer to the same photo.
+    }
+    Bitmap zero = NativeEngine.renderEdited(engine, film, "{\"film_strength\":0}", false, true);
+    Bitmap after = NativeEngine.renderEdited(engine, film, half, false, true);
+    assertEquals(0, differences(input, zero));
+    assertEquals(0, differences(before, after));
+    for (Bitmap bitmap : new Bitmap[] {input, other, before, zero, after}) bitmap.recycle();
+  }
+
   public void testFilmStrengthPreviewAndExport() throws Exception {
     Bitmap input = chart();
     String film = params("{}");
@@ -237,6 +258,25 @@ public final class EngineInstrumentedTest extends InstrumentationTestCase {
       assertEquals(5, target.getInt("balance_master_luminance"));
       assertEquals(.75, target.getDouble("geo_w"), 0);
       assertEquals(border ? "super_8" : "none", target.getString("edge_style"));
+    }
+  }
+
+  public void testPresetsRejectDamagedLibraryAndStripNonPortableFields() throws Exception {
+    JSONObject params = new JSONObject().put("film_strength", 38).put("half_frame_photo", "private")
+        .put("watermark_text", "private").put("edge_caption", "private");
+    JSONObject item = new JSONObject().put("id", "p").put("params", params);
+    JSONObject root = new JSONObject().put("presets", new org.json.JSONArray().put(item));
+    java.util.List<PresetStore.Preset> loaded = PresetStore.parse(root.toString());
+    assertEquals(38, loaded.get(0).params.getInt("film_strength"));
+    assertFalse(PresetStore.serialize(loaded).contains("private"));
+    for (String damaged : new String[] {"{", "{}", "{\"presets\":[{}]}",
+        root.put("schema_version", 2).toString()}) {
+      try {
+        PresetStore.parse(damaged);
+        fail("Unreadable presets must not become an empty library");
+      } catch (org.json.JSONException expected) {
+        // The editor leaves the original file untouched.
+      }
     }
   }
 
