@@ -1,0 +1,30 @@
+diff --git a/engine/src/core/params.cpp b/engine/src/core/params.cpp
+--- a/engine/src/core/params.cpp
++++ b/engine/src/core/params.cpp
+@@ -55,6 +55,7 @@
+     {"grain_sublayers_active",   "film_render.grain.sublayers_active",    B, SHOOT, false, 0, 0, false},
+     {"dir_couplers_active",      "film_render.dir_couplers.active",       B, SHOOT, false, 0, 0, false},
+     {"dir_couplers_amount",      "film_render.dir_couplers.amount",       F, SHOOT, true, 0.0, 4.0, false},
++    {"dir_couplers_diffusion_size_um", "film_render.dir_couplers.diffusion_size_um", F, SHOOT, true, 0.0, 200.0, false},
+     {"density_curve_gamma",      "film_render.density_curve_gamma",       F, SHOOT, true, 0.2, 4.0, false},
+     {"input_color_space",        "io.input_color_space",                  S, SHOOT, false, 0, 0, false},
+     {"input_cctf_decoding",      "io.input_cctf_decoding",                B, SHOOT, false, 0, 0, false},
+@@ -236,6 +237,7 @@
+     if (path == "film_render.halation.boost_ev") return &p.film_render.halation.boost_ev;
+     if (path == "film_render.halation.headroom_ev") return &p.film_render.halation.headroom_ev;
+     if (path == "film_render.dir_couplers.amount") return &p.film_render.dir_couplers.amount;
++    if (path == "film_render.dir_couplers.diffusion_size_um") return &p.film_render.dir_couplers.diffusion_size_um;
+     if (path == "film_render.density_curve_gamma") return &p.film_render.density_curve_gamma;
+     if (path == "io.geometry.crop_x") return &p.io.geometry.crop_x;
+     if (path == "io.geometry.crop_y") return &p.io.geometry.crop_y;
+@@ -565,6 +567,10 @@
+ 
+ void apply_film_specifics(Params& p) {
+     DirCouplersParams& dc = p.film_render.dir_couplers;
++    if (p.film.info.channel_model == "bw") {
++        // Monochrome silver-halide stocks do not have dye-forming color DIR couplers.
++        dc.active = false;
++    }
+     if (p.film.info.is_positive()) {
+         set3(dc.gamma_samelayer_rgb, 0.12, 0.08, 0.06);
+         set2(dc.gamma_interlayer_r_to_gb, 0.12, 0.06);

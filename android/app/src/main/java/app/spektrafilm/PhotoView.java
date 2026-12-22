@@ -47,9 +47,14 @@ public final class PhotoView extends View {
     void onHoldCompareChanged(boolean holdingOriginal);
   }
 
+  interface OnEyedropperSampleListener {
+    void onEyedropperSampled(int r, int g, int b, float normX, float normY);
+  }
+
   private final Paint paint = new Paint(3);
   private final Paint badgePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
   private final Paint bitmapPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+  private final Paint eyedropperPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
   private final RectF frame = new RectF();
   private final RectF visibleFrame = new RectF();
   private final float[] clampedTmp = new float[2];
@@ -78,6 +83,10 @@ public final class PhotoView extends View {
   private float compareAlpha;
   private float dividerActive;
   private OnHoldCompareChangeListener holdCompareListener;
+  private OnEyedropperSampleListener eyedropperListener;
+  private boolean eyedropperActive;
+  private float eyedropperNormX = -1f, eyedropperNormY = -1f;
+  private int eyedropperSampleColor = 0xff808080;
   private final Handler tapHandler = new Handler(Looper.getMainLooper());
   private final Runnable confirmSingleTap =
       () -> {
@@ -144,6 +153,7 @@ public final class PhotoView extends View {
               public void onLongPress(MotionEvent e) {
                 cancelPendingSingleTapInternal();
                 if (!compare
+                    && !eyedropperActive
                     && !scaleGesture
                     && !dragging
                     && !showingOriginal
@@ -252,6 +262,70 @@ public final class PhotoView extends View {
 
   void setOnHoldCompareChangeListener(OnHoldCompareChangeListener listener) {
     holdCompareListener = listener;
+  }
+
+  void setOnEyedropperSampleListener(OnEyedropperSampleListener listener) {
+    eyedropperListener = listener;
+  }
+
+  void setEyedropperActive(boolean active) {
+    if (eyedropperActive == active) return;
+    eyedropperActive = active;
+    if (!active) {
+      eyedropperNormX = -1f;
+      eyedropperNormY = -1f;
+    } else {
+      finishHeldOriginal();
+    }
+    invalidate();
+  }
+
+  boolean isEyedropperActive() {
+    return eyedropperActive;
+  }
+
+  /**
+   * Samples a 5×5 neighborhood around the tapped coordinate on the rendered preview bitmap and
+   * notifies the WB eyedropper listener. Returns true if the tap landed inside the photo frame.
+   */
+  private boolean trySampleEyedropper(float touchX, float touchY) {
+    if (!eyedropperActive || compare) return false;
+    updateFrame();
+    if (frame.isEmpty() || !frame.contains(touchX, touchY)) return false;
+    Bitmap liveAfter = after != null && !after.isRecycled() ? after : null;
+    Bitmap liveBefore = before != null && !before.isRecycled() ? before : null;
+    Bitmap target = liveAfter != null ? liveAfter : liveBefore;
+    if (target == null || target.getWidth() <= 0 || target.getHeight() <= 0) return false;
+    float nx = Math.max(0f, Math.min(1f, (touchX - frame.left) / frame.width()));
+    float ny = Math.max(0f, Math.min(1f, (touchY - frame.top) / frame.height()));
+    int cx = Math.max(0, Math.min(target.getWidth() - 1, Math.round(nx * (target.getWidth() - 1))));
+    int cy = Math.max(0, Math.min(target.getHeight() - 1, Math.round(ny * (target.getHeight() - 1))));
+    int x0 = Math.max(0, cx - 2);
+    int x1 = Math.min(target.getWidth() - 1, cx + 2);
+    int y0 = Math.max(0, cy - 2);
+    int y1 = Math.min(target.getHeight() - 1, cy + 2);
+    long sr = 0, sg = 0, sb = 0;
+    int count = 0;
+    for (int py = y0; py <= y1; py++) {
+      for (int px = x0; px <= x1; px++) {
+        int c = target.getPixel(px, py);
+        sr += Color.red(c);
+        sg += Color.green(c);
+        sb += Color.blue(c);
+        count++;
+      }
+    }
+    if (count <= 0) return false;
+    int r = (int) Math.round(sr / (double) count);
+    int g = (int) Math.round(sg / (double) count);
+    int b = (int) Math.round(sb / (double) count);
+    eyedropperNormX = nx;
+    eyedropperNormY = ny;
+    eyedropperSampleColor = Color.rgb(r, g, b);
+    if (Haptics.enabled) performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+    invalidate();
+    if (eyedropperListener != null) eyedropperListener.onEyedropperSampled(r, g, b, nx, ny);
+    return true;
   }
 
   static float framePadDp() {
@@ -486,9 +560,55 @@ public final class PhotoView extends View {
     if (holdBadgeProgress > 0.01f && !compare) {
       drawHoldOriginalBadge(c, density, holdBadgeProgress);
     }
+    if (eyedropperActive && eyedropperNormX >= 0f && !compare) {
+      drawEyedropperReticle(c, density);
+    }
     if (zoomBadgeAlpha > 0.01f && shouldAnimate()) {
       drawZoomBadge(c, density, zoomBadgeAlpha);
     }
+  }
+
+  private void drawEyedropperReticle(Canvas c, float d) {
+    float sx = frame.left + eyedropperNormX * frame.width();
+    float sy = frame.top + eyedropperNormY * frame.height();
+    float outerR = 16f * d;
+    float innerR = 11f * d;
+    float armGap = 4.5f * d;
+    float armLen = 8.5f * d;
+
+    // Outer dark halo for contrast on bright highlights.
+    eyedropperPaint.setStyle(Paint.Style.STROKE);
+    eyedropperPaint.setStrokeWidth(3.5f * d);
+    eyedropperPaint.setColor(0xb0000000);
+    c.drawCircle(sx, sy, outerR, eyedropperPaint);
+
+    // Sampled color ring.
+    eyedropperPaint.setStrokeWidth(4.5f * d);
+    eyedropperPaint.setColor(eyedropperSampleColor);
+    c.drawCircle(sx, sy, (outerR + innerR) * 0.5f, eyedropperPaint);
+
+    // Crisp outer GOLD ring and inner white hairline.
+    eyedropperPaint.setStrokeWidth(1.5f * d);
+    eyedropperPaint.setColor(AppStyle.GOLD);
+    c.drawCircle(sx, sy, outerR, eyedropperPaint);
+    eyedropperPaint.setStrokeWidth(1.25f * d);
+    eyedropperPaint.setColor(0xeeffffff);
+    c.drawCircle(sx, sy, innerR, eyedropperPaint);
+
+    // Center crosshair.
+    eyedropperPaint.setStrokeWidth(2.4f * d);
+    eyedropperPaint.setColor(0xa0000000);
+    c.drawLine(sx - armLen, sy, sx - armGap, sy, eyedropperPaint);
+    c.drawLine(sx + armGap, sy, sx + armLen, sy, eyedropperPaint);
+    c.drawLine(sx, sy - armLen, sx, sy - armGap, eyedropperPaint);
+    c.drawLine(sx, sy + armGap, sx, sy + armLen, eyedropperPaint);
+
+    eyedropperPaint.setStrokeWidth(1.25f * d);
+    eyedropperPaint.setColor(Color.WHITE);
+    c.drawLine(sx - armLen, sy, sx - armGap, sy, eyedropperPaint);
+    c.drawLine(sx + armGap, sy, sx + armLen, sy, eyedropperPaint);
+    c.drawLine(sx, sy - armLen, sx, sy - armGap, eyedropperPaint);
+    c.drawLine(sx, sy + armGap, sx, sy + armLen, eyedropperPaint);
   }
 
   private void drawCompareOverlay(Canvas c, float density, float alpha) {
@@ -691,7 +811,8 @@ public final class PhotoView extends View {
       long sinceFirstUp = e.getEventTime() - firstTapUpEventTime;
       float dx = downX - firstTapX, dy = downY - firstTapY;
       boolean isDoubleTap =
-          awaitingSecondTap
+          !eyedropperActive
+              && awaitingSecondTap
               && sinceFirstUp >= 0
               && sinceFirstUp <= SINGLE_TAP_CONFIRM_MS
               && dx * dx + dy * dy <= (float) doubleTapSlop * doubleTapSlop;
@@ -775,6 +896,9 @@ public final class PhotoView extends View {
       recycleVelocity();
       intercept(false);
       if (!pendingSingleTapCanceled && !doubleTapHandled && !dragging && !scaleGesture) {
+        if (eyedropperActive && trySampleEyedropper(downX, downY)) {
+          return true;
+        }
         firstTapX = downX;
         firstTapY = downY;
         firstTapUpEventTime = e.getEventTime();

@@ -143,6 +143,10 @@ public final class MainActivity extends Activity {
   private SharedPreferences prefs;
   private LinearLayout root, editor, header, editorBody, previewColumn, toolsColumn;
   private LinearLayout statusRow;
+  private LinearLayout wbEyedropperHud;
+  private View wbEyedropperSwatch;
+  private TextView wbEyedropperHudLabel;
+  private boolean wbEyedropperActive;
   private FrameLayout photoStage;
   private EditorPhotoStrip editorStrip;
   private OnBackInvokedCallback backCallback;
@@ -372,7 +376,7 @@ public final class MainActivity extends Activity {
   private ImageButton resetButton;
   private View wideDivider;
   private String gradeLightSub = "明暗";
-  private String textureSection = "颗粒光晕";
+  private String textureSection = "柔焦滤镜";
   private String textureGrainSub = "颗粒与光晕";
   private String textureOpticsSub = "胶片光学";
   private boolean dateFineOpen;
@@ -404,10 +408,6 @@ public final class MainActivity extends Activity {
       name = n;
       path = p;
       params = s;
-    }
-
-    long recentTimestamp() {
-      return Math.max(importedAt, lastSavedAt);
     }
 
     String filmStockId() {
@@ -911,8 +911,13 @@ public final class MainActivity extends Activity {
     for (String key : new String[] {
       "grain_amount", "halation_amount", "glare_amount", "dir_couplers_amount",
       "halation_scatter_amount", "density_curve_gamma", "grade_vignette_midpoint",
-      "halation_headroom_ev", "edge_amount", "edge_frame_number", "date_size", "date_intensity"
+      "halation_headroom_ev", "edge_amount", "edge_frame_number", "date_size", "date_intensity",
+      "grade_sharpen_radius", "grade_sharpen_mask"
     }) putDefault(key, sliderDefault(key));
+    putDefault("soft_filter", "none");
+    putDefault("soft_filter_grade", 1);
+    putDefault("grade_texture", 0);
+    putDefault("grade_sharpen", 0);
     putDefault("film_format_mm", 36);
     putDefault("product_defaults", true);
     // Preserve the imported file's exposure until the user explicitly enables the meter.
@@ -941,10 +946,12 @@ public final class MainActivity extends Activity {
   private static double sliderDefault(String key) {
     return switch (key) {
       case "grain_amount", "halation_amount", "glare_amount", "dir_couplers_amount",
-          "halation_scatter_amount", "density_curve_gamma", "date_size", "date_intensity" -> 1;
+          "halation_scatter_amount", "density_curve_gamma", "date_size", "date_intensity",
+          "grade_sharpen_radius" -> 1;
       case "film_strength" -> 100;
       case "halation_headroom_ev" -> 4;
       case "grade_vignette_midpoint" -> 50;
+      case "grade_sharpen_mask" -> 20;
       case "edge_amount" -> 6;
       case "edge_frame_number" -> 36;
       default -> 0;
@@ -1186,6 +1193,7 @@ public final class MainActivity extends Activity {
             "对比原图",
             () -> {
               comparing = !comparing;
+              if (comparing && wbEyedropperActive) setWbEyedropperActive(false);
               updateComparison();
             });
     compareButton.setPadding(dp(6), dp(6), dp(6), dp(6));
@@ -1241,7 +1249,32 @@ public final class MainActivity extends Activity {
     photo = new PhotoView(this);
     photo.setOnClickListener(v -> togglePanelFromPreview());
     photo.setOnHoldCompareChangeListener(this::setHoldCompareChromeHidden);
+    photo.setOnEyedropperSampleListener(this::onWbEyedropperSampled);
     photoStage.addView(photo, new FrameLayout.LayoutParams(-1, -1));
+    wbEyedropperHud = horizontal();
+    wbEyedropperHud.setTag("editor.wb_eyedropper.hud");
+    wbEyedropperHud.setGravity(Gravity.CENTER_VERTICAL);
+    wbEyedropperHud.setPadding(dp(10), dp(5), dp(12), dp(5));
+    GradientDrawable wbHudBg = AppStyle.shape(this, AppStyle.NOTICE_BG, AppStyle.R_SMALL, false);
+    wbHudBg.setStroke(Math.max(1, dp(.75f)), AppStyle.GOLD);
+    wbEyedropperHud.setBackground(wbHudBg);
+    wbEyedropperHud.setClipToOutline(true);
+    wbEyedropperSwatch = new View(this);
+    styleWbSwatch(0xff888888);
+    LinearLayout.LayoutParams swLp = new LinearLayout.LayoutParams(dp(14), dp(14));
+    swLp.rightMargin = dp(8);
+    wbEyedropperHud.addView(wbEyedropperSwatch, swLp);
+    wbEyedropperHudLabel = text("点击照片中性灰区域自动校准白平衡", AppStyle.TYPE_MICRO, AppStyle.NOTICE_INK);
+    AppStyle.setTypeface(wbEyedropperHudLabel, AppStyle.FONT_MEDIUM);
+    AppStyle.setNumericTypeface(wbEyedropperHudLabel);
+    wbEyedropperHudLabel.setSingleLine(true);
+    wbEyedropperHudLabel.setEllipsize(android.text.TextUtils.TruncateAt.END);
+    wbEyedropperHud.addView(wbEyedropperHudLabel, new LinearLayout.LayoutParams(-2, -2));
+    FrameLayout.LayoutParams wbHudLp =
+        new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+    wbHudLp.setMargins(dp(12), dp(10), dp(12), 0);
+    photoStage.addView(wbEyedropperHud, wbHudLp);
+    wbEyedropperHud.setVisibility(View.GONE);
     statusRow = horizontal();
     statusRow.setGravity(Gravity.CENTER);
     statusRow.setPadding(dp(12), 0, dp(12), 0);
@@ -1602,9 +1635,10 @@ public final class MainActivity extends Activity {
           switch (gradeSection) {
             case "曲线" -> 356;
             case "暗角" -> 190;
-            case "颜色" -> 250;
+            case "颜色" -> 292;
             case "颜色分级" -> 246;
             case "颜色混合" -> 258;
+            case "锐化" -> 316;
             default -> "影调".equals(gradeLightSub) ? 300 : 262;
           };
     } else if (selectedTab == 4) {
@@ -1621,6 +1655,7 @@ public final class MainActivity extends Activity {
     } else if (selectedTab == 5) {
       target =
           switch (textureSection) {
+            case "柔焦滤镜" -> 204;
             case "漏光" -> 146;
             case "测光画幅" -> noFilm() ? 270 : 250;
             default -> noFilm() ? 262 : 246;
@@ -2228,6 +2263,7 @@ public final class MainActivity extends Activity {
   }
 
   private void showHome(boolean keepEdits) {
+    setWbEyedropperActive(false);
     releaseExportSession();
     ++homeExportGeneration;
     ++frameLoadTicket;
@@ -2257,7 +2293,6 @@ public final class MainActivity extends Activity {
       refreshHistory();
       if (savedEdit) {
         syncHeroLook();
-        homeScroll.scrollTo(0, 0);
       }
       homeImages.loadVisible();
       queueMissingHomeThumbnails();
@@ -2798,12 +2833,14 @@ public final class MainActivity extends Activity {
     photo.cancelPendingSingleTap();
     finishPendingSliderTaps();
     if (tool == 3) {
+      setWbEyedropperActive(false);
       openCropPage();
       return;
     }
     if (isCurrentTool(tool)) {
       togglePanelVisibility();
     } else {
+      setWbEyedropperActive(false);
       panelCollapsed = false;
       selectedTab = tool;
       buildPanel(true);
@@ -2832,6 +2869,7 @@ public final class MainActivity extends Activity {
     setHoldCompareChromeHidden(false);
     cancelScreenTransitions();
     panelCollapsed = !panelCollapsed;
+    if (panelCollapsed && wbEyedropperActive) setWbEyedropperActive(false);
     if (!panelCollapsed) {
       positionHistogram();
       syncHistogramVisibility();
@@ -3656,12 +3694,14 @@ public final class MainActivity extends Activity {
       buildFramePanel();
     } else {
       boolean wideRail = wideEditor() && !panelCollapsed;
-      String[] textureSections = {"颗粒光晕", "暗房光学", "漏光", "测光画幅"};
+      String[] textureSections = {"柔焦滤镜", "颗粒光晕", "暗房光学", "漏光", "测光画幅"};
       int textureIdx = 0;
       for (int i = 0; i < textureSections.length; i++) {
         if (textureSections[i].equals(textureSection)) textureIdx = i;
       }
       SlidingTabBar textureModules = new SlidingTabBar(this, SlidingTabBar.Variant.ACCENT_PILLS);
+      textureModules.setItemWeights(new float[] {1.12f, 1.12f, 1.12f, 0.68f, 1.12f});
+      textureModules.setAutoSizeRangeSp(9, 11);
       textureModules.setItems(
           textureSections,
           textureIdx,
@@ -3676,7 +3716,9 @@ public final class MainActivity extends Activity {
       add(editor, textureModules, -1, 30);
       gap(editor, wideRail ? 16 : 12);
 
-      if ("颗粒光晕".equals(textureSection)) {
+      if ("柔焦滤镜".equals(textureSection)) {
+        buildSoftFilterSection(wideRail);
+      } else if ("颗粒光晕".equals(textureSection)) {
         LinearLayout subs = horizontal();
         subs.setGravity(Gravity.CENTER_VERTICAL);
         String[] grainSubs = {"颗粒与光晕", "光晕进阶"};
@@ -4136,12 +4178,165 @@ public final class MainActivity extends Activity {
     return sb.length() == 0 ? "未调整任何色域" : "已调色域 · " + sb;
   }
 
+  private void buildSoftFilterSection(boolean wideRail) {
+    String[] filterIds = {"none", "black_mist", "white_mist", "glimmer", "bloom"};
+    String[] filterNames = {"关闭", "黑柔", "白柔", "微光", "柔晕"};
+    String activeFilter = settings.optString("soft_filter", "none");
+    if (Arrays.asList(filterIds).indexOf(activeFilter) < 0) activeFilter = "none";
+    boolean filterOn = !"none".equals(activeFilter);
+
+    LinearLayout kindRow = horizontal();
+    kindRow.setTag("editor.soft_filter.kinds");
+    kindRow.setGravity(Gravity.CENTER_VERTICAL);
+    for (int i = 0; i < filterIds.length; i++) {
+      final String id = filterIds[i];
+      boolean on = id.equals(activeFilter);
+      TextView tab =
+          framelessSubTab(
+              filterNames[i],
+              on,
+              () -> {
+                if (id.equals(settings.optString("soft_filter", "none"))) return;
+                set("soft_filter", id);
+                scheduleRender();
+                buildPanel(true);
+              });
+      tab.setAutoSizeTextTypeUniformWithConfiguration(
+          9, 11, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
+      LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, dp(32), 1f);
+      if (i > 0) tlp.leftMargin = dp(4);
+      kindRow.addView(tab, tlp);
+    }
+    add(editor, kindRow, -1, 32);
+    gap(editor, wideRail ? 14 : 10);
+
+    LinearLayout gradeBlock = vertical();
+    TextView gradeLabel = text("滤镜档位", AppStyle.TYPE_LABEL, MUTED);
+    add(gradeBlock, gradeLabel, -1, 20);
+    gap(gradeBlock, 8);
+    LinearLayout gradeRow = horizontal();
+    gradeRow.setTag("editor.soft_filter.grades");
+    String[] gradeNames = {"1/8", "1/4", "1/2", "1", "2"};
+    int curGrade = Math.max(0, Math.min(4, settings.optInt("soft_filter_grade", 1)));
+    for (int i = 0; i < gradeNames.length; i++) {
+      final int gradeIdx = i;
+      boolean on = filterOn && i == curGrade;
+      TextView chip = text(gradeNames[i], AppStyle.TYPE_LABEL, on ? GOLD : MUTED);
+      chip.setGravity(Gravity.CENTER);
+      chip.setSingleLine(true);
+      chip.setSelected(on);
+      AppStyle.setNumericTypeface(chip);
+      AppStyle.setTypeface(chip, on ? AppStyle.FONT_BOLD : AppStyle.FONT_MEDIUM);
+      GradientDrawable bg =
+          AppStyle.shape(this, on ? AppStyle.ACCENT_SOFT : AppStyle.CONTROL, AppStyle.R_SMALL, false);
+      bg.setStroke(Math.max(1, dp(on ? 1f : .65f)), on ? GOLD : AppStyle.OUTLINE);
+      chip.setBackground(
+          new android.graphics.drawable.RippleDrawable(
+              ColorStateList.valueOf(AppStyle.RIPPLE),
+              bg,
+              AppStyle.shape(this, Color.WHITE, AppStyle.R_SMALL, false)));
+      chip.setContentDescription("滤镜档位 " + gradeNames[i]);
+      chip.setOnClickListener(
+          v -> {
+            if (!filterOn || gradeIdx == settings.optInt("soft_filter_grade", 1)) return;
+            set("soft_filter_grade", gradeIdx);
+            scheduleRender();
+            buildPanel(true);
+          });
+      if (filterOn) controls.add(chip);
+      LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, dp(36), 1f);
+      if (i > 0) clp.leftMargin = dp(6);
+      gradeRow.addView(chip, clp);
+    }
+    add(gradeBlock, gradeRow, -1, 36);
+    if (!filterOn) {
+      gradeBlock.setAlpha(0.38f);
+      disableControlTree(gradeBlock);
+    }
+    add(editor, gradeBlock, -1, -2);
+    gap(editor, 10);
+
+    String hintText =
+        switch (activeFilter) {
+          case "black_mist" -> "黑柔 · 保留暗部反差，柔和晕开高光边缘";
+          case "white_mist" -> "白柔 · 全画面轻雾柔焦，整体柔和提亮";
+          case "glimmer" -> "微光 · 聚光暖调微晕，细节保持通透";
+          case "bloom" -> "柔晕 · 宽半径高光散射，氛围更强";
+          default -> "原图与胶片模式均可用，柔和散射高光而不破坏影调";
+        };
+    TextView hint = text(hintText, AppStyle.TYPE_MICRO, MUTED);
+    hint.setMaxLines(2);
+    add(editor, hint, -1, -2);
+  }
+
+  private void styleWbSwatch(int color) {
+    if (wbEyedropperSwatch == null) return;
+    GradientDrawable dot = new GradientDrawable();
+    dot.setShape(GradientDrawable.OVAL);
+    dot.setColor(color);
+    dot.setStroke(Math.max(1, dp(1f)), 0xccffffff);
+    wbEyedropperSwatch.setBackground(dot);
+  }
+
+  private void setWbEyedropperActive(boolean active) {
+    if (wbEyedropperActive == active) return;
+    wbEyedropperActive = active;
+    if (active && comparing) {
+      comparing = false;
+      updateComparison();
+    }
+    if (photo != null) photo.setEyedropperActive(active);
+    if (wbEyedropperHud != null) {
+      if (active) {
+        styleWbSwatch(0xff888888);
+        if (wbEyedropperHudLabel != null)
+          wbEyedropperHudLabel.setText("点击照片中性灰区域自动校准白平衡");
+        wbEyedropperHud.setVisibility(View.VISIBLE);
+      } else {
+        wbEyedropperHud.setVisibility(View.GONE);
+      }
+    }
+  }
+
+  private void onWbEyedropperSampled(int r, int g, int b, float nx, float ny) {
+    if (destroyed || exporting || activeImport != null) return;
+    double curTemp = settings.optDouble("grade_temperature", 0);
+    double curTint = settings.optDouble("grade_tint", 0);
+    NeutralWbSolver.Result solved = NeutralWbSolver.solve(r, g, b, curTemp, curTint);
+    set("grade_temperature", solved.temperature);
+    set("grade_tint", solved.tint);
+    styleWbSwatch(Color.rgb(r, g, b));
+    if (wbEyedropperHudLabel != null) {
+      wbEyedropperHudLabel.setText(
+          String.format(
+              Locale.US,
+              "已校准 · 色温 %+d / 色调 %+d%s",
+              solved.temperature,
+              solved.tint,
+              solved.clamped ? "（已达上限）" : ""));
+    }
+    SeekBar tempBar = sliders.get("grade_temperature");
+    TextView tempVal = values.get("grade_temperature");
+    if (tempBar != null && tempVal != null) {
+      tempBar.setProgress(solved.temperature + 100);
+      refreshSliderValue("grade_temperature", solved.temperature, "", tempBar, tempVal);
+    }
+    SeekBar tintBar = sliders.get("grade_tint");
+    TextView tintVal = values.get("grade_tint");
+    if (tintBar != null && tintVal != null) {
+      tintBar.setProgress(solved.tint + 100);
+      refreshSliderValue("grade_tint", solved.tint, "", tintBar, tintVal);
+    }
+    scheduleRender();
+  }
+
   private void buildGradePanel() {
     // 旧会话把「基础」叫了整年，别让老设置落到错误的默认页。
     if ("基础".equals(gradeSection)) gradeSection = "光影";
     if ("HSL".equals(gradeSection)) gradeSection = "颜色混合";
-    String[] sections = {"光影", "颜色", "曲线", "颜色分级", "颜色混合", "暗角"};
-    String[] labels = {"光影", "颜色", "曲线", "颜色分级", "混色", "暗角"};
+    if (!"颜色".equals(gradeSection) && wbEyedropperActive) setWbEyedropperActive(false);
+    String[] sections = {"光影", "颜色", "曲线", "颜色分级", "颜色混合", "暗角", "锐化"};
+    String[] labels = {"光影", "颜色", "曲线", "颜色分级", "混色", "暗角", "锐化"};
     int currentIdx = 0;
     for (int i = 0; i < sections.length; i++) {
       if (gradeSection.equals(sections[i])) {
@@ -4151,14 +4346,18 @@ public final class MainActivity extends Activity {
     }
     final int activeIdx = currentIdx;
     SlidingTabBar groups = new SlidingTabBar(this, SlidingTabBar.Variant.ACCENT_PILLS);
+    groups.setItemWeights(new float[] {1f, 1f, 1f, 1.55f, 1f, 1f, 1f});
+    groups.setAutoSizeRangeSp(9, 11);
     groups.setItems(
         labels,
         activeIdx,
         idx -> {
           if (gradeSection.equals(sections[idx])) return;
+          if (wbEyedropperActive) setWbEyedropperActive(false);
           prevGradeSectionIndex = activeIdx;
           gradeSection = sections[idx];
           buildPanel();
+          animatePanel();
         });
     for (int i = 0; i < groups.getTabCount(); i++) controls.add(groups.getTabView(i));
     int slideDir = 0;
@@ -4231,6 +4430,84 @@ public final class MainActivity extends Activity {
           slider("grade_brightness", "亮度", -50, 50, 1, "");
         }
       } else if (gradeSection.equals("颜色")) {
+        LinearLayout wbRow = horizontal();
+        wbRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout pickerBtn = horizontal();
+        pickerBtn.setTag("editor.grade.wb_eyedropper");
+        pickerBtn.setGravity(Gravity.CENTER_VERTICAL);
+        pickerBtn.setPadding(dp(12), dp(6), dp(14), dp(6));
+        pickerBtn.setClickable(true);
+        pickerBtn.setFocusable(true);
+        pickerBtn.setSelected(wbEyedropperActive);
+        GradientDrawable pickerBg =
+            AppStyle.shape(
+                this,
+                wbEyedropperActive ? AppStyle.ACCENT_SOFT : AppStyle.CONTROL,
+                AppStyle.R_SMALL,
+                false);
+        pickerBg.setStroke(
+            Math.max(1, dp(wbEyedropperActive ? 1f : .65f)),
+            wbEyedropperActive ? GOLD : AppStyle.OUTLINE);
+        pickerBtn.setBackground(
+            new android.graphics.drawable.RippleDrawable(
+                ColorStateList.valueOf(AppStyle.RIPPLE),
+                pickerBg,
+                AppStyle.shape(this, Color.WHITE, AppStyle.R_SMALL, false)));
+        ImageView pickerIcon = new ImageView(this);
+        pickerIcon.setImageResource(R.drawable.ic_ui_eyedropper);
+        pickerIcon.setImageTintList(ColorStateList.valueOf(wbEyedropperActive ? GOLD : INK));
+        pickerIcon.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(16), dp(16));
+        iconLp.rightMargin = dp(6);
+        pickerBtn.addView(pickerIcon, iconLp);
+        TextView pickerLabel =
+            text(
+                wbEyedropperActive ? "取样中 · 点击灰区" : "中性灰吸管",
+                AppStyle.TYPE_LABEL,
+                wbEyedropperActive ? GOLD : INK);
+        AppStyle.setTypeface(
+            pickerLabel, wbEyedropperActive ? AppStyle.FONT_BOLD : AppStyle.FONT_MEDIUM);
+        pickerLabel.setSingleLine(true);
+        pickerBtn.addView(pickerLabel, new LinearLayout.LayoutParams(-2, -2));
+        pickerBtn.setContentDescription(wbEyedropperActive ? "结束白平衡取样" : "中性灰白平衡吸管");
+        pickerBtn.setOnClickListener(
+            v -> {
+              setWbEyedropperActive(!wbEyedropperActive);
+              buildPanel(true);
+            });
+        controls.add(pickerBtn);
+        wbRow.addView(pickerBtn, new LinearLayout.LayoutParams(-2, dp(34)));
+        wbRow.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
+
+        TextView resetWb = text("重置", AppStyle.TYPE_LABEL, INK);
+        AppStyle.setTypeface(resetWb, AppStyle.FONT_MEDIUM);
+        resetWb.setGravity(Gravity.CENTER);
+        resetWb.setPadding(dp(12), 0, dp(12), 0);
+        GradientDrawable resetWbBg = AppStyle.shape(this, AppStyle.CONTROL, AppStyle.R_SMALL, false);
+        resetWbBg.setStroke(Math.max(1, dp(.65f)), AppStyle.OUTLINE);
+        resetWb.setBackground(
+            new android.graphics.drawable.RippleDrawable(
+                ColorStateList.valueOf(AppStyle.RIPPLE),
+                resetWbBg,
+                AppStyle.shape(this, Color.WHITE, AppStyle.R_SMALL, false)));
+        resetWb.setOnClickListener(
+            v -> {
+              boolean editedNow =
+                  Math.abs(settings.optDouble("grade_temperature", 0)) > .001
+                      || Math.abs(settings.optDouble("grade_tint", 0)) > .001
+                      || Math.abs(settings.optDouble("grade_saturation", 0)) > .001;
+              if (!editedNow && !wbEyedropperActive) return;
+              setWbEyedropperActive(false);
+              set("grade_temperature", 0);
+              set("grade_tint", 0);
+              set("grade_saturation", 0);
+              scheduleRender();
+              buildPanel(true);
+            });
+        controls.add(resetWb);
+        wbRow.addView(resetWb, new LinearLayout.LayoutParams(-2, dp(34)));
+        add(editor, wbRow, -1, 34);
+        gap(editor, 10);
         slider("grade_temperature", "色温", -100, 100, 1, "");
         slider("grade_tint", "色调", -100, 100, 1, "");
         slider("grade_saturation", "饱和度", -100, 100, 1, "");
@@ -4309,9 +4586,50 @@ public final class MainActivity extends Activity {
         summary.setSingleLine(false);
         summary.setMaxLines(2);
         add(editor, summary, -1, -2);
-      } else {
+      } else if (gradeSection.equals("暗角")) {
         slider("grade_vignette", "暗角", -100, 100, 1, "");
         slider("grade_vignette_midpoint", "暗角范围", 0, 100, 1, "");
+      } else {
+        LinearLayout sharpHead = horizontal();
+        sharpHead.setGravity(Gravity.CENTER_VERTICAL);
+        TextView sharpTitle = text("锐化与纹理", AppStyle.TYPE_BODY, INK);
+        AppStyle.setTypeface(sharpTitle, AppStyle.FONT_BOLD);
+        sharpHead.addView(sharpTitle, new LinearLayout.LayoutParams(0, -2, 1f));
+        TextView resetSharp = text("重置", AppStyle.TYPE_LABEL, INK);
+        AppStyle.setTypeface(resetSharp, AppStyle.FONT_MEDIUM);
+        resetSharp.setGravity(Gravity.CENTER);
+        resetSharp.setPadding(dp(12), 0, dp(12), 0);
+        GradientDrawable resetSharpBg =
+            AppStyle.shape(this, AppStyle.CONTROL, AppStyle.R_SMALL, false);
+        resetSharpBg.setStroke(Math.max(1, dp(.65f)), AppStyle.OUTLINE);
+        resetSharp.setBackground(
+            new android.graphics.drawable.RippleDrawable(
+                ColorStateList.valueOf(AppStyle.RIPPLE),
+                resetSharpBg,
+                AppStyle.shape(this, Color.WHITE, AppStyle.R_SMALL, false)));
+        resetSharp.setOnClickListener(
+            v -> {
+              boolean editedNow =
+                  Math.abs(settings.optDouble("grade_texture", 0)) > .001
+                      || Math.abs(settings.optDouble("grade_sharpen", 0)) > .001
+                      || Math.abs(settings.optDouble("grade_sharpen_radius", 1.0) - 1.0) > .001
+                      || Math.abs(settings.optDouble("grade_sharpen_mask", 20) - 20) > .001;
+              if (!editedNow) return;
+              set("grade_texture", 0);
+              set("grade_sharpen", 0);
+              set("grade_sharpen_radius", 1.0);
+              set("grade_sharpen_mask", 20);
+              scheduleRender();
+              buildPanel(true);
+            });
+        controls.add(resetSharp);
+        sharpHead.addView(resetSharp, new LinearLayout.LayoutParams(-2, dp(30)));
+        add(editor, sharpHead, -1, 30);
+        gap(editor, 10);
+        slider("grade_texture", "纹理", -100, 100, 1, "");
+        slider("grade_sharpen", "锐化数量", 0, 100, 1, "");
+        slider("grade_sharpen_radius", "锐化半径", 0.5, 3.0, 0.1, " px");
+        slider("grade_sharpen_mask", "锐化蒙版", 0, 100, 1, " %");
       }
     } finally {
       editor = savedEditor;
@@ -6184,6 +6502,11 @@ public final class MainActivity extends Activity {
       exitBatchPaste();
       return;
     }
+    if (wbEyedropperActive) {
+      setWbEyedropperActive(false);
+      buildPanel(true);
+      return;
+    }
     if (homeScreen.getVisibility() != View.VISIBLE) leaveEditor();
     else finish();
   }
@@ -6661,8 +6984,14 @@ public final class MainActivity extends Activity {
   }
 
   private String number(String key, double value, String suffix) {
-    if (key.equals("edge_amount")) return String.format(Locale.US, "%.1f%s", value, suffix);
-    if (key.equals("edge_frame_number")) return Long.toString(Math.round(value));
+    if (key.equals("edge_amount") || key.equals("grade_sharpen_radius"))
+      return String.format(Locale.US, "%.1f%s", value, suffix);
+    if (key.equals("edge_frame_number") || key.equals("grade_sharpen"))
+      return Long.toString(Math.round(value));
+    if (key.equals("grade_texture")) {
+      long rounded = Math.round(value);
+      return rounded > 0 ? "+" + rounded : Long.toString(rounded);
+    }
     if (suffix != null && suffix.trim().equals("%")) return Math.round(value) + suffix;
     return String.format(
         Locale.US, "%s%.2f%s", value > 0 && !suffix.contains("×") ? "+" : "", value, suffix);
@@ -6971,7 +7300,12 @@ public final class MainActivity extends Activity {
       j.put("grain_active", grainInput > 0);
       j.put("halation_active", halationInput > 0);
       j.put("glare_active", !positive && recipe.optDouble("glare_amount", 1) > 0);
-      j.put("dir_couplers_active", recipe.optDouble("dir_couplers_amount", 1) > 0);
+      j.put(
+          "dir_couplers_active",
+          !FilmStockPolicy.monochrome(filmStock) && recipe.optDouble("dir_couplers_amount", 1) > 0);
+      // Keep full DIR interlayer color matrix without cross-pixel diffusion so 1024px preview
+      // and full-res export match cleanly on high-ISO noisy shadows.
+      j.put("dir_couplers_diffusion_size_um", 0.0);
       SceneLatitudePolicy.Params latitude =
           SceneLatitudePolicy.fromSliders(
               recipe.optDouble(SceneLatitudePolicy.KEY_HIGHLIGHT, 0),
@@ -8540,7 +8874,7 @@ public final class MainActivity extends Activity {
     main.post(this::pumpHomeThumbnails);
     activeImport = null;
     ArrayList<Frame> added = new ArrayList<>();
-    long importedAt = nextRecentTimestamp();
+    long importedAt = nextImportTimestamp();
     for (PendingImport item : imported) {
       Frame frame =
           new Frame(item.id, item.name, item.path, pristineParamsJson());
@@ -9230,7 +9564,7 @@ public final class MainActivity extends Activity {
             Frame importedFrame =
                 new Frame(id, job.name, original.getAbsolutePath(), importedParams);
             importedFrame.edited = job.initialSettings != null;
-            importedFrame.importedAt = nextRecentTimestamp();
+            importedFrame.importedAt = nextImportTimestamp();
             importedFrame.formatLabel = importedFormat;
             importedFrame.fileSize = importedFileSize;
             library.add(importedFrame);
@@ -9537,6 +9871,7 @@ public final class MainActivity extends Activity {
   }
 
   private void reset() {
+    setWbEyedropperActive(false);
     settings = new JSONObject();
     defaults();
     buildPanel();
@@ -9622,29 +9957,28 @@ public final class MainActivity extends Activity {
   }
 
   private void sortLibrary() {
-    // 最近导入或保存的照片优先；同一批导入按拍摄时间新到旧排列。
+    // 严格按导入顺序排列（新导入批次在前，同批次按拍摄时间新到旧）；编辑保存不改变位置。
     library.sort(
-        Comparator.comparingLong(Frame::recentTimestamp)
-            .thenComparingLong(frame -> frame.sourceTimestamp)
-            .reversed());
+        (a, b) ->
+            LibraryRepository.compareImportOrder(
+                a.importedAt, a.sourceTimestamp, b.importedAt, b.sourceTimestamp));
   }
 
-  private long nextRecentTimestamp() {
+  private long nextImportTimestamp() {
     long now = System.currentTimeMillis();
-    // 保存和导入按操作先后排序，即使发生在同一毫秒或系统时钟回拨。
-    return library.isEmpty() ? now : Math.max(now, library.get(0).recentTimestamp() + 1);
+    long latest = 0;
+    for (Frame frame : library) {
+      if (frame.importedAt > latest) latest = frame.importedAt;
+    }
+    // 每次导入单调递增，即使发生在同一毫秒或系统时钟回拨。
+    return latest > 0 ? Math.max(now, latest + 1) : now;
   }
 
   private boolean saveRecentEdit(Frame frame) {
-    int previousPosition = library.indexOf(frame);
     long previousSavedAt = frame.lastSavedAt;
-    frame.lastSavedAt = nextRecentTimestamp();
-    library.remove(previousPosition);
-    library.add(0, frame);
+    frame.lastSavedAt = System.currentTimeMillis();
     if (saveLibrary()) return true;
     frame.lastSavedAt = previousSavedAt;
-    library.remove(0);
-    library.add(previousPosition, frame);
     return false;
   }
 
@@ -10907,6 +11241,7 @@ public final class MainActivity extends Activity {
   }
 
   private void openFrame(Frame frame, String initialSettings, boolean preserveView) {
+    setWbEyedropperActive(false);
     releaseExportSession();
     if (exporting || !ready) return;
     ++homeExportGeneration;
@@ -11108,6 +11443,7 @@ public final class MainActivity extends Activity {
 
   private void openCropPage() {
     if (source == null || exporting || activeImport != null || cropPage != null) return;
+    setWbEyedropperActive(false);
     if (photo != null) photo.cancelPendingSingleTap();
     finishPendingSliderTaps();
     RectF initial =

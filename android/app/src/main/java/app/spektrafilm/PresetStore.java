@@ -50,9 +50,11 @@ final class PresetStore {
         "grain_amount", "halation_amount", "halation_scatter_amount", "halation_boost_ev",
         "halation_headroom_ev", "antihalation_removed", "dir_couplers_amount", "density_curve_gamma",
         "lens_blur_um", "scanner_lens_blur", "glare_amount", "auto_exposure", "auto_exposure_method",
+        "soft_filter", "soft_filter_grade",
         "grade_enabled", "grade_exposure", "grade_contrast", "grade_brightness", "grade_highlights",
         "grade_shadows", "grade_white", "grade_black", "grade_temperature", "grade_tint",
         "grade_saturation", "grade_vignette", "grade_vignette_midpoint",
+        "grade_texture", "grade_sharpen", "grade_sharpen_radius", "grade_sharpen_mask",
         "curve_rgb", "curve_luma", "curve_r", "curve_g", "curve_b",
         "light_leak_amount", "light_leak_layout", "light_leak_mode", "light_leak_placement",
         "light_leak_seed"));

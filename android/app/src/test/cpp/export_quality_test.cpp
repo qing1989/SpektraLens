@@ -2123,6 +2123,93 @@ int main(int argc, char **argv) {
         check_foliage_guard();
         check_film_cards(argv[1]);
         check_seasonal_overlay(argv[1]);
+        {
+            // Soft Focus Filter + Sharpen & Texture + HDR gainmap compatibility regression.
+            mobile::Image16 synth;
+            synth.width = 160;
+            synth.height = 120;
+            synth.rgba.resize(size_t(synth.width) * synth.height * 4);
+            for (uint32_t y = 0; y < synth.height; ++y) {
+                for (uint32_t x = 0; x < synth.width; ++x) {
+                    const size_t idx = (size_t(y) * synth.width + x) * 4;
+                    const bool lamp = (x >= 65 && x < 95 && y >= 45 && y < 75);
+                    const bool step = (x >= 120);
+                    const uint16_t v = lamp ? 64000u : (step ? 40000u : 8000u);
+                    synth.rgba[idx + 0] = v;
+                    synth.rgba[idx + 1] = v;
+                    synth.rgba[idx + 2] = v;
+                    synth.rgba[idx + 3] = 65535u;
+                }
+            }
+            auto id_edits = spk::Json::object();
+            id_edits.set("soft_filter", spk::Json(std::string("none")));
+            id_edits.set("soft_filter_grade", spk::Json(1.0));
+            id_edits.set("grade_texture", spk::Json(0.0));
+            id_edits.set("grade_sharpen", spk::Json(0.0));
+            check(mobile::is_identity_edits(id_edits), "Default soft_filter/sharpen must remain identity");
+
+            auto pixel_r = [](const mobile::Image16 &im, uint32_t x, uint32_t y) {
+                return im.rgba[(size_t(y) * im.width + x) * 4];
+            };
+            // Test all 4 soft focus modes bloom highlights into adjacent dark pixels.
+            uint16_t black_shadow = 0, white_shadow = 0;
+            for (const std::string kind : {"black_mist", "white_mist", "glimmer", "bloom"}) {
+                auto lo = spk::Json::object();
+                lo.set("soft_filter", spk::Json(kind));
+                lo.set("soft_filter_grade", spk::Json(0.0));
+                check(!mobile::is_identity_edits(lo), "Active soft filter must not be identity: " + kind);
+                auto hi = spk::Json::object();
+                hi.set("soft_filter", spk::Json(kind));
+                hi.set("soft_filter_grade", spk::Json(4.0));
+                auto out_lo = mobile::apply_edits(synth.rgba.data(), synth.width, synth.height, synth.width, lo);
+                auto out_hi = mobile::apply_edits(synth.rgba.data(), synth.width, synth.height, synth.width, hi);
+                // Adjacent to bright lamp (x=63, y=60) should bloom above base 8000, stronger at grade 4.
+                const uint16_t halo_lo = pixel_r(out_lo, 63, 60);
+                const uint16_t halo_hi = pixel_r(out_hi, 63, 60);
+                check(halo_lo > 8050u, "Soft filter " + kind + " did not diffuse highlight");
+                check(halo_hi > halo_lo, "Soft filter " + kind + " grade 4 must exceed grade 0");
+                if (kind == "black_mist") black_shadow = pixel_r(out_hi, 5, 5);
+                if (kind == "white_mist") white_shadow = pixel_r(out_hi, 5, 5);
+            }
+            check(white_shadow > black_shadow + 1500u,
+                  "White mist should lift far shadows more than black mist");
+
+            // Test Sharpen & Texture + edge mask protection.
+            auto sh_no_mask = spk::Json::object();
+            sh_no_mask.set("grade_sharpen", spk::Json(80.0));
+            sh_no_mask.set("grade_sharpen_radius", spk::Json(1.5));
+            sh_no_mask.set("grade_sharpen_mask", spk::Json(0.0));
+            check(!mobile::is_identity_edits(sh_no_mask), "Active sharpen must not be identity");
+            auto sh_out = mobile::apply_edits(synth.rgba.data(), synth.width, synth.height, synth.width, sh_no_mask);
+            // Right of step edge (x=120) should overshoot above 40000; left (x=119) undershoot below 8000.
+            check(pixel_r(sh_out, 120, 10) > 40500u, "Sharpen must boost bright side of step edge");
+            check(pixel_r(sh_out, 119, 10) < 7500u, "Sharpen must deepen dark side of step edge");
+
+            auto tx_pos = spk::Json::object();
+            tx_pos.set("grade_texture", spk::Json(75.0));
+            check(!mobile::is_identity_edits(tx_pos), "Active texture must not be identity");
+            auto tx_out = mobile::apply_edits(synth.rgba.data(), synth.width, synth.height, synth.width, tx_pos);
+            check(pixel_r(tx_out, 120, 10) > 40300u, "Positive texture must enhance micro-contrast at edge");
+
+            // grade_enabled=false disables sharpen/texture while soft_filter stays independent.
+            auto grade_off = spk::Json::object();
+            grade_off.set("grade_enabled", spk::Json(false));
+            grade_off.set("grade_sharpen", spk::Json(80.0));
+            grade_off.set("grade_texture", spk::Json(80.0));
+            check(mobile::is_identity_edits(grade_off), "grade_enabled=false must disable sharpen/texture");
+
+            // HDR gainmap compatibility when both soft_filter and sharpen are active.
+            auto hdr_both = spk::Json::object();
+            hdr_both.set("soft_filter", spk::Json(std::string("black_mist")));
+            hdr_both.set("soft_filter_grade", spk::Json(2.0));
+            hdr_both.set("grade_sharpen", spk::Json(40.0));
+            auto hdr_res = mobile::apply_edits_hdr_gainmap(
+                synth.rgba.data(), nullptr, synth.width, synth.height, synth.width,
+                hdr_both, 2.0, false, nullptr, "", true, nullptr);
+            check(hdr_res.sdr.width == synth.width && hdr_res.gain_width == (synth.width + 3) / 4,
+                  "HDR gainmap dimensions broken with soft_filter + sharpen");
+            std::cout << "Soft focus & sharpen/texture regression passed\n";
+        }
         mobile::Image16 image;
         image.width = 320;
         image.height = 224;

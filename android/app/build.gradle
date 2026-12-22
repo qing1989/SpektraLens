@@ -328,6 +328,23 @@ tasks.register('testSeasonalFilmPack', JavaExec) {
 }
 tasks.named('check').configure { dependsOn 'testSeasonalFilmPack' }
 
+def neutralWbTestClasses = layout.buildDirectory.dir('neutral-wb-tests')
+tasks.register('compileNeutralWbSolverTests', JavaCompile) {
+    source 'src/main/java/app/spektrafilm/NeutralWbSolver.java',
+            'src/test/java/app/spektrafilm/NeutralWbSolverTest.java'
+    classpath = files()
+    destinationDirectory = neutralWbTestClasses
+    sourceCompatibility = '17'
+    targetCompatibility = '17'
+    options.encoding = 'UTF-8'
+}
+tasks.register('testNeutralWbSolver', JavaExec) {
+    dependsOn 'compileNeutralWbSolverTests'
+    classpath = files(neutralWbTestClasses)
+    mainClass = 'app.spektrafilm.NeutralWbSolverTest'
+}
+tasks.named('check').configure { dependsOn 'testNeutralWbSolver' }
+
 gradle.taskGraph.whenReady { graph ->
     def packagingTasks = ['assembleRelease', 'bundleRelease', 'packageRelease']
     if (graph.allTasks.any { packagingTasks.contains(it.name) }

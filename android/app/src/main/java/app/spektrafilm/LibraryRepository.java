@@ -40,6 +40,16 @@ final class LibraryRepository {
     return new File(filesDir, "library.json.bak");
   }
 
+  /**
+   * Orders library items strictly by import order (newest import batch first; within the same
+   * batch, newest capture timestamp first). Editing a photo never moves its position.
+   */
+  static int compareImportOrder(
+      long importedAtA, long sourceTimestampA, long importedAtB, long sourceTimestampB) {
+    int cmp = Long.compare(importedAtB, importedAtA);
+    return cmp != 0 ? cmp : Long.compare(sourceTimestampB, sourceTimestampA);
+  }
+
   static void load(
       File filesDir,
       String defaultParamsJson,

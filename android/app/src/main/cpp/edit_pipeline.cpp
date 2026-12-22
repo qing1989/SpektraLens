@@ -1246,6 +1246,206 @@ void blur(std::vector<float> &v, int w, int h, int r, int passes = 1) {
     }
 }
 
+void approx_gaussian_f32(std::vector<float> &buf, uint32_t w, uint32_t h, int ch, float sigma) {
+    if (sigma < 0.35f) return;
+    // 3-pass box blur approximates Gaussian with variance 3*(2r+1)^2/12 ~ sigma^2.
+    const int r = std::max(1, int(std::lround(std::sqrt(sigma * sigma * 4.f / 3.f + 0.25f) - 0.5f)));
+    for (int pass = 0; pass < 3; ++pass) {
+        box_blur_h_inplace_f32(buf.data(), w, h, r, ch);
+        box_blur_v_inplace_f32(buf.data(), w, h, r, ch);
+    }
+}
+
+struct SpatialOptics {
+    std::string soft_filter;        // "" | "none" | "black_mist" | "white_mist" | "glimmer" | "bloom"
+    int soft_grade = 1;             // 0..4 => 1/8, 1/4, 1/2, 1, 2
+    float texture = 0.f;            // -100..+100
+    float sharpen = 0.f;            // 0..100
+    float sharpen_radius = 1.f;     // 0.5..3.0 px (at 1200px ref)
+    float sharpen_mask = 20.f;      // 0..100
+
+    explicit SpatialOptics(const spk::Json &j) {
+        soft_filter = j.at("soft_filter").as_string();
+        if (soft_filter == "none") soft_filter.clear();
+        soft_grade = std::clamp(int(j.at("soft_filter_grade").as_int(1)), 0, 4);
+        if (j.at("grade_enabled").as_bool(true)) {
+            texture = num(j, "grade_texture", 0.f, -100.f, 100.f);
+            sharpen = num(j, "grade_sharpen", 0.f, 0.f, 100.f);
+            sharpen_radius = num(j, "grade_sharpen_radius", 1.f, 0.5f, 3.0f);
+            sharpen_mask = num(j, "grade_sharpen_mask", 20.f, 0.f, 100.f);
+        }
+    }
+
+    bool soft_active() const {
+        return soft_filter == "black_mist" || soft_filter == "white_mist" ||
+               soft_filter == "glimmer" || soft_filter == "bloom";
+    }
+    bool detail_active() const { return std::fabs(texture) > 0.01f || sharpen > 0.01f; }
+    bool active() const { return soft_active() || detail_active(); }
+};
+
+void apply_soft_filter(Image16 &out, uint32_t left, uint32_t top, uint32_t w, uint32_t h,
+                       const std::string &kind, int grade_idx) {
+    if (w < 8 || h < 8) return;
+    static constexpr float kGradeMul[5] = {0.22f, 0.36f, 0.54f, 0.76f, 1.00f};
+    const float strength = kGradeMul[std::clamp(grade_idx, 0, 4)];
+    const uint32_t long_edge = std::max(w, h);
+    const uint32_t kMaxGrid = 420;
+    const uint32_t gw = long_edge > kMaxGrid
+        ? std::max<uint32_t>(16, uint32_t(std::lround(double(w) * kMaxGrid / long_edge))) : w;
+    const uint32_t gh = long_edge > kMaxGrid
+        ? std::max<uint32_t>(16, uint32_t(std::lround(double(h) * kMaxGrid / long_edge))) : h;
+
+    const auto &lut = silver_edr_lut();
+    constexpr float inv65535 = 1.f / 65535.f;
+    const bool is_black = (kind == "black_mist");
+    const bool is_white = (kind == "white_mist");
+    const bool is_glimmer = (kind == "glimmer");
+
+    std::vector<float> glow(size_t(gw) * gh * 3, 0.f);
+    for_each_row(gh, gw, [&](uint32_t gy) {
+        const uint32_t sy = std::min(h - 1, uint32_t((gy + 0.5f) * float(h) / float(gh)));
+        const uint16_t *srow = &out.rgba[(size_t(top + sy) * out.width + left) * 4];
+        float *drow = &glow[size_t(gy) * gw * 3];
+        for (uint32_t gx = 0; gx < gw; ++gx) {
+            const uint32_t sx = std::min(w - 1, uint32_t((gx + 0.5f) * float(w) / float(gw)));
+            const uint16_t *p = srow + size_t(sx) * 4;
+            const float lr = lut.to_lin(p[0] * inv65535);
+            const float lg = lut.to_lin(p[1] * inv65535);
+            const float lb = lut.to_lin(p[2] * inv65535);
+            const float lum = lr * 0.2126f + lg * 0.7152f + lb * 0.0722f;
+            float w_hi = 1.f;
+            if (is_black) {
+                w_hi = smooth(0.18f, 0.72f, lum);
+            } else if (is_glimmer) {
+                w_hi = smooth(0.32f, 0.85f, lum);
+            } else if (!is_white) {  // bloom
+                w_hi = smooth(0.12f, 0.65f, lum);
+            } else {  // white_mist: all tones veil + extra highlights
+                w_hi = 0.28f + 0.72f * smooth(0.08f, 0.70f, lum);
+            }
+            drow[size_t(gx) * 3 + 0] = lr * w_hi;
+            drow[size_t(gx) * 3 + 1] = lg * w_hi;
+            drow[size_t(gx) * 3 + 2] = lb * w_hi;
+        }
+    });
+
+    const float base_sigma = is_glimmer ? 0.022f : (is_white ? 0.044f : (is_black ? 0.032f : 0.048f));
+    const float sigma = std::max(1.5f, base_sigma * float(std::max(gw, gh)) * (0.75f + 0.55f * strength));
+    approx_gaussian_f32(glow, gw, gh, 3, sigma);
+
+    const float mix_gain = is_white ? (0.42f * strength)
+                         : is_black ? (0.58f * strength)
+                         : is_glimmer ? (0.52f * strength)
+                                      : (0.72f * strength);
+    const float white_veil = is_white ? (0.028f * strength) : 0.f;
+    const float warm_r = is_glimmer ? 1.06f : 1.0f;
+    const float warm_b = is_glimmer ? 0.94f : 1.0f;
+
+    for_each_row(h, w, [&](uint32_t y) {
+        const float gy = std::clamp((y + 0.5f) * float(gh) / float(h) - 0.5f, 0.f, float(gh - 1));
+        const uint32_t y0 = uint32_t(gy), y1 = std::min(y0 + 1, gh - 1);
+        const float fy = gy - float(y0);
+        const float *gr0 = &glow[size_t(y0) * gw * 3];
+        const float *gr1 = &glow[size_t(y1) * gw * 3];
+        uint16_t *dst = &out.rgba[(size_t(top + y) * out.width + left) * 4];
+        for (uint32_t x = 0; x < w; ++x, dst += 4) {
+            const float gx = std::clamp((x + 0.5f) * float(gw) / float(w) - 0.5f, 0.f, float(gw - 1));
+            const uint32_t x0 = uint32_t(gx), x1 = std::min(x0 + 1, gw - 1);
+            const float fx = gx - float(x0);
+            float g[3];
+            for (int c = 0; c < 3; ++c) {
+                const float topv = gr0[size_t(x0) * 3 + c] * (1.f - fx) + gr0[size_t(x1) * 3 + c] * fx;
+                const float botv = gr1[size_t(x0) * 3 + c] * (1.f - fx) + gr1[size_t(x1) * 3 + c] * fx;
+                g[c] = topv * (1.f - fy) + botv * fy;
+            }
+            float lr = lut.to_lin(dst[0] * inv65535);
+            float lg = lut.to_lin(dst[1] * inv65535);
+            float lb = lut.to_lin(dst[2] * inv65535);
+            // Filmic screen-like blend preserves shadow density on Black Mist & avoids hard highlight clip.
+            const float ar = g[0] * mix_gain * warm_r + white_veil;
+            const float ag = g[1] * mix_gain + white_veil;
+            const float ab = g[2] * mix_gain * warm_b + white_veil;
+            lr = lr + ar * (1.f - 0.72f * sat(lr));
+            lg = lg + ag * (1.f - 0.72f * sat(lg));
+            lb = lb + ab * (1.f - 0.72f * sat(lb));
+            dst[0] = quant(lut.to_srgb(lr));
+            dst[1] = quant(lut.to_srgb(lg));
+            dst[2] = quant(lut.to_srgb(lb));
+        }
+    });
+}
+
+void apply_detail_sharpen(Image16 &out, uint32_t left, uint32_t top, uint32_t w, uint32_t h,
+                          float texture, float sharpen, float radius, float mask_pct) {
+    if (w < 4 || h < 4) return;
+    constexpr float inv65535 = 1.f / 65535.f;
+    const size_t n = size_t(w) * h;
+    std::vector<float> luma_buf(n);
+    for_each_row(h, w, [&](uint32_t y) {
+        const uint16_t *row = &out.rgba[(size_t(top + y) * out.width + left) * 4];
+        float *lrow = &luma_buf[size_t(y) * w];
+        for (uint32_t x = 0; x < w; ++x, row += 4) {
+            lrow[x] = (row[0] * 0.2126f + row[1] * 0.7152f + row[2] * 0.0722f) * inv65535;
+        }
+    });
+
+    const float scale = std::clamp(float(std::max(w, h)) / 1200.f, 0.5f, 4.0f);
+    std::vector<float> blur_fine;
+    std::vector<float> blur_med;
+    const bool do_sharpen = sharpen > 0.01f;
+    const bool do_texture = std::fabs(texture) > 0.01f;
+
+    if (do_sharpen) {
+        blur_fine = luma_buf;
+        approx_gaussian_f32(blur_fine, w, h, 1, std::max(0.45f, radius * scale));
+    }
+    if (do_texture) {
+        blur_med = luma_buf;
+        approx_gaussian_f32(blur_med, w, h, 1, std::max(1.2f, 2.8f * scale));
+    }
+
+    const float sh_gain = (sharpen / 100.f) * 1.45f;
+    const float tx_gain = (texture / 100.f) * 0.55f;
+    const float mask_thresh = (mask_pct / 100.f) * 0.11f;
+
+    for_each_row(h, w, [&](uint32_t y) {
+        uint16_t *row = &out.rgba[(size_t(top + y) * out.width + left) * 4];
+        const uint32_t ym = y > 0 ? y - 1 : 0;
+        const uint32_t yp = y + 1 < h ? y + 1 : h - 1;
+        for (uint32_t x = 0; x < w; ++x, row += 4) {
+            const size_t idx = size_t(y) * w + x;
+            const float Y = luma_buf[idx];
+            float dY = 0.f;
+            if (do_texture) {
+                const float diff = Y - blur_med[idx];
+                // Shoulder protection prevents harsh clipping on bright highlights.
+                const float prot = 4.f * Y * (1.f - Y);
+                dY += diff * tx_gain * (0.35f + 0.65f * prot);
+            }
+            if (do_sharpen) {
+                float edge_w = 1.f;
+                if (mask_thresh > 0.001f) {
+                    const uint32_t xm = x > 0 ? x - 1 : 0;
+                    const uint32_t xp = x + 1 < w ? x + 1 : w - 1;
+                    const float gx = luma_buf[size_t(y) * w + xp] - luma_buf[size_t(y) * w + xm];
+                    const float gy = luma_buf[size_t(yp) * w + x] - luma_buf[size_t(ym) * w + x];
+                    const float grad = std::hypot(gx, gy);
+                    edge_w = smooth(mask_thresh * 0.45f, mask_thresh, grad);
+                }
+                dY += (Y - blur_fine[idx]) * sh_gain * edge_w;
+            }
+            if (std::fabs(dY) < 1e-6f) continue;
+            const float r = row[0] * inv65535;
+            const float g = row[1] * inv65535;
+            const float b = row[2] * inv65535;
+            row[0] = quant(r + dY);
+            row[1] = quant(g + dY);
+            row[2] = quant(b + dY);
+        }
+    });
+}
+
 struct DateCoverage {
     int ox = 0, oy = 0, w = 0, h = 0;
     std::vector<uint8_t> weight;
@@ -1665,11 +1865,12 @@ bool date_active(const spk::Json &edits) {
 }
 bool identity_non_geometry(const spk::Json &edits, const Grade &grade, bool frame_identity,
                            const LightLeak &leak, const SeasonalOverlay &seasonal,
-                           const FoliageGateMap *foliage_gate) {
+                           const SpatialOptics &spatial, const FoliageGateMap *foliage_gate) {
     const bool silver_edr = edits.at("silver_highlight_edr").as_bool() && film_strength_ratio(edits) > 0.f;
     const bool guard = !silver_edr && foliage_gate && foliage_gate->active();
     return !silver_edr && !guard && grade.identity() && frame_identity
-        && !composite_active(edits) && !date_active(edits) && !leak.active() && !seasonal.active();
+        && !composite_active(edits) && !date_active(edits) && !leak.active()
+        && !seasonal.active() && !spatial.active();
 }
 }  // namespace
 
@@ -1695,7 +1896,8 @@ bool is_identity_edits(const spk::Json &edits, const FoliageGateMap *foliage_gat
     Grade grade(edits);
     LightLeak leak(edits);
     SeasonalOverlay seasonal(edits);
-    return identity_non_geometry(edits, grade, frame_identity, leak, seasonal, foliage_gate);
+    SpatialOptics spatial(edits);
+    return identity_non_geometry(edits, grade, frame_identity, leak, seasonal, spatial, foliage_gate);
 }
 
 template <typename ReadLinear>
@@ -1838,6 +2040,7 @@ static Image16 apply_edits_impl(const uint16_t *pixels, uint32_t w, uint32_t h, 
     FrameLayout f(geo.out_w, geo.out_h, edits);
     LightLeak leak(edits);
     SeasonalOverlay seasonal(edits);
+    SpatialOptics spatial(edits);
     const bool silver_edr = edits.at("silver_highlight_edr").as_bool() && film_strength_ratio(edits) > 0.f;
     const bool guard = !silver_edr && foliage_gate && foliage_gate->active();
     if (uint64_t(f.width) * f.height > 300000000ull)
@@ -1845,7 +2048,7 @@ static Image16 apply_edits_impl(const uint16_t *pixels, uint32_t w, uint32_t h, 
     // Keep this predicate in sync with every visual key consumed below. A new overlay or
     // crop field must make identity() false, otherwise the fast path would silently skip it.
     if (!blend && identity_geometry(geo) &&
-        identity_non_geometry(edits, grade, f.identity(), leak, seasonal, foliage_gate)) {
+        identity_non_geometry(edits, grade, f.identity(), leak, seasonal, spatial, foliage_gate)) {
         Image16 out;
         out.width = w;
         out.height = h;
@@ -2044,6 +2247,17 @@ static Image16 apply_edits_impl(const uint16_t *pixels, uint32_t w, uint32_t h, 
         });
     }
     apply_composite(out, f.left, f.top, geo.out_w, geo.out_h, edits);
+    if (spatial.active()) {
+        if (spatial.soft_active()) {
+            apply_soft_filter(out, f.left, f.top, geo.out_w, geo.out_h,
+                              spatial.soft_filter, spatial.soft_grade);
+        }
+        if (spatial.detail_active()) {
+            apply_detail_sharpen(out, f.left, f.top, geo.out_w, geo.out_h,
+                                 spatial.texture, spatial.sharpen,
+                                 spatial.sharpen_radius, spatial.sharpen_mask);
+        }
+    }
     if (seasonal.active()) seasonal.apply(out, f.left, f.top, geo.out_w, geo.out_h, resources);
     // When the caller only wants histogram statistics (opening the histogram panel), apply the
     // light leak strictly inside the photo frame in-place, analyze, and skip all border/date work.
@@ -2113,13 +2327,14 @@ HdrExportResult apply_edits_hdr_gainmap(const uint16_t *src_sdr, const uint16_t 
     FrameLayout f(geo.out_w, geo.out_h, edits);
     LightLeak leak(edits);
     SeasonalOverlay seasonal(edits);
+    SpatialOptics spatial(edits);
     const bool id_geo = identity_geometry(geo);
     const bool silver_edr = edits.at("silver_highlight_edr").as_bool() && film_strength_ratio(edits) > 0.f;
     const bool guard = !silver_edr && foliage_gate && foliage_gate->active();
     const bool has_date = !date_cov.weight.empty();
     const float strength = original ? film_strength_ratio(edits) : 1.f;
     const bool sdr_photo_unchanged = strength == 1.f && id_geo && !silver_edr && !guard && grade.identity() &&
-        !leak.active() && !seasonal.active() && !has_date && f.film == FilmBorder::None;
+        !leak.active() && !seasonal.active() && !spatial.active() && !has_date && f.film == FilmBorder::None;
     const auto &lut = silver_edr_lut();
     const double inv_log = 1.0 / std::log(ratio_max);
     constexpr int kLogLutSize = 4096;

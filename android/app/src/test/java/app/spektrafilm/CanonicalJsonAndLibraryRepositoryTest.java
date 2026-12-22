@@ -161,6 +161,18 @@ public final class CanonicalJsonAndLibraryRepositoryTest {
       check(threwZero && threwFalse, "writeFileAtomic must reject empty/false writes");
       check(Files.readString(atomicTarget).equals("{\"ok\":true}"),
           "writeFileAtomic clobbered existing file on rejected write");
+
+      // Import order: newer import batch first; same batch tie-breaks by sourceTimestamp desc;
+      // editing a photo never moves it ahead of newer imports or later shots in the same batch.
+      check(
+          LibraryRepository.compareImportOrder(2000L, 100L, 1000L, 9999L) < 0,
+          "Newer import batch must sort before older import batch");
+      check(
+          LibraryRepository.compareImportOrder(1000L, 500L, 1000L, 400L) < 0,
+          "Within same import batch, newer sourceTimestamp must sort first");
+      check(
+          LibraryRepository.compareImportOrder(1000L, 400L, 1000L, 400L) == 0,
+          "Identical importedAt and sourceTimestamp must preserve stable order");
     } finally {
       try (var walk = Files.walk(root)) {
         walk.sorted((x, y) -> y.compareTo(x)).forEach(p -> p.toFile().delete());
