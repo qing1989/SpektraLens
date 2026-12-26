@@ -1646,7 +1646,7 @@ public final class MainActivity extends Activity {
       target =
           switch (gradeSection) {
             case "曲线" -> 356;
-            case "暗角" -> 190;
+            case "暗角" -> 208;
             case "颜色" -> 292;
             case "颜色分级" -> 246;
             case "颜色混合" -> 258;
@@ -1668,7 +1668,7 @@ public final class MainActivity extends Activity {
       target =
           switch (textureSection) {
             case "柔焦滤镜" -> 204;
-            case "漏光" -> 146;
+            case "漏光" -> lightLeakUiMode(settings).isEmpty() ? 146 : 246;
             case "测光画幅" -> noFilm() ? 270 : 250;
             default -> noFilm() ? 262 : 246;
           };
@@ -6758,6 +6758,7 @@ public final class MainActivity extends Activity {
 
   private void selectLightLeakMode(String key, TextView[] choices, String[] keys) {
     if (exporting || activeImport != null || destroyed) return;
+    boolean wasActive = !lightLeakUiMode(settings).isEmpty();
     boolean fixed = usesFixedLightLeak(settings);
     boolean same = key.equals(lightLeakUiMode(settings));
     if (same && fixed) return;
@@ -6780,8 +6781,13 @@ public final class MainActivity extends Activity {
       set(LIGHT_LEAK_LAYOUT, CURRENT_LIGHT_LEAK_LAYOUT);
       set(LIGHT_LEAK_AMOUNT, FIXED_LIGHT_LEAK_AMOUNT);
     }
+    boolean nowActive = !lightLeakUiMode(settings).isEmpty();
     syncLightLeakShuffle();
     updateLightLeakModes(choices, keys);
+    if (wasActive != nowActive) {
+      if (panelScroll != null) panelScroll.scrollTo(0, 0);
+      animatePanel();
+    }
     scheduleRender();
   }
 
@@ -6838,6 +6844,7 @@ public final class MainActivity extends Activity {
   }
 
   private void syncProgressiveDisclosureViews() {
+    boolean layoutChanged = false;
     if (gradeColorResetBtn != null) {
       boolean colorEdited =
           Math.abs(settings.optDouble("grade_temperature", 0)) > .001
@@ -6847,12 +6854,18 @@ public final class MainActivity extends Activity {
       gradeColorResetBtn.setVisibility(colorEdited ? View.VISIBLE : View.GONE);
     }
     if (vignetteRangeBox != null) {
-      boolean hasVignette = Math.abs(settings.optDouble("grade_vignette", 0)) > .001;
-      vignetteRangeBox.setVisibility(hasVignette ? View.VISIBLE : View.GONE);
+      int nextVis = Math.abs(settings.optDouble("grade_vignette", 0)) > .001 ? View.VISIBLE : View.GONE;
+      if (vignetteRangeBox.getVisibility() != nextVis) {
+        vignetteRangeBox.setVisibility(nextVis);
+        layoutChanged = true;
+      }
     }
     if (sharpenDetailBox != null) {
-      boolean hasSharpen = settings.optDouble("grade_sharpen", 0) > .001;
-      sharpenDetailBox.setVisibility(hasSharpen ? View.VISIBLE : View.GONE);
+      int nextVis = settings.optDouble("grade_sharpen", 0) > .001 ? View.VISIBLE : View.GONE;
+      if (sharpenDetailBox.getVisibility() != nextVis) {
+        sharpenDetailBox.setVisibility(nextVis);
+        layoutChanged = true;
+      }
     }
     if (gradeSharpenResetBtn != null) {
       boolean sharpEdited =
@@ -6861,6 +6874,9 @@ public final class MainActivity extends Activity {
               || Math.abs(settings.optDouble("grade_sharpen_radius", 1.0) - 1.0) > .001
               || Math.abs(settings.optDouble("grade_sharpen_mask", 20) - 20) > .001;
       gradeSharpenResetBtn.setVisibility(sharpEdited ? View.VISIBLE : View.GONE);
+    }
+    if (layoutChanged && panel != null) {
+      panel.post(this::updatePanelFade);
     }
   }
 
