@@ -865,11 +865,15 @@ public final class PhotoView extends View {
       updateFrame();
       if (visibleFrame.isEmpty()) return true;
       if (dragDivider) {
-        float prevSplit = split;
-        split =
+        float rawSplit =
             Math.max(.03f, Math.min(.97f, (e.getX() - visibleFrame.left) / visibleFrame.width()));
-        if (Haptics.enabled
-            && ((prevSplit < .5f && split >= .5f) || (prevSplit > .5f && split <= .5f))) {
+        boolean wasSnapped = Math.abs(split - .5f) < .0005f;
+        boolean snapNow = Math.abs(rawSplit - .5f) <= .018f;
+        float nextSplit = snapNow ? .5f : rawSplit;
+        boolean crossedCenter =
+            (split < .5f && nextSplit >= .5f) || (split > .5f && nextSplit <= .5f);
+        split = nextSplit;
+        if (Haptics.enabled && ((snapNow && !wasSnapped) || (!snapNow && crossedCenter))) {
           performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
         }
       } else if (zoom > 1) {

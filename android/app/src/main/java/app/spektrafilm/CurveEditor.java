@@ -164,13 +164,16 @@ final class CurveEditor extends View {
     return CurveMath.isIdentity(xsBuf, ysBuf, n);
   }
 
+  boolean isFilmSCurve() {
+    return points.size() == 5
+        && Math.abs(points.get(1).y - 0.19f) < 0.03f
+        && Math.abs(points.get(3).y - 0.81f) < 0.03f;
+  }
+
   /** Applies a classic subtle film S-curve (or clears it when the same S is already active). */
   void toggleFilmSCurve(boolean animate) {
     float[] prevSnapshot = animate ? captureCurrentSamples() : null;
-    boolean alreadyS =
-        points.size() == 5
-            && Math.abs(points.get(1).y - 0.19f) < 0.03f
-            && Math.abs(points.get(3).y - 0.81f) < 0.03f;
+    boolean alreadyS = isFilmSCurve();
     points.clear();
     if (alreadyS) {
       points.add(new PointF(0f, 0f));

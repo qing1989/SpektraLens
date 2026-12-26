@@ -127,6 +127,7 @@ final class AppStyle {
     FONT_REGULAR, FONT_MEDIUM, FONT_SEMIBOLD, FONT_BOLD
   };
   private static final Typeface[] TYPEFACES = new Typeface[FONT_WEIGHTS.length];
+  private static volatile Typeface quartzDateTypeface;
 
   static boolean isLight() {
     return lightTheme;
@@ -339,6 +340,40 @@ final class AppStyle {
   static void setNumericTypeface(TextView view) {
     view.setTypeface(typeface(view.getContext(), FONT_MEDIUM));
     view.setFontFeatureSettings("tnum");
+  }
+
+  static Typeface quartzDateTypeface(Context context) {
+    Typeface cached = quartzDateTypeface;
+    if (cached != null) return cached;
+    synchronized (AppStyle.class) {
+      cached = quartzDateTypeface;
+      if (cached != null) return cached;
+      Context app = context.getApplicationContext();
+      try {
+        Font primary = new Font.Builder(app.getResources(), R.font.quartz_date).build();
+        Font inter =
+            new Font.Builder(app.getResources(), R.font.inter_variable)
+                .setFontVariationSettings("'wght' 600")
+                .setWeight(FONT_SEMIBOLD)
+                .build();
+        Font noto =
+            new Font.Builder(app.getResources(), R.font.noto_sans_sc_variable)
+                .setFontVariationSettings("'wght' 600")
+                .setWeight(FONT_SEMIBOLD)
+                .build();
+        Typeface.CustomFallbackBuilder builder =
+            new Typeface.CustomFallbackBuilder(new FontFamily.Builder(primary).build());
+        builder.addCustomFallback(new FontFamily.Builder(inter).build());
+        builder.addCustomFallback(new FontFamily.Builder(noto).build());
+        builder.setStyle(new FontStyle(FONT_REGULAR, FontStyle.FONT_SLANT_UPRIGHT));
+        builder.setSystemFallback("monospace");
+        cached = builder.build();
+      } catch (IOException error) {
+        cached = typeface(context, FONT_BOLD);
+      }
+      quartzDateTypeface = cached;
+      return cached;
+    }
   }
 
   /** Precision Instrument rectangular-chamfered switch (R7 rail, R5 thumb, vermilion ON state). */

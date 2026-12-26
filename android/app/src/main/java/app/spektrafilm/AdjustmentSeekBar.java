@@ -254,8 +254,16 @@ final class AdjustmentSeekBar extends SeekBar {
   private int tapZone(float x) {
     float center = thumbCenterX();
     int dir = getLayoutDirection() == LAYOUT_DIRECTION_RTL ? -1 : 1;
-    if (x < center - thumbHitHalfWidth) return -dir;
-    if (x > center + thumbHitHalfWidth) return dir;
+    float left = getPaddingLeft();
+    float right = Math.max(left, getWidth() - getPaddingRight());
+    float leftSide = Math.max(0f, center - left);
+    float rightSide = Math.max(0f, right - center);
+    float maxHalf = Math.min(thumbHitHalfWidth, 10f * density);
+    float minHalf = 3f * density;
+    float leftDead = Math.min(maxHalf, Math.max(minHalf, leftSide * 0.40f));
+    float rightDead = Math.min(maxHalf, Math.max(minHalf, rightSide * 0.40f));
+    if (x < center - leftDead) return -dir;
+    if (x > center + rightDead) return dir;
     return 0;
   }
 

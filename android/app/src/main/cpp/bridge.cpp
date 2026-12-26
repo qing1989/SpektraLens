@@ -34,23 +34,39 @@ std::string last_resources() {
     std::lock_guard<std::mutex> lock(g_resources_mutex);
     return g_resources;
 }
-struct Context {
-    spk_engine *engine = nullptr;
+struct SessionState {
     spk_session *session = nullptr;
-    std::string resources, raw_path;
-    mobile::RawImage raw_preview;
-    int raw_preview_edge = 0;
     mobile::Image16 source_srgb16;
     mobile::FoliageGateMap foliage_gate;
     bool foliage_gate_ready = false;
-    spk_result preview_source{};
-    std::string preview_params;
     // The last params handed to the engine, so a render can send only what changed. The engine
     // keeps its cached negative for print-layer edits; re-sending every field made every render
     // look like a film change and dropped that cache. Track the app's own keys separately from
     // the engine's full schema so engine-only defaults do not look like removed app keys.
     std::string applied_params;
     std::vector<std::string> app_param_keys;
+    void release() {
+        if (session) {
+            spk_session_release(session);
+            session = nullptr;
+        }
+        source_srgb16 = {};
+        foliage_gate.clear();
+        foliage_gate_ready = false;
+        applied_params.clear();
+        app_param_keys.clear();
+    }
+    ~SessionState() { release(); }
+};
+struct Context {
+    spk_engine *engine = nullptr;
+    SessionState main;
+    SessionState thumb;
+    std::string resources, raw_path;
+    mobile::RawImage raw_preview;
+    int raw_preview_edge = 0;
+    spk_result preview_source{};
+    std::string preview_params;
     void clear_preview() {
         spk_result_free(&preview_source);
         preview_source = {};
@@ -58,8 +74,8 @@ struct Context {
     }
     ~Context() {
         clear_preview();
-        if (session)
-            spk_session_release(session);
+        thumb.release();
+        main.release();
         if (engine)
             spk_engine_destroy(engine);
     }
@@ -116,39 +132,39 @@ bool same_json(const spk::Json &a, const spk::Json &b) {
     }
     return false;
 }
-void remember_app_keys(Context *c, const spk::Json &obj) {
-    c->app_param_keys.clear();
+void remember_app_keys(SessionState &slot, const spk::Json &obj) {
+    slot.app_param_keys.clear();
     if (!obj.is_object()) return;
-    c->app_param_keys.reserve(obj.fields().size());
-    for (const auto &kv : obj.fields()) c->app_param_keys.push_back(kv.first);
+    slot.app_param_keys.reserve(obj.fields().size());
+    for (const auto &kv : obj.fields()) slot.app_param_keys.push_back(kv.first);
 }
-void remember_app_keys(Context *c, const std::string &p) {
+void remember_app_keys(SessionState &slot, const std::string &p) {
     spk::Json parsed;
     std::string error;
-    if (spk::Json::parse(p, parsed, error) && parsed.is_object()) remember_app_keys(c, parsed);
-    else c->app_param_keys.clear();
+    if (spk::Json::parse(p, parsed, error) && parsed.is_object()) remember_app_keys(slot, parsed);
+    else slot.app_param_keys.clear();
 }
-void remember_engine_params(Context *c) {
-    if (!c->session) {
-        c->applied_params.clear();
+void remember_engine_params(SessionState &slot) {
+    if (!slot.session) {
+        slot.applied_params.clear();
         return;
     }
     char *reply = nullptr;
-    auto status = spk_get_params(c->session, &reply);
-    if (status == SPK_OK && reply) c->applied_params = reply;
-    else c->applied_params.clear();
+    auto status = spk_get_params(slot.session, &reply);
+    if (status == SPK_OK && reply) slot.applied_params = reply;
+    else slot.applied_params.clear();
     if (reply) spk_string_free(reply);
 }
-void set_params(Context *c, const std::string &p) {
-    if (!c->session)
+void set_params_slot(Context *c, SessionState &slot, const std::string &p) {
+    if (!slot.session)
         throw std::runtime_error("No photograph loaded");
-    if (c->applied_params == p) return;
+    if (slot.applied_params == p) return;
     std::string delta = p;
     spk::Json next, previous;
     std::string error;
     bool parsed_next = spk::Json::parse(p, next, error) && next.is_object();
     if (parsed_next &&
-        spk::Json::parse(c->applied_params, previous, error) && previous.is_object()) {
+        spk::Json::parse(slot.applied_params, previous, error) && previous.is_object()) {
         spk::Json change = spk::Json::object();
         for (const auto &kv : next.fields()) {
             auto it = previous.fields().find(kv.first);
@@ -158,36 +174,39 @@ void set_params(Context *c, const std::string &p) {
         // Only treat a key as removed when it was explicitly sent by the app previously;
         // engine-only schema fields absent from the app payload must not force a full resend.
         bool removed = false;
-        for (const auto &key : c->app_param_keys)
+        for (const auto &key : slot.app_param_keys)
             if (!next.has(key)) {
                 change = next;
                 removed = true;
                 break;
             }
         if (!removed && change.fields().empty()) {
-            remember_app_keys(c, next);
+            remember_app_keys(slot, next);
             return;
         }
         delta = change.dump();
     }
     char *reply = nullptr;
-    auto status = spk_set_params(c->session, delta.c_str(), &reply);
+    auto status = spk_set_params(slot.session, delta.c_str(), &reply);
     if (status == SPK_OK) {
         if (reply) {
             spk::Json applied;
             if (spk::Json::parse(reply, applied, error) && applied.at("params").is_object())
-                c->applied_params = applied.at("params").dump();
+                slot.applied_params = applied.at("params").dump();
             else
-                c->applied_params = p;
+                slot.applied_params = p;
         } else {
-            c->applied_params = p;
+            slot.applied_params = p;
         }
-        if (parsed_next) remember_app_keys(c, next);
-        else remember_app_keys(c, p);
+        if (parsed_next) remember_app_keys(slot, next);
+        else remember_app_keys(slot, p);
     }
     if (reply)
         spk_string_free(reply);
     check(c, status);
+}
+void set_params(Context *c, const std::string &p) {
+    set_params_slot(c, c->main, p);
 }
 bool is_no_film_params(const std::string &p) {
     if (p.find("\"none\"") == std::string::npos) return false;
@@ -277,20 +296,22 @@ bool should_skip_initial_foliage_gate(const std::string &p) {
     }
     return false;
 }
-void ensure_foliage_gate(Context *c) {
-    if (c->foliage_gate_ready) return;
-    if (!c->source_srgb16.rgba.empty()) {
-        c->foliage_gate = mobile::build_foliage_gate_srgb16(
-            c->source_srgb16.rgba.data(), c->source_srgb16.width, c->source_srgb16.height,
-            c->source_srgb16.width);
+void ensure_foliage_gate(SessionState &slot) {
+    if (slot.foliage_gate_ready) return;
+    if (!slot.source_srgb16.rgba.empty()) {
+        slot.foliage_gate = mobile::build_foliage_gate_srgb16(
+            slot.source_srgb16.rgba.data(), slot.source_srgb16.width, slot.source_srgb16.height,
+            slot.source_srgb16.width);
     }
-    c->foliage_gate_ready = true;
+    slot.foliage_gate_ready = true;
 }
-void open_rgb(Context *c, const float *rgb, uint32_t w, uint32_t h, const std::string &p,
-              bool linear_prophoto) {
-    // Release any retained mapped preview buffer BEFORE spk_open triggers trim_pool(0) /
-    // pipeline allocation, avoiding live buffer reuse or peak memory doubling.
-    c->clear_preview();
+void open_rgb_slot(Context *c, SessionState &slot, const float *rgb, uint32_t w, uint32_t h,
+                   const std::string &p, bool linear_prophoto, bool is_main) {
+    if (is_main) {
+        // Release any retained mapped preview buffer BEFORE spk_open triggers trim_pool(0) /
+        // pipeline allocation, avoiding live buffer reuse or peak memory doubling.
+        c->clear_preview();
+    }
     auto source = make_source_srgb16(c, rgb, w, h, linear_prophoto);
     const std::string open_p = sanitize_open_params(p);
     spk_image image{rgb, w, h, 3};
@@ -300,19 +321,72 @@ void open_rgb(Context *c, const float *rgb, uint32_t w, uint32_t h, const std::s
         spk_string_free(reply);
     if (!next)
         throw std::runtime_error(spk_last_error(c->engine));
-    if (c->session)
-        spk_session_release(c->session);
-    c->session = next;
+    if (slot.session)
+        spk_session_release(slot.session);
+    slot.session = next;
     // Never pair the previous session with a new source after a failed spk_open.
-    c->source_srgb16 = std::move(source);
-    c->foliage_gate.clear();
-    c->foliage_gate_ready = false;
-    remember_engine_params(c);
-    remember_app_keys(c, open_p);
+    slot.source_srgb16 = std::move(source);
+    slot.foliage_gate.clear();
+    slot.foliage_gate_ready = false;
+    remember_engine_params(slot);
+    remember_app_keys(slot, open_p);
     if (!should_skip_initial_foliage_gate(p)) {
-        c->foliage_gate = mobile::build_foliage_gate(rgb, w, h, linear_prophoto);
-        c->foliage_gate_ready = true;
+        slot.foliage_gate = mobile::build_foliage_gate(rgb, w, h, linear_prophoto);
+        slot.foliage_gate_ready = true;
     }
+}
+void open_rgb(Context *c, const float *rgb, uint32_t w, uint32_t h, const std::string &p,
+              bool linear_prophoto) {
+    open_rgb_slot(c, c->main, rgb, w, h, p, linear_prophoto, true);
+}
+mobile::RawImage downsample_linear_rgb(const mobile::RawImage &src, int target_long_edge) {
+    const uint32_t sw = src.width, sh = src.height;
+    const uint32_t cur = std::max(sw, sh);
+    if (target_long_edge <= 0 || cur <= uint32_t(target_long_edge)) return src;
+    const float scale = float(target_long_edge) / float(cur);
+    const uint32_t dw = std::max<uint32_t>(1, uint32_t(std::lround(sw * scale)));
+    const uint32_t dh = std::max<uint32_t>(1, uint32_t(std::lround(sh * scale)));
+    mobile::RawImage dst;
+    dst.width = dw;
+    dst.height = dh;
+    dst.rgb.resize(size_t(dw) * dh * 3);
+    const float rx = float(sw) / float(dw);
+    const float ry = float(sh) / float(dh);
+    for (uint32_t y = 0; y < dh; ++y) {
+        const float y0f = y * ry;
+        const float y1f = std::min(float(sh), (y + 1) * ry);
+        const uint32_t y0 = uint32_t(y0f);
+        const uint32_t y1 = std::min(sh, std::max(y0 + 1, uint32_t(std::ceil(y1f))));
+        for (uint32_t x = 0; x < dw; ++x) {
+            const float x0f = x * rx;
+            const float x1f = std::min(float(sw), (x + 1) * rx);
+            const uint32_t x0 = uint32_t(x0f);
+            const uint32_t x1 = std::min(sw, std::max(x0 + 1, uint32_t(std::ceil(x1f))));
+            float acc[3] = {0.f, 0.f, 0.f};
+            float wsum = 0.f;
+            for (uint32_t sy = y0; sy < y1; ++sy) {
+                const float wy = std::min(float(sy + 1), y1f) - std::max(float(sy), y0f);
+                if (wy <= 0.f) continue;
+                const float *srow = src.rgb.data() + size_t(sy) * sw * 3;
+                for (uint32_t sx = x0; sx < x1; ++sx) {
+                    const float wx = std::min(float(sx + 1), x1f) - std::max(float(sx), x0f);
+                    const float weight = wx * wy;
+                    if (weight <= 0.f) continue;
+                    const float *px = srow + size_t(sx) * 3;
+                    acc[0] += px[0] * weight;
+                    acc[1] += px[1] * weight;
+                    acc[2] += px[2] * weight;
+                    wsum += weight;
+                }
+            }
+            const float inv = wsum > 0.f ? 1.f / wsum : 1.f;
+            float *out = dst.rgb.data() + (size_t(y) * dw + x) * 3;
+            out[0] = acc[0] * inv;
+            out[1] = acc[1] * inv;
+            out[2] = acc[2] * inv;
+        }
+    }
+    return dst;
 }
 mobile::Image16 bitmap_pixels(JNIEnv *e, jobject bitmap) {
     AndroidBitmapInfo info{};
@@ -424,14 +498,16 @@ bool needs_synthetic_highlight(const std::string &p, const spk::Json &edits) {
     return spk::Json::parse(p, pj, error) && pj.is_object() &&
            pj.at("scan_film").as_bool();
 }
-mobile::Image16 render_edit(Context *c, const std::string &p, const spk::Json &edits, bool full,
-                          spk::Json *timings = nullptr, bool transparent_frame = false,
-                          mobile::PreviewAnalysis *analysis = nullptr,
-                          bool cache_preview = false,
-                          bool analysis_only = false) {
-    if (full) c->clear_preview();
+mobile::Image16 render_edit_slot(Context *c, SessionState &slot, const std::string &p,
+                                 const spk::Json &edits, bool full,
+                                 spk::Json *timings = nullptr, bool transparent_frame = false,
+                                 mobile::PreviewAnalysis *analysis = nullptr,
+                                 bool cache_preview = false,
+                                 bool analysis_only = false) {
+    const bool is_main = (&slot == &c->main);
+    if (is_main && full) c->clear_preview();
     if (is_no_film_params(p) || mobile::film_strength_ratio(edits) == 0.f) {
-        if (c->source_srgb16.rgba.empty()) throw std::runtime_error("No photograph loaded");
+        if (slot.source_srgb16.rgba.empty()) throw std::runtime_error("No photograph loaded");
         if (timings) {
             timings->set("set_params_ms", spk::Json(0.0));
             timings->set("spectral_ms", spk::Json(0.0));
@@ -440,31 +516,31 @@ mobile::Image16 render_edit(Context *c, const std::string &p, const spk::Json &e
         }
         auto start = Clock::now();
         // Original / no-film mode applies zero film simulation, so foliage recovery must stay off.
-        auto out = mobile::apply_edits(c->source_srgb16.rgba.data(), c->source_srgb16.width,
-                                       c->source_srgb16.height, c->source_srgb16.width, edits,
+        auto out = mobile::apply_edits(slot.source_srgb16.rgba.data(), slot.source_srgb16.width,
+                                       slot.source_srgb16.height, slot.source_srgb16.width, edits,
                                        transparent_frame, nullptr, c->resources,
                                        analysis, analysis_only);
         if (timings) timings->set("edits_ms", spk::Json(elapsed_ms(start)));
         return out;
     }
     const bool mono = is_monochrome_params(p, edits);
-    if (!mono) ensure_foliage_gate(c);
-    const mobile::FoliageGateMap *foliage_gate = mono ? nullptr : &c->foliage_gate;
+    if (!mono) ensure_foliage_gate(slot);
+    const mobile::FoliageGateMap *foliage_gate = mono ? nullptr : &slot.foliage_gate;
     auto edit = [&](const spk_result &source) {
         auto start = Clock::now();
         auto out = mobile::apply_edits(source.rgba16, source.width, source.height,
                                        source.row_stride_px, edits, transparent_frame,
                                        foliage_gate, c->resources, analysis, analysis_only,
-                                       &c->source_srgb16);
+                                       &slot.source_srgb16);
         if (timings) timings->set("edits_ms", spk::Json(elapsed_ms(start)));
         return out;
     };
-    if (!full && cache_preview && c->preview_source.rgba16 && c->preview_params == p)
+    if (is_main && !full && cache_preview && c->preview_source.rgba16 && c->preview_params == p)
         return edit(c->preview_source);
 
-    if (cache_preview && !full) c->clear_preview();
+    if (is_main && cache_preview && !full) c->clear_preview();
     auto start = Clock::now();
-    set_params(c, p);
+    set_params_slot(c, slot, p);
     if (timings) timings->set("set_params_ms", spk::Json(elapsed_ms(start)));
     spk_result result{};
     try {
@@ -473,15 +549,15 @@ mobile::Image16 render_edit(Context *c, const std::string &p, const spk::Json &e
         // shoot-layer change, and keeps it for print-layer ones. spk_reprint falls back to a
         // full film pass when no negative is cached, so a fresh session behaves exactly as
         // before while a print slider now only reruns the print stage.
-        check(c, spk_reprint(c->session, full ? "full" : "live", &result));
+        check(c, spk_reprint(slot.session, full ? "full" : "live", &result));
         if (timings) {
             timings->set("spectral_ms", spk::Json(elapsed_ms(start)));
             timings->set("reprint", spk::Json(result.reprint != 0));
             timings->set("negative_cached", spk::Json(result.negative_was_cached != 0));
         }
         auto out = edit(result);
-        // Retain only the bounded editor preview. Thumbnails do not evict it.
-        if (cache_preview && !full && result.width <= 1024 && result.height <= 1024) {
+        // Retain only the bounded editor preview on the main session.
+        if (is_main && cache_preview && !full && result.width <= 1024 && result.height <= 1024) {
             c->clear_preview();
             c->preview_params = p;
             c->preview_source = result;
@@ -493,6 +569,14 @@ mobile::Image16 render_edit(Context *c, const std::string &p, const spk::Json &e
         spk_result_free(&result);
         throw;
     }
+}
+mobile::Image16 render_edit(Context *c, const std::string &p, const spk::Json &edits, bool full,
+                          spk::Json *timings = nullptr, bool transparent_frame = false,
+                          mobile::PreviewAnalysis *analysis = nullptr,
+                          bool cache_preview = false,
+                          bool analysis_only = false) {
+    return render_edit_slot(c, c->main, p, edits, full, timings, transparent_frame, analysis,
+                            cache_preview, analysis_only);
 }
 inline float srgb_to_lin(float v) {
     return v <= .04045f ? v / 12.92f : std::pow((v + .055f) / 1.055f, 2.4f);
@@ -536,8 +620,10 @@ void put_pair_stats(const spk_result &sdr, const spk_result &hdr, spk::Json *tim
 mobile::HdrExportResult render_edit_hdr(Context *c, const std::string &p, const spk::Json &edits,
                                         spk::Json *timings) {
     c->clear_preview();
+    // Reclaim gallery thumbnail GPU buffers before full-resolution HDR export allocation.
+    c->thumb.release();
     if (is_no_film_params(p) || mobile::film_strength_ratio(edits) == 0.f) {
-        if (c->source_srgb16.rgba.empty()) throw std::runtime_error("No photograph loaded");
+        if (c->main.source_srgb16.rgba.empty()) throw std::runtime_error("No photograph loaded");
         if (timings) {
             timings->set("spectral_ms", spk::Json(0.0));
             timings->set("reprint", spk::Json(false));
@@ -546,24 +632,24 @@ mobile::HdrExportResult render_edit_hdr(Context *c, const std::string &p, const 
         }
         auto start = Clock::now();
         auto out = mobile::apply_edits_hdr_gainmap(
-            c->source_srgb16.rgba.data(), nullptr, c->source_srgb16.width, c->source_srgb16.height,
-            c->source_srgb16.width, edits, kHdrRatioMax, false, nullptr, c->resources,
-            true);
+            c->main.source_srgb16.rgba.data(), nullptr, c->main.source_srgb16.width,
+            c->main.source_srgb16.height, c->main.source_srgb16.width, edits, kHdrRatioMax,
+            false, nullptr, c->resources, true);
         if (timings) timings->set("edits_ms", spk::Json(elapsed_ms(start)));
         return out;
     }
     set_params(c, p);
     const bool monochrome = is_monochrome_params(p, edits);
     const bool synthetic = needs_synthetic_highlight(p, edits);
-    if (!monochrome) ensure_foliage_gate(c);
-    const mobile::FoliageGateMap *gate = monochrome ? nullptr : &c->foliage_gate;
+    if (!monochrome) ensure_foliage_gate(c->main);
+    const mobile::FoliageGateMap *gate = monochrome ? nullptr : &c->main.foliage_gate;
     spk_result s{}, h{};
     try {
         auto start = Clock::now();
         if (synthetic) {
-            check(c, spk_reprint(c->session, "full", &s));
+            check(c, spk_reprint(c->main.session, "full", &s));
         } else {
-            check(c, spk_reprint_pair(c->session, "full", kHdrHeadroomStops, &s, &h));
+            check(c, spk_reprint_pair(c->main.session, "full", kHdrHeadroomStops, &s, &h));
             if (h.rgba16 &&
                 (s.width != h.width || s.height != h.height || s.row_stride_px != h.row_stride_px))
                 throw std::runtime_error("HDR pair dimensions differ");
@@ -579,7 +665,7 @@ mobile::HdrExportResult render_edit_hdr(Context *c, const std::string &p, const 
         start = Clock::now();
         auto out = mobile::apply_edits_hdr_gainmap(
             s.rgba16, hdr_ptr, s.width, s.height, s.row_stride_px, edits,
-            kHdrRatioMax, false, gate, c->resources, synthetic, &c->source_srgb16);
+            kHdrRatioMax, false, gate, c->resources, synthetic, &c->main.source_srgb16);
         if (timings) timings->set("edits_ms", spk::Json(elapsed_ms(start)));
         spk_result_free(&s);
         spk_result_free(&h);
@@ -589,6 +675,61 @@ mobile::HdrExportResult render_edit_hdr(Context *c, const std::string &p, const 
         spk_result_free(&h);
         throw;
     }
+}
+std::vector<float> bitmap_to_rgb_float(JNIEnv *e, jobject source, uint32_t &out_w,
+                                       uint32_t &out_h) {
+    AndroidBitmapInfo info{};
+    if (AndroidBitmap_getInfo(e, source, &info) != ANDROID_BITMAP_RESULT_SUCCESS ||
+        info.format != ANDROID_BITMAP_FORMAT_RGBA_8888)
+        throw std::runtime_error("Input must be RGBA8888 sRGB");
+    out_w = info.width;
+    out_h = info.height;
+    std::vector<float> rgb(size_t(info.width) * info.height * 3);
+    static const auto kByteToFloat = [] {
+        std::array<float, 256> lut{};
+        for (int i = 0; i < 256; ++i) lut[i] = float(i) / 255.f;
+        return lut;
+    }();
+    void *pixels = nullptr;
+    if (AndroidBitmap_lockPixels(e, source, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS)
+        throw std::runtime_error("Cannot read input");
+    auto convert_row = [&](uint32_t y) {
+        const auto *row = static_cast<const uint8_t *>(pixels) + size_t(y) * info.stride;
+        float *dst = &rgb[size_t(y) * info.width * 3];
+        uint32_t x = 0;
+#if defined(__aarch64__)
+        const float32x4_t inv255_v = vdupq_n_f32(255.f);
+        for (; x + 8 <= info.width; x += 8) {
+            const uint8x8x4_t px = vld4_u8(row + x * 4);
+            const uint16x8_t r16 = vmovl_u8(px.val[0]);
+            const uint16x8_t g16 = vmovl_u8(px.val[1]);
+            const uint16x8_t b16 = vmovl_u8(px.val[2]);
+            float32x4x3_t lo;
+            lo.val[0] = vdivq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(r16))), inv255_v);
+            lo.val[1] = vdivq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(g16))), inv255_v);
+            lo.val[2] = vdivq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(b16))), inv255_v);
+            vst3q_f32(dst + x * 3, lo);
+            float32x4x3_t hi;
+            hi.val[0] = vdivq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(r16))), inv255_v);
+            hi.val[1] = vdivq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(g16))), inv255_v);
+            hi.val[2] = vdivq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(b16))), inv255_v);
+            vst3q_f32(dst + (x + 4) * 3, hi);
+        }
+#endif
+        for (; x < info.width; x++) {
+            dst[x * 3 + 0] = kByteToFloat[row[x * 4 + 0]];
+            dst[x * 3 + 1] = kByteToFloat[row[x * 4 + 1]];
+            dst[x * 3 + 2] = kByteToFloat[row[x * 4 + 2]];
+        }
+    };
+    try {
+        mobile::for_each_row(info.height, info.width, convert_row);
+    } catch (...) {
+        AndroidBitmap_unlockPixels(e, source);
+        throw;
+    }
+    AndroidBitmap_unlockPixels(e, source);
+    return rgb;
 }
 } // namespace
 extern "C" JNIEXPORT jlong JNICALL Java_app_spektrafilm_NativeEngine_create(JNIEnv *e, jclass,
@@ -669,58 +810,87 @@ extern "C" JNIEXPORT void JNICALL
 Java_app_spektrafilm_NativeEngine_open(JNIEnv *e, jclass, jlong p, jobject source, jstring params) {
     try {
         auto c = ctx(p);
-        AndroidBitmapInfo info{};
-        if (AndroidBitmap_getInfo(e, source, &info) != ANDROID_BITMAP_RESULT_SUCCESS ||
-            info.format != ANDROID_BITMAP_FORMAT_RGBA_8888)
-            throw std::runtime_error("Input must be RGBA8888 sRGB");
-        std::vector<float> rgb(size_t(info.width) * info.height * 3);
-        static const auto kByteToFloat = [] {
-            std::array<float, 256> lut{};
-            for (int i = 0; i < 256; ++i) lut[i] = float(i) / 255.f;
-            return lut;
-        }();
-        void *pixels = nullptr;
-        if (AndroidBitmap_lockPixels(e, source, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS)
-            throw std::runtime_error("Cannot read input");
-        auto convert_row = [&](uint32_t y) {
-            const auto *row = static_cast<const uint8_t *>(pixels) + size_t(y) * info.stride;
-            float *dst = &rgb[size_t(y) * info.width * 3];
-            uint32_t x = 0;
-#if defined(__aarch64__)
-            const float32x4_t inv255_v = vdupq_n_f32(255.f);
-            for (; x + 8 <= info.width; x += 8) {
-                const uint8x8x4_t px = vld4_u8(row + x * 4);
-                const uint16x8_t r16 = vmovl_u8(px.val[0]);
-                const uint16x8_t g16 = vmovl_u8(px.val[1]);
-                const uint16x8_t b16 = vmovl_u8(px.val[2]);
-                float32x4x3_t lo;
-                lo.val[0] = vdivq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(r16))), inv255_v);
-                lo.val[1] = vdivq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(g16))), inv255_v);
-                lo.val[2] = vdivq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(b16))), inv255_v);
-                vst3q_f32(dst + x * 3, lo);
-                float32x4x3_t hi;
-                hi.val[0] = vdivq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(r16))), inv255_v);
-                hi.val[1] = vdivq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(g16))), inv255_v);
-                hi.val[2] = vdivq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(b16))), inv255_v);
-                vst3q_f32(dst + (x + 4) * 3, hi);
-            }
-#endif
-            for (; x < info.width; x++) {
-                dst[x * 3 + 0] = kByteToFloat[row[x * 4 + 0]];
-                dst[x * 3 + 1] = kByteToFloat[row[x * 4 + 1]];
-                dst[x * 3 + 2] = kByteToFloat[row[x * 4 + 2]];
-            }
-        };
-        try {
-            mobile::for_each_row(info.height, info.width, convert_row);
-        } catch (...) {
-            AndroidBitmap_unlockPixels(e, source);
-            throw;
-        }
-        AndroidBitmap_unlockPixels(e, source);
-        open_rgb(c, rgb.data(), info.width, info.height, utf(e, params), false);
+        uint32_t w = 0, h = 0;
+        auto rgb = bitmap_to_rgb_float(e, source, w, h);
+        open_rgb(c, rgb.data(), w, h, utf(e, params), false);
     } catch (const std::exception &ex) {
         fail(e, ex.what());
+    }
+}
+extern "C" JNIEXPORT void JNICALL Java_app_spektrafilm_NativeEngine_openThumb(
+    JNIEnv *e, jclass, jlong p, jobject source, jstring params) {
+    try {
+        auto c = ctx(p);
+        uint32_t w = 0, h = 0;
+        auto rgb = bitmap_to_rgb_float(e, source, w, h);
+        open_rgb_slot(c, c->thumb, rgb.data(), w, h, utf(e, params), false, false);
+    } catch (const std::exception &ex) {
+        fail(e, ex.what());
+    }
+}
+extern "C" JNIEXPORT void JNICALL Java_app_spektrafilm_NativeEngine_openThumbRaw(
+    JNIEnv *e, jclass, jlong p, jstring path, jstring params, jint edge) {
+    try {
+        auto c = ctx(p);
+        auto name = utf(e, path);
+        auto j = json(utf(e, params));
+        j.set("input_color_space", spk::Json(std::string("ProPhoto RGB")));
+        j.set("input_cctf_decoding", spk::Json(false));
+        const int target = std::max(0, int(edge));
+        if (target > 0 && c->raw_path == name && !c->raw_preview.rgb.empty() &&
+            std::max(c->raw_preview.width, c->raw_preview.height) >= uint32_t(target)) {
+            auto r = downsample_linear_rgb(c->raw_preview, target);
+            open_rgb_slot(c, c->thumb, r.rgb.data(), r.width, r.height, j.dump(), true, false);
+        } else {
+            auto r = mobile::decode_raw(name, target);
+            open_rgb_slot(c, c->thumb, r.rgb.data(), r.width, r.height, j.dump(), true, false);
+        }
+    } catch (const std::exception &ex) {
+        fail(e, ex.what());
+    }
+}
+extern "C" JNIEXPORT jobjectArray JNICALL Java_app_spektrafilm_NativeEngine_renderThumbBatch(
+    JNIEnv *e, jclass, jlong p, jobjectArray paramsArr, jobjectArray editsArr,
+    jboolean warmUpFirst) {
+    try {
+        auto c = ctx(p);
+        if (!c->thumb.session)
+            throw std::runtime_error("No gallery thumbnail photograph loaded");
+        if (!paramsArr || !editsArr)
+            throw std::runtime_error("Missing thumbnail batch arrays");
+        const jsize count = e->GetArrayLength(paramsArr);
+        if (count != e->GetArrayLength(editsArr))
+            throw std::runtime_error("Mismatched thumbnail batch array lengths");
+        jclass bitmapClass = e->FindClass("android/graphics/Bitmap");
+        if (!bitmapClass) return nullptr;
+        jobjectArray out = e->NewObjectArray(count, bitmapClass, nullptr);
+        if (!out) return nullptr;
+        for (jsize i = 0; i < count; ++i) {
+            auto pObj = static_cast<jstring>(e->GetObjectArrayElement(paramsArr, i));
+            auto eObj = static_cast<jstring>(e->GetObjectArrayElement(editsArr, i));
+            std::string pStr = utf(e, pObj);
+            std::string eStr = utf(e, eObj);
+            e->DeleteLocalRef(pObj);
+            e->DeleteLocalRef(eObj);
+            const auto options = json(eStr);
+            if (warmUpFirst && i == 0) {
+                try {
+                    (void)render_edit_slot(c, c->thumb, pStr, options, false);
+                } catch (...) {
+                    // Swallow warm-up errors and let the real render below decide.
+                }
+            }
+            auto im = render_edit_slot(c, c->thumb, pStr, options, false, nullptr,
+                                       options.at("edge_preserve_alpha").as_bool());
+            jobject bmp = bitmap(e, im.rgba.data(), im.width, im.height, im.width, im.has_alpha);
+            if (e->ExceptionCheck()) return nullptr;
+            e->SetObjectArrayElement(out, i, bmp);
+            e->DeleteLocalRef(bmp);
+        }
+        return out;
+    } catch (const std::exception &ex) {
+        fail(e, ex.what());
+        return nullptr;
     }
 }
 extern "C" JNIEXPORT jobject JNICALL Java_app_spektrafilm_NativeEngine_render(JNIEnv *e, jclass,
@@ -732,12 +902,12 @@ extern "C" JNIEXPORT jobject JNICALL Java_app_spektrafilm_NativeEngine_render(JN
         auto c = ctx(p);
         const std::string p_str = utf(e, params);
         if (is_no_film_params(p_str)) {
-            if (c->source_srgb16.rgba.empty()) throw std::runtime_error("No photograph loaded");
-            return bitmap(e, c->source_srgb16.rgba.data(), c->source_srgb16.width,
-                          c->source_srgb16.height, c->source_srgb16.width);
+            if (c->main.source_srgb16.rgba.empty()) throw std::runtime_error("No photograph loaded");
+            return bitmap(e, c->main.source_srgb16.rgba.data(), c->main.source_srgb16.width,
+                          c->main.source_srgb16.height, c->main.source_srgb16.width);
         }
         set_params(c, p_str);
-        check(c, spk_render(c->session, full ? "full" : "live", &result));
+        check(c, spk_render(c->main.session, full ? "full" : "live", &result));
         auto out = bitmap(e, result.rgba16, result.width, result.height, result.row_stride_px);
         spk_result_free(&result);
         return out;
@@ -810,6 +980,8 @@ namespace {
 std::string export_sdr_result(Context *c, const std::string &p_str, const spk::Json &j,
                               const std::string &format_name, const std::string *path, int fd,
                               spk::Json &timings) {
+    // Reclaim gallery thumbnail GPU buffers before full-resolution export allocation.
+    c->thumb.release();
     uint32_t out_w = 0, out_h = 0;
     std::string sha_hex;
     uint64_t out_bytes = 0;
@@ -817,11 +989,11 @@ std::string export_sdr_result(Context *c, const std::string &p_str, const spk::J
     std::string *sha_out = want_sha ? &sha_hex : nullptr;
     const bool no_film = is_no_film_params(p_str) || mobile::film_strength_ratio(j) == 0.f;
     const bool need_gate = !no_film && !is_monochrome_params(p_str, j);
-    if (need_gate) ensure_foliage_gate(c);
-    const mobile::FoliageGateMap *gate = need_gate ? &c->foliage_gate : nullptr;
+    if (need_gate) ensure_foliage_gate(c->main);
+    const mobile::FoliageGateMap *gate = need_gate ? &c->main.foliage_gate : nullptr;
     if (no_film && mobile::is_identity_edits(j, nullptr)) {
 
-        if (c->source_srgb16.rgba.empty()) throw std::runtime_error("No photograph loaded");
+        if (c->main.source_srgb16.rgba.empty()) throw std::runtime_error("No photograph loaded");
         c->clear_preview();
         timings.set("set_params_ms", spk::Json(0.0));
         timings.set("spectral_ms", spk::Json(0.0));
@@ -830,17 +1002,17 @@ std::string export_sdr_result(Context *c, const std::string &p_str, const spk::J
         timings.set("edits_ms", spk::Json(0.0));
         auto start = Clock::now();
         if (path) {
-            mobile::write_image_strided(c->source_srgb16.rgba.data(), c->source_srgb16.width,
-                                        c->source_srgb16.height, c->source_srgb16.width, *path,
+            mobile::write_image_strided(c->main.source_srgb16.rgba.data(), c->main.source_srgb16.width,
+                                        c->main.source_srgb16.height, c->main.source_srgb16.width, *path,
                                         format_name, c->resources, j);
         } else {
-            mobile::write_image_strided_fd(c->source_srgb16.rgba.data(), c->source_srgb16.width,
-                                           c->source_srgb16.height, c->source_srgb16.width, fd,
+            mobile::write_image_strided_fd(c->main.source_srgb16.rgba.data(), c->main.source_srgb16.width,
+                                           c->main.source_srgb16.height, c->main.source_srgb16.width, fd,
                                            format_name, c->resources, j, sha_out, &out_bytes);
         }
         timings.set("encode_write_ms", spk::Json(elapsed_ms(start)));
-        out_w = c->source_srgb16.width;
-        out_h = c->source_srgb16.height;
+        out_w = c->main.source_srgb16.width;
+        out_h = c->main.source_srgb16.height;
     } else if (mobile::is_identity_edits(j, gate)) {
         c->clear_preview();
         auto start = Clock::now();
@@ -852,7 +1024,7 @@ std::string export_sdr_result(Context *c, const std::string &p_str, const spk::J
             ~ResultGuard() { spk_result_free(r); }
         } guard{&rendered};
         start = Clock::now();
-        check(c, spk_reprint(c->session, "full", &rendered));
+        check(c, spk_reprint(c->main.session, "full", &rendered));
         timings.set("spectral_ms", spk::Json(elapsed_ms(start)));
         timings.set("reprint", spk::Json(rendered.reprint != 0));
         timings.set("negative_cached", spk::Json(rendered.negative_was_cached != 0));
@@ -954,18 +1126,11 @@ extern "C" JNIEXPORT void JNICALL Java_app_spektrafilm_NativeEngine_closeImage(J
     if (p) {
         auto c = ctx(p);
         c->clear_preview();
-        if (c->session) {
-            spk_session_release(c->session);
-            c->session = nullptr;
-        }
-        c->applied_params.clear();
-        c->app_param_keys.clear();
+        c->thumb.release();
+        c->main.release();
         c->raw_preview = {};
         c->raw_path.clear();
         c->raw_preview_edge = 0;
-        c->source_srgb16 = {};
-        c->foliage_gate.clear();
-        c->foliage_gate_ready = false;
     }
 }
 extern "C" JNIEXPORT void JNICALL Java_app_spektrafilm_NativeEngine_destroy(JNIEnv *, jclass,

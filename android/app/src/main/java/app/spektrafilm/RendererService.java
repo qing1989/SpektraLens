@@ -25,7 +25,11 @@ public class RendererService extends Service {
       OPEN_FILE = 10,
       EDIT_BITMAP = 11,
       INSPECT_RAW = 12,
-      EXPORT_FD = 13;
+      EXPORT_FD = 13,
+      OPEN_THUMB = 16,
+      OPEN_THUMB_RAW = 17,
+      OPEN_THUMB_FILE = 18,
+      RENDER_THUMB_BATCH = 19;
   private final Object engineLock = new Object();
   private long engine;
   // Gallery decoding is independent of the film stock. Decode a bounded raster preview once and
@@ -46,6 +50,7 @@ public class RendererService extends Service {
           Bundle args = data.readBundle(Bitmap.class.getClassLoader());
           Bundle result = new Bundle();
           Bitmap outgoingBitmap = null;
+          java.util.ArrayList<Bitmap> outgoingBitmaps = null;
           try {
             if (code == HELLO) result.putInt("pid", Process.myPid());
             else
@@ -99,6 +104,47 @@ public class RendererService extends Service {
                         args.getString("path"),
                         args.getString("params"),
                         args.getInt("edge", 0));
+                    break;
+                  case OPEN_THUMB:
+                    {
+                      Bitmap incoming = args.getParcelable("bitmap");
+                      try {
+                        NativeEngine.openThumb(engine, incoming, args.getString("params"));
+                      } finally {
+                        Bitmaps.release(incoming);
+                      }
+                    }
+                    break;
+                  case OPEN_THUMB_RAW:
+                    NativeEngine.openThumbRaw(
+                        engine,
+                        args.getString("path"),
+                        args.getString("params"),
+                        args.getInt("edge"));
+                    break;
+                  case OPEN_THUMB_FILE:
+                    openThumbRasterFile(
+                        args.getString("path"),
+                        args.getString("params"),
+                        args.getInt("edge", 0));
+                    break;
+                  case RENDER_THUMB_BATCH:
+                    {
+                      String[] batchParams = args.getStringArray("params_array");
+                      String[] batchEdits = args.getStringArray("edits_array");
+                      int postEdge = args.getInt("post_edge", 0);
+                      boolean warmUp = args.getBoolean("warm_up", false);
+                      Bitmap[] rendered =
+                          NativeEngine.renderThumbBatch(engine, batchParams, batchEdits, warmUp);
+                      outgoingBitmaps =
+                          new java.util.ArrayList<>(rendered == null ? 0 : rendered.length);
+                      if (rendered != null) {
+                        for (Bitmap item : rendered) {
+                          outgoingBitmaps.add(resizeForTransfer(item, postEdge));
+                        }
+                      }
+                      result.putParcelableArrayList("bitmaps", outgoingBitmaps);
+                    }
                     break;
                   case RAW_PREVIEW:
                     outgoingBitmap =
@@ -189,6 +235,9 @@ public class RendererService extends Service {
                     ex.getMessage() == null ? ex.toString() : ex.getMessage()));
           } finally {
             if (outgoingBitmap != null) Bitmaps.release(outgoingBitmap);
+            if (outgoingBitmaps != null) {
+              for (Bitmap b : outgoingBitmaps) Bitmaps.release(b);
+            }
           }
           return true;
         }
@@ -235,6 +284,16 @@ public class RendererService extends Service {
       NativeEngine.open(engine, bitmap, params);
     } finally {
       if (cacheKey == null) Bitmaps.release(bitmap);
+    }
+  }
+
+  private void openThumbRasterFile(String path, String params, int targetLongEdge)
+      throws java.io.IOException {
+    Bitmap bitmap = decodeRasterPreview(new File(path), targetLongEdge);
+    try {
+      NativeEngine.openThumb(engine, bitmap, params);
+    } finally {
+      Bitmaps.release(bitmap);
     }
   }
 

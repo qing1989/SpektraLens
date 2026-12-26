@@ -310,9 +310,15 @@ final class SlidingTabBar extends LinearLayout {
           }
         }
         case SCROLL_PILLS -> {
+          int padH = dp(11);
           tab.setTextSize(customTextSizeSp > 0 ? customTextSizeSp : AppStyle.TYPE_MICRO);
-          tab.setPadding(dp(11), dp(6), dp(11), dp(6));
-          tab.setMinWidth(0);
+          tab.setPadding(padH, dp(6), padH, dp(6));
+          Paint boldMeasure = new Paint(tab.getPaint());
+          boldMeasure.setTypeface(AppStyle.typeface(getContext(), selectedTypeface()));
+          int reservedW =
+              (int) Math.ceil(boldMeasure.measureText(tab.getText().toString())) + padH * 2;
+          tab.setMinWidth(reservedW);
+          tab.setMinimumWidth(reservedW);
           tab.setMinHeight(dp(30));
           tab.setSingleLine(true);
           tab.setMaxLines(1);

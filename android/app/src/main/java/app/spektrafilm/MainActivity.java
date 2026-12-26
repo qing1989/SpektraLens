@@ -225,6 +225,8 @@ public final class MainActivity extends Activity {
   private final Runnable edgeRefreshRunnable = this::pumpEdgeThumbs;
   private TextView frameCurrentStyleView;
   private View frameWidthSection, frameNumberSection, frameCaptionSection;
+  private TextView gradeColorResetBtn, gradeSharpenResetBtn;
+  private View vignetteRangeBox, sharpenDetailBox;
   /** Last border-sample batch timing, surfaced in 处理诊断 so it can be read on device. */
   private volatile String edgeTiming = "边框样张：尚无记录";
 
@@ -256,7 +258,17 @@ public final class MainActivity extends Activity {
   private final java.util.concurrent.atomic.AtomicInteger thumbWrites =
       new java.util.concurrent.atomic.AtomicInteger();
   private volatile long thumbRenderCount, homeThumbRenderCount;
+  private volatile long mainOpenCount, thumbOpenCount, thumbBatchCount;
   private long thumbDiskHits;
+  private String galleryPerfPrint = "";
+  private long galleryPerfStartMs;
+  private boolean galleryPerfFirstCardLogged;
+  private boolean galleryPerfFirstScreenLogged;
+  private final Set<String> galleryPerfTargetStocks = new LinkedHashSet<>();
+  private int galleryPerfRenders, galleryPerfDiskHits, galleryPerfProbesSkipped;
+  private long galleryPerfOpenSumMs, galleryPerfRenderSumMs;
+  private boolean galleryLookaheadActive;
+  private final Runnable galleryLookaheadRunnable = this::pumpGalleryLookahead;
   private String warmPrint = "";
   private int warmIndex;
   private final ArrayList<String> warmStocks = new ArrayList<>();
@@ -3069,6 +3081,10 @@ public final class MainActivity extends Activity {
     frameWidthSection = null;
     frameNumberSection = null;
     frameCaptionSection = null;
+    gradeColorResetBtn = null;
+    gradeSharpenResetBtn = null;
+    vignetteRangeBox = null;
+    sharpenDetailBox = null;
     thumbViewsRef = new ArrayList<>();
     thumbStocksRef = new ArrayList<>();
     sliders.clear();
@@ -3122,21 +3138,25 @@ public final class MainActivity extends Activity {
       TextView filmHeading = text("胶片型号", wideFilmHeader ? AppStyle.TYPE_BODY : AppStyle.TYPE_LABEL, INK);
       AppStyle.setTypeface(filmHeading, AppStyle.FONT_BOLD);
       filmHdr.addView(filmHeading, new LinearLayout.LayoutParams(0, -2, 1));
-      TextView paperEntry = button("相纸印相 ›", noFilm() ? MUTED : GOLD, AppStyle.CONTROL);
-      paperEntry.setTextSize(AppStyle.TYPE_LABEL);
-      paperEntry.setMinHeight(0);
-      paperEntry.setPadding(dp(12), 0, dp(12), 0);
-      paperEntry.setSingleLine(true);
-      if (noFilm()) paperEntry.setAlpha(0.5f);
-      paperEntry.setOnClickListener(
-          v -> {
-            prevFilmModeIndex = 0;
-            selectedTab = 1;
-            buildPanel(true);
-            animatePanel();
-          });
-      controls.add(paperEntry);
-      add(filmHdr, paperEntry, -2, wideFilmHeader ? 30 : 28);
+      SeasonalFilmPack.Entry seasonalPaperEntry =
+          SeasonalFilmPack.findById(resolvedFilmStock(settings));
+      boolean showPaperEntry = !noFilm() && (seasonalPaperEntry != null || !positiveFilm());
+      if (showPaperEntry) {
+        TextView paperEntry = button("相纸印相 ›", GOLD, AppStyle.CONTROL);
+        paperEntry.setTextSize(AppStyle.TYPE_LABEL);
+        paperEntry.setMinHeight(0);
+        paperEntry.setPadding(dp(12), 0, dp(12), 0);
+        paperEntry.setSingleLine(true);
+        paperEntry.setOnClickListener(
+            v -> {
+              prevFilmModeIndex = 0;
+              selectedTab = 1;
+              buildPanel(true);
+              animatePanel();
+            });
+        controls.add(paperEntry);
+        add(filmHdr, paperEntry, -2, wideFilmHeader ? 30 : 28);
+      }
       add(editor, filmHdr, -1, wideFilmHeader ? 34 : 32);
       gap(editor, wideFilmHeader ? 12 : 8);
     } else if (selectedTab == 1) {
@@ -3436,8 +3456,10 @@ public final class MainActivity extends Activity {
         filmGridScrollRef = findAncestorScrollView(grid);
         if (filmGridScrollRef != null) {
           filmGridScrollRef.setOnScrollChangeListener(
-              (v, scrollX, scrollY, oldScrollX, oldScrollY) ->
-                  fillGridThumbs(thumbViews, thumbStocks));
+              (v, scrollX, scrollY, oldScrollX, oldScrollY) -> {
+                cancelGalleryLookahead();
+                fillGridThumbs(thumbViews, thumbStocks);
+              });
         }
         thumbViewsRef = thumbViews;
         thumbStocksRef = thumbStocks;
@@ -3581,8 +3603,10 @@ public final class MainActivity extends Activity {
                   }
                 });
         filmScroll.setOnScrollChangeListener(
-            (v, x, y, ox, oy) ->
-                fillVisibleThumbs(filmScroll, thumbViews, thumbStocks, dp(stride), dp(thumbSize)));
+            (v, x, y, ox, oy) -> {
+              cancelGalleryLookahead();
+              fillVisibleThumbs(filmScroll, thumbViews, thumbStocks, dp(stride), dp(thumbSize));
+            });
         filmScrollRef = filmScroll;
         thumbViewsRef = thumbViews;
         thumbStocksRef = thumbStocks;
@@ -3590,24 +3614,28 @@ public final class MainActivity extends Activity {
         thumbSizePx = dp(thumbSize);
       }
 
-      // 短窗口让四根滑块跟随画廊滚动，避免固定底栏挤掉胶片网格。
-      LinearLayout filmSliderHost = editor;
-      if (wideFilmHeader && editorHeightDp() >= 640) {
-        LinearLayout filmFooter = vertical();
-        filmFooter.setPadding(dp(16), dp(10), dp(16), dp(8));
-        panel.addView(filmFooter, new LinearLayout.LayoutParams(-1, -2));
-        filmSliderHost = filmFooter;
-      } else {
-        gap(editor, 12);
+      boolean emptyFavorites = filmCategory.equals("收藏") && visibleStocks.isEmpty();
+      boolean emptyPresets = "预设".equals(filmCategory) && userPresets.isEmpty();
+      // 原图模式、空收藏或空预设下隐藏底部无效胶片滑杆（含宽屏固定底栏）。
+      if (!noFilm() && !emptyFavorites && !emptyPresets) {
+        // 短窗口让四根滑块跟随画廊滚动，避免固定底栏挤掉胶片网格。
+        LinearLayout filmSliderHost = editor;
+        if (wideFilmHeader && editorHeightDp() >= 640) {
+          LinearLayout filmFooter = vertical();
+          filmFooter.setPadding(dp(16), dp(10), dp(16), dp(8));
+          panel.addView(filmFooter, new LinearLayout.LayoutParams(-1, -2));
+          filmSliderHost = filmFooter;
+        } else {
+          gap(editor, 12);
+        }
+        LinearLayout filmControls = vertical();
+        slider(filmControls, "film_strength", "胶片强度", 0, 100, 1, " %");
+        if (monochromeFilm()) blackWhiteFilterChoice(filmControls);
+        slider(filmControls, "exposure_compensation_ev", "胶片曝光", -3, 3, .1, " EV");
+        slider(filmControls, SceneLatitudePolicy.KEY_HIGHLIGHT, "高光宽容度", 0, 100, 1, " %");
+        slider(filmControls, SceneLatitudePolicy.KEY_SHADOW, "暗部宽容度", 0, 100, 1, " %");
+        add(filmSliderHost, filmControls, -1, -2);
       }
-      LinearLayout filmControls = vertical();
-      slider(filmControls, "film_strength", "胶片强度", 0, 100, 1, " %");
-      if (monochromeFilm()) blackWhiteFilterChoice(filmControls);
-      slider(filmControls, "exposure_compensation_ev", "胶片曝光", -3, 3, .1, " EV");
-      slider(filmControls, SceneLatitudePolicy.KEY_HIGHLIGHT, "高光宽容度", 0, 100, 1, " %");
-      slider(filmControls, SceneLatitudePolicy.KEY_SHADOW, "暗部宽容度", 0, 100, 1, " %");
-      if (noFilm()) disableFilmOnlyGroup(filmControls);
-      add(filmSliderHost, filmControls, -1, -2);
 
     } else if (selectedTab == 1) {
       if (noFilm()) {
@@ -3742,33 +3770,30 @@ public final class MainActivity extends Activity {
         add(editor, subs, -1, 32);
         gap(editor, wideRail ? 14 : 10);
 
-        LinearLayout grainBox = vertical();
-        if ("光晕进阶".equals(textureGrainSub)) {
-          if (FilmStockPolicy.cinestill800t(settings.optString("film_stock")))
-            slider(grainBox, "halation_headroom_ev", "高光余量", 0, 8, .1, " EV");
-          slider(grainBox, "halation_boost_ev", "光晕增强", 0, 8, .1, " EV");
-          slider(grainBox, "halation_scatter_amount", "乳剂散射", 0, 1, .05, "");
-          LinearLayout savedEd = editor;
-          editor = grainBox;
-          try {
-            toggle("antihalation_removed", "移除防光晕层", false);
-          } finally {
-            editor = savedEd;
-          }
-          slider(grainBox, "dir_couplers_amount", "显影耦合", 0, 4, .1, " ×");
-          slider(grainBox, "density_curve_gamma", "胶片反差", .2, 4, .05, " ×");
-        } else {
-          slider(grainBox, "grain_amount", "银盐颗粒", 0, 2, .05, " ×");
-          slider(grainBox, "halation_amount", "高光光晕", 0, 4, .1, " ×");
-        }
         if (noFilm()) {
-          TextView hint =
-              text("当前为原图 · 选择胶片后可调颗粒与暗房光学", AppStyle.TYPE_MICRO, MUTED);
-          add(editor, hint, -1, -2);
-          gap(editor, 8);
-          disableFilmOnlyGroup(grainBox);
+          buildFilmOnlyEmptyPrompt("选择胶片后可调整银盐颗粒与高光光晕");
+        } else {
+          LinearLayout grainBox = vertical();
+          if ("光晕进阶".equals(textureGrainSub)) {
+            if (FilmStockPolicy.cinestill800t(settings.optString("film_stock")))
+              slider(grainBox, "halation_headroom_ev", "高光余量", 0, 8, .1, " EV");
+            slider(grainBox, "halation_boost_ev", "光晕增强", 0, 8, .1, " EV");
+            slider(grainBox, "halation_scatter_amount", "乳剂散射", 0, 1, .05, "");
+            LinearLayout savedEd = editor;
+            editor = grainBox;
+            try {
+              toggle("antihalation_removed", "移除防光晕层", false);
+            } finally {
+              editor = savedEd;
+            }
+            slider(grainBox, "dir_couplers_amount", "显影耦合", 0, 4, .1, " ×");
+            slider(grainBox, "density_curve_gamma", "胶片反差", .2, 4, .05, " ×");
+          } else {
+            slider(grainBox, "grain_amount", "银盐颗粒", 0, 2, .05, " ×");
+            slider(grainBox, "halation_amount", "高光光晕", 0, 4, .1, " ×");
+          }
+          add(editor, grainBox, -1, -2);
         }
-        add(editor, grainBox, -1, -2);
       } else if ("暗房光学".equals(textureSection)) {
         LinearLayout subs = horizontal();
         subs.setGravity(Gravity.CENTER_VERTICAL);
@@ -3792,24 +3817,21 @@ public final class MainActivity extends Activity {
         }
         add(editor, subs, -1, 32);
         gap(editor, wideRail ? 14 : 10);
-        LinearLayout opticBox = vertical();
-        if ("扫描与相纸".equals(textureOpticsSub)) {
-          slider(opticBox, "scanner_lens_blur", "扫描柔化", 0, 5, .1, " px");
-          if (!positiveFilm()) {
-            slider(opticBox, "glare_amount", "相纸炫光", 0, 30, .5, " ×");
-            slider(opticBox, "preflash_exposure", "相纸预闪", 0, .1, .002, "");
-          }
-        } else {
-          slider(opticBox, "lens_blur_um", "镜头柔化", 0, 40, .5, " μm");
-        }
         if (noFilm()) {
-          TextView hint =
-              text("当前为原图 · 选择胶片后可调颗粒与暗房光学", AppStyle.TYPE_MICRO, MUTED);
-          add(editor, hint, -1, -2);
-          gap(editor, 8);
-          disableFilmOnlyGroup(opticBox);
+          buildFilmOnlyEmptyPrompt("选择胶片后可调整镜头柔化与暗房光学");
+        } else {
+          LinearLayout opticBox = vertical();
+          if ("扫描与相纸".equals(textureOpticsSub)) {
+            slider(opticBox, "scanner_lens_blur", "扫描柔化", 0, 5, .1, " px");
+            if (!positiveFilm()) {
+              slider(opticBox, "glare_amount", "相纸炫光", 0, 30, .5, " ×");
+              slider(opticBox, "preflash_exposure", "相纸预闪", 0, .1, .002, "");
+            }
+          } else {
+            slider(opticBox, "lens_blur_um", "镜头柔化", 0, 40, .5, " μm");
+          }
+          add(editor, opticBox, -1, -2);
         }
-        add(editor, opticBox, -1, -2);
       } else if ("漏光".equals(textureSection)) {
         lightLeakControls();
         gap(editor, 6);
@@ -3907,6 +3929,25 @@ public final class MainActivity extends Activity {
     }
     // 新页从顶部开始，滚动事件不一定触发，渐隐要自己重算一次。
     panel.post(this::updatePanelFade);
+  }
+
+  private void buildFilmOnlyEmptyPrompt(String note) {
+    TextView hint = text(note, AppStyle.TYPE_MICRO, MUTED);
+    hint.setMaxLines(2);
+    add(editor, hint, -1, -2);
+    gap(editor, 10);
+    TextView pickFilm = button("选择胶片", GOLD, AppStyle.CONTROL);
+    pickFilm.setTextSize(AppStyle.TYPE_LABEL);
+    pickFilm.setMinHeight(0);
+    pickFilm.setPadding(dp(16), 0, dp(16), 0);
+    pickFilm.setOnClickListener(
+        v -> {
+          selectedTab = 0;
+          buildPanel(true);
+          animatePanel();
+        });
+    controls.add(pickFilm);
+    add(editor, pickFilm, -2, 34);
   }
 
   private void panelNote(String title, String detail) {
@@ -4210,63 +4251,63 @@ public final class MainActivity extends Activity {
     add(editor, kindRow, -1, 32);
     gap(editor, wideRail ? 14 : 10);
 
-    LinearLayout gradeBlock = vertical();
-    TextView gradeLabel = text("滤镜档位", AppStyle.TYPE_LABEL, MUTED);
-    add(gradeBlock, gradeLabel, -1, 20);
-    gap(gradeBlock, 8);
-    LinearLayout gradeRow = horizontal();
-    gradeRow.setTag("editor.soft_filter.grades");
-    String[] gradeNames = {"1/8", "1/4", "1/2", "1", "2"};
-    int curGrade = Math.max(0, Math.min(4, settings.optInt("soft_filter_grade", 1)));
-    for (int i = 0; i < gradeNames.length; i++) {
-      final int gradeIdx = i;
-      boolean on = filterOn && i == curGrade;
-      TextView chip = text(gradeNames[i], AppStyle.TYPE_LABEL, on ? GOLD : MUTED);
-      chip.setGravity(Gravity.CENTER);
-      chip.setSingleLine(true);
-      chip.setSelected(on);
-      AppStyle.setNumericTypeface(chip);
-      AppStyle.setTypeface(chip, on ? AppStyle.FONT_BOLD : AppStyle.FONT_MEDIUM);
-      GradientDrawable bg =
-          AppStyle.shape(this, on ? AppStyle.ACCENT_SOFT : AppStyle.CONTROL, AppStyle.R_SMALL, false);
-      bg.setStroke(Math.max(1, dp(on ? 1f : .65f)), on ? GOLD : AppStyle.OUTLINE);
-      chip.setBackground(
-          new android.graphics.drawable.RippleDrawable(
-              ColorStateList.valueOf(AppStyle.RIPPLE),
-              bg,
-              AppStyle.shape(this, Color.WHITE, AppStyle.R_SMALL, false)));
-      chip.setContentDescription("滤镜档位 " + gradeNames[i]);
-      chip.setOnClickListener(
-          v -> {
-            if (!filterOn || gradeIdx == settings.optInt("soft_filter_grade", 1)) return;
-            set("soft_filter_grade", gradeIdx);
-            scheduleRender();
-            buildPanel(true);
-          });
-      if (filterOn) controls.add(chip);
-      LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, dp(36), 1f);
-      if (i > 0) clp.leftMargin = dp(6);
-      gradeRow.addView(chip, clp);
+    if (filterOn) {
+      LinearLayout gradeBlock = vertical();
+      TextView gradeLabel = text("滤镜档位", AppStyle.TYPE_LABEL, MUTED);
+      add(gradeBlock, gradeLabel, -1, 20);
+      gap(gradeBlock, 8);
+      LinearLayout gradeRow = horizontal();
+      gradeRow.setTag("editor.soft_filter.grades");
+      String[] gradeNames = {"1/8", "1/4", "1/2", "1", "2"};
+      int curGrade = Math.max(0, Math.min(4, settings.optInt("soft_filter_grade", 1)));
+      for (int i = 0; i < gradeNames.length; i++) {
+        final int gradeIdx = i;
+        boolean on = i == curGrade;
+        TextView chip = text(gradeNames[i], AppStyle.TYPE_LABEL, on ? GOLD : MUTED);
+        chip.setGravity(Gravity.CENTER);
+        chip.setSingleLine(true);
+        chip.setSelected(on);
+        AppStyle.setNumericTypeface(chip);
+        AppStyle.setTypeface(chip, on ? AppStyle.FONT_BOLD : AppStyle.FONT_MEDIUM);
+        GradientDrawable bg =
+            AppStyle.shape(
+                this, on ? AppStyle.ACCENT_SOFT : AppStyle.CONTROL, AppStyle.R_SMALL, false);
+        bg.setStroke(Math.max(1, dp(on ? 1f : .65f)), on ? GOLD : AppStyle.OUTLINE);
+        chip.setBackground(
+            new android.graphics.drawable.RippleDrawable(
+                ColorStateList.valueOf(AppStyle.RIPPLE),
+                bg,
+                AppStyle.shape(this, Color.WHITE, AppStyle.R_SMALL, false)));
+        chip.setContentDescription("滤镜档位 " + gradeNames[i]);
+        chip.setOnClickListener(
+            v -> {
+              if (gradeIdx == settings.optInt("soft_filter_grade", 1)) return;
+              set("soft_filter_grade", gradeIdx);
+              scheduleRender();
+              buildPanel(true);
+            });
+        controls.add(chip);
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, dp(36), 1f);
+        if (i > 0) clp.leftMargin = dp(6);
+        gradeRow.addView(chip, clp);
+      }
+      add(gradeBlock, gradeRow, -1, 36);
+      add(editor, gradeBlock, -1, -2);
+      gap(editor, 10);
     }
-    add(gradeBlock, gradeRow, -1, 36);
-    if (!filterOn) {
-      gradeBlock.setAlpha(0.38f);
-      disableControlTree(gradeBlock);
-    }
-    add(editor, gradeBlock, -1, -2);
-    gap(editor, 10);
 
-    String hintText =
-        switch (activeFilter) {
-          case "black_mist" -> "黑柔 · 保留暗部反差，柔和晕开高光边缘";
-          case "white_mist" -> "白柔 · 全画面轻雾柔焦，整体柔和提亮";
-          case "glimmer" -> "微光 · 聚光暖调微晕，细节保持通透";
-          case "bloom" -> "柔晕 · 宽半径高光散射，氛围更强";
-          default -> "原图与胶片模式均可用，柔和散射高光而不破坏影调";
-        };
-    TextView hint = text(hintText, AppStyle.TYPE_MICRO, MUTED);
-    hint.setMaxLines(2);
-    add(editor, hint, -1, -2);
+    if (filterOn) {
+      String hintText =
+          switch (activeFilter) {
+            case "black_mist" -> "黑柔 · 保留暗部反差，柔和晕开高光边缘";
+            case "white_mist" -> "白柔 · 全画面轻雾柔焦，整体柔和提亮";
+            case "glimmer" -> "微光 · 聚光暖调微晕，细节保持通透";
+            default -> "柔晕 · 宽半径高光散射，氛围更强";
+          };
+      TextView hint = text(hintText, AppStyle.TYPE_MICRO, MUTED);
+      hint.setMaxLines(2);
+      add(editor, hint, -1, -2);
+    }
   }
 
   private void styleWbSwatch(int color) {
@@ -4505,12 +4546,14 @@ public final class MainActivity extends Activity {
               buildPanel(true);
             });
         controls.add(resetWb);
+        gradeColorResetBtn = resetWb;
         wbRow.addView(resetWb, new LinearLayout.LayoutParams(-2, dp(34)));
         add(editor, wbRow, -1, 34);
         gap(editor, 10);
         slider("grade_temperature", "色温", -100, 100, 1, "");
         slider("grade_tint", "色调", -100, 100, 1, "");
         slider("grade_saturation", "饱和度", -100, 100, 1, "");
+        syncProgressiveDisclosureViews();
       } else if (gradeSection.equals("曲线")) {
         buildCurveSection();
       } else if (gradeSection.equals("颜色分级")) {
@@ -4588,7 +4631,11 @@ public final class MainActivity extends Activity {
         add(editor, summary, -1, -2);
       } else if (gradeSection.equals("暗角")) {
         slider("grade_vignette", "暗角", -100, 100, 1, "");
-        slider("grade_vignette_midpoint", "暗角范围", 0, 100, 1, "");
+        LinearLayout rangeBox = vertical();
+        slider(rangeBox, "grade_vignette_midpoint", "暗角范围", 0, 100, 1, "");
+        vignetteRangeBox = rangeBox;
+        add(editor, rangeBox, -1, -2);
+        syncProgressiveDisclosureViews();
       } else {
         LinearLayout sharpHead = horizontal();
         sharpHead.setGravity(Gravity.CENTER_VERTICAL);
@@ -4623,13 +4670,18 @@ public final class MainActivity extends Activity {
               buildPanel(true);
             });
         controls.add(resetSharp);
+        gradeSharpenResetBtn = resetSharp;
         sharpHead.addView(resetSharp, new LinearLayout.LayoutParams(-2, dp(30)));
         add(editor, sharpHead, -1, 30);
         gap(editor, 10);
         slider("grade_texture", "纹理", -100, 100, 1, "");
         slider("grade_sharpen", "锐化数量", 0, 100, 1, "");
-        slider("grade_sharpen_radius", "锐化半径", 0.5, 3.0, 0.1, " px");
-        slider("grade_sharpen_mask", "锐化蒙版", 0, 100, 1, " %");
+        LinearLayout detailBox = vertical();
+        slider(detailBox, "grade_sharpen_radius", "锐化半径", 0.5, 3.0, 0.1, " px");
+        slider(detailBox, "grade_sharpen_mask", "锐化蒙版", 0, 100, 1, " %");
+        sharpenDetailBox = detailBox;
+        add(editor, detailBox, -1, -2);
+        syncProgressiveDisclosureViews();
       }
     } finally {
       editor = savedEditor;
@@ -4758,7 +4810,15 @@ public final class MainActivity extends Activity {
         () -> {
           boolean active = holder[0] != null && !holder[0].isIdentity();
           curveReset.setEnabled(active);
-          curveReset.setAlpha(active ? 1f : 0.38f);
+          curveReset.setVisibility(active ? View.VISIBLE : View.GONE);
+          boolean isSCurve = holder[0] != null && holder[0].isFilmSCurve();
+          sBtn.setSelected(isSCurve);
+          sBtn.setTextColor(isSCurve ? GOLD : INK);
+          GradientDrawable nextSBg =
+              AppStyle.pill(this, isSCurve ? AppStyle.ACCENT_SOFT : AppStyle.CONTROL, false);
+          nextSBg.setStroke(
+              Math.max(1, dp(isSCurve ? 1f : .75f)), isSCurve ? GOLD : AppStyle.OUTLINE);
+          sBtn.setBackground(nextSBg);
         };
 
     Runnable syncSlidersFromCurve =
@@ -5087,7 +5147,33 @@ public final class MainActivity extends Activity {
     }
     AlertDialog dialog = new Haptics.DialogBuilder(this)
         .setTitle(old == null ? "存为预设" : "重命名预设").setView(form)
-        .setPositiveButton("保存", null).setNegativeButton("取消", null).show();
+        .setPositiveButton("保存", null).setNegativeButton("取消", null).create();
+    if (dialog.getWindow() != null) {
+      dialog
+          .getWindow()
+          .setSoftInputMode(
+              android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+                  | android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
+    }
+    dialog.setOnDismissListener(
+        d -> {
+          android.view.inputmethod.InputMethodManager imm =
+              (android.view.inputmethod.InputMethodManager)
+                  getSystemService(INPUT_METHOD_SERVICE);
+          if (imm != null) imm.hideSoftInputFromWindow(input.getWindowToken(), 0);
+        });
+    dialog.show();
+    input.requestFocus();
+    input.setSelection(input.length());
+    input.post(
+        () -> {
+          android.view.inputmethod.InputMethodManager imm =
+              (android.view.inputmethod.InputMethodManager)
+                  getSystemService(INPUT_METHOD_SERVICE);
+          if (imm != null) {
+            imm.showSoftInput(input, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT);
+          }
+        });
     dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
       String name = input.getText().toString().trim();
       if (name.isEmpty()) {
@@ -6744,9 +6830,38 @@ public final class MainActivity extends Activity {
 
   private void syncLightLeakShuffle() {
     if (lightLeakShuffle == null) return;
-    boolean enabled = !exporting && activeImport == null && !lightLeakUiMode(settings).isEmpty();
+    boolean active = !lightLeakUiMode(settings).isEmpty();
+    boolean enabled = !exporting && activeImport == null && active;
+    lightLeakShuffle.setVisibility(active ? View.VISIBLE : View.GONE);
     lightLeakShuffle.setEnabled(enabled);
     lightLeakShuffle.setAlpha(enabled ? 1f : .45f);
+  }
+
+  private void syncProgressiveDisclosureViews() {
+    if (gradeColorResetBtn != null) {
+      boolean colorEdited =
+          Math.abs(settings.optDouble("grade_temperature", 0)) > .001
+              || Math.abs(settings.optDouble("grade_tint", 0)) > .001
+              || Math.abs(settings.optDouble("grade_saturation", 0)) > .001
+              || wbEyedropperActive;
+      gradeColorResetBtn.setVisibility(colorEdited ? View.VISIBLE : View.GONE);
+    }
+    if (vignetteRangeBox != null) {
+      boolean hasVignette = Math.abs(settings.optDouble("grade_vignette", 0)) > .001;
+      vignetteRangeBox.setVisibility(hasVignette ? View.VISIBLE : View.GONE);
+    }
+    if (sharpenDetailBox != null) {
+      boolean hasSharpen = settings.optDouble("grade_sharpen", 0) > .001;
+      sharpenDetailBox.setVisibility(hasSharpen ? View.VISIBLE : View.GONE);
+    }
+    if (gradeSharpenResetBtn != null) {
+      boolean sharpEdited =
+          Math.abs(settings.optDouble("grade_texture", 0)) > .001
+              || Math.abs(settings.optDouble("grade_sharpen", 0)) > .001
+              || Math.abs(settings.optDouble("grade_sharpen_radius", 1.0) - 1.0) > .001
+              || Math.abs(settings.optDouble("grade_sharpen_mask", 20) - 20) > .001;
+      gradeSharpenResetBtn.setVisibility(sharpEdited ? View.VISIBLE : View.GONE);
+    }
   }
 
   private void commitSliderChange(String key) {
@@ -6809,6 +6924,7 @@ public final class MainActivity extends Activity {
           bar.setProgressAnimated(
               (int) Math.round((defaultValue - min) / step), AppMotion.SLIDER_RESET_MS);
           refreshSliderValue(key, defaultValue, suffix, bar, value);
+          syncProgressiveDisclosureViews();
           if (Haptics.enabled) {
             bar.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK);
           }
@@ -6829,6 +6945,7 @@ public final class MainActivity extends Activity {
                 settings.remove(key);
               else set(key, v);
               refreshSliderValue(key, v, suffix, b, value);
+              syncProgressiveDisclosureViews();
               // 键盘/无障碍调值没有拖动结束事件，也需要提交编辑。
               if (!tracking) commitSliderChange(key);
             }
@@ -7460,6 +7577,174 @@ public final class MainActivity extends Activity {
     thumbDiskChecked.clear();
     thumbDiskPending.clear();
     thumbStockDiskKeys.clear();
+    cancelGalleryLookahead();
+    resetGalleryPerf(print);
+  }
+
+  private void cancelGalleryLookahead() {
+    galleryLookaheadActive = false;
+    main.removeCallbacks(galleryLookaheadRunnable);
+  }
+
+  private void scheduleGalleryLookahead(long delayMs) {
+    if (destroyed) return;
+    main.removeCallbacks(galleryLookaheadRunnable);
+    main.postDelayed(galleryLookaheadRunnable, delayMs);
+  }
+
+  /**
+   * Quietly pre-renders off-screen gallery cards one by one while the user views the film strip
+   * and the engine is idle. Yields immediately to scrolling, stock taps, or main preview renders.
+   */
+  private void pumpGalleryLookahead() {
+    if (destroyed
+        || !ready
+        || source == null
+        || exporting
+        || activeImport != null
+        || mainPreviewPending()
+        || previewWorkTicket == revision
+        || thumbBusy
+        || edgeBusy
+        || !thumbQueued.isEmpty()
+        || !thumbDiskPending.isEmpty()
+        || !galleryVisible()
+        || thumbStocksRef.isEmpty()) {
+      galleryLookaheadActive = false;
+      return;
+    }
+    syncThumbCache();
+    int total = thumbStocksRef.size();
+    int anchor = 0;
+    if (filmScrollRef != null && thumbStridePx > 0) {
+      int rightEdge = filmScrollRef.getScrollX() + filmScrollRef.getWidth();
+      anchor = Math.max(0, Math.min(total - 1, rightEdge / thumbStridePx));
+    }
+    String pickStock = null;
+    ImageView pickView = null;
+    for (int i = anchor; i < total; i++) {
+      String id = thumbStocksRef.get(i);
+      if (FilmStockPolicy.isNone(id) || filmThumbs.containsKey(id) || thumbFailed.contains(id))
+        continue;
+      pickStock = id;
+      pickView = i < thumbViewsRef.size() ? thumbViewsRef.get(i) : null;
+      break;
+    }
+    if (pickStock == null) {
+      for (int i = anchor - 1; i >= 0; i--) {
+        String id = thumbStocksRef.get(i);
+        if (FilmStockPolicy.isNone(id) || filmThumbs.containsKey(id) || thumbFailed.contains(id))
+          continue;
+        pickStock = id;
+        pickView = i < thumbViewsRef.size() ? thumbViewsRef.get(i) : null;
+        break;
+      }
+    }
+    if (pickStock == null) {
+      galleryLookaheadActive = false;
+      return;
+    }
+    galleryLookaheadActive = true;
+    requestFilmThumb(pickStock, pickView);
+  }
+
+  private void bindFilmThumbBitmap(ImageView view, Bitmap bmp, boolean animate) {
+    if (view == null || bmp == null) return;
+    if (animate && AppMotion.enabled() && view.getDrawable() == null) {
+      view.animate().cancel();
+      view.setAlpha(0f);
+      view.setImageBitmap(bmp);
+      view.animate().alpha(1f).setDuration(90L).setInterpolator(EDITOR_EASING).start();
+    } else {
+      view.animate().cancel();
+      if (view.getAlpha() != 1f) view.setAlpha(1f);
+      view.setImageBitmap(bmp);
+    }
+  }
+
+  private void resetGalleryPerf(String print) {
+    galleryPerfPrint = print == null ? "" : print;
+    galleryPerfStartMs = 0L;
+    galleryPerfFirstCardLogged = false;
+    galleryPerfFirstScreenLogged = false;
+    galleryPerfTargetStocks.clear();
+    galleryPerfRenders = 0;
+    galleryPerfDiskHits = 0;
+    galleryPerfProbesSkipped = 0;
+    galleryPerfOpenSumMs = 0L;
+    galleryPerfRenderSumMs = 0L;
+  }
+
+  private void beginGalleryPerfTarget(String stock) {
+    if (FilmStockPolicy.isNone(stock)) return;
+    if (galleryPerfStartMs == 0L) galleryPerfStartMs = SystemClock.elapsedRealtime();
+    if (!galleryPerfFirstScreenLogged) galleryPerfTargetStocks.add(stock);
+  }
+
+  private void recordGalleryPerfResolved(
+      String stock, boolean diskHit, long openMs, long renderMs) {
+    if (FilmStockPolicy.isNone(stock) || galleryPerfStartMs == 0L) return;
+    if (diskHit) {
+      ++galleryPerfDiskHits;
+    } else {
+      ++galleryPerfRenders;
+      galleryPerfOpenSumMs += Math.max(0L, openMs);
+      galleryPerfRenderSumMs += Math.max(0L, renderMs);
+    }
+    long elapsed = Math.max(0L, SystemClock.elapsedRealtime() - galleryPerfStartMs);
+    if (!galleryPerfFirstCardLogged) {
+      galleryPerfFirstCardLogged = true;
+      android.util.Log.i(
+          "FilmGalleryPerf",
+          "first_card ms="
+              + elapsed
+              + " stock="
+              + stock
+              + " raw="
+              + sourceRaw
+              + " source="
+              + gallerySourceEdge()
+              + " diskHit="
+              + diskHit
+              + " probesSkipped="
+              + galleryPerfProbesSkipped);
+    }
+    if (!galleryPerfFirstScreenLogged && !galleryPerfTargetStocks.isEmpty()) {
+      boolean allDone = true;
+      for (String id : galleryPerfTargetStocks) {
+        if (!filmThumbs.containsKey(id) && !thumbFailed.contains(id)) {
+          allDone = false;
+          break;
+        }
+      }
+      if (allDone) {
+        galleryPerfFirstScreenLogged = true;
+        long avgRender =
+            galleryPerfRenders > 0 ? galleryPerfRenderSumMs / galleryPerfRenders : 0L;
+        android.util.Log.i(
+            "FilmGalleryPerf",
+            "first_screen ms="
+                + elapsed
+                + " cards="
+                + galleryPerfTargetStocks.size()
+                + " renders="
+                + galleryPerfRenders
+                + " diskHits="
+                + galleryPerfDiskHits
+                + " probesSkipped="
+                + galleryPerfProbesSkipped
+                + " openMs="
+                + galleryPerfOpenSumMs
+                + " renderMs="
+                + galleryPerfRenderSumMs
+                + " avgRenderMs="
+                + avgRender
+                + " source="
+                + gallerySourceEdge()
+                + " raw="
+                + sourceRaw);
+      }
+    }
   }
 
   private static ScrollView findAncestorScrollView(View view) {
@@ -7497,6 +7782,8 @@ public final class MainActivity extends Activity {
         cur = cur.getParent() instanceof View p ? p : null;
       }
     }
+    List<String> orderedStocks = new ArrayList<>();
+    List<ImageView> orderedViews = new ArrayList<>();
     for (int pass = 0; pass < 2; pass++) {
       for (int i = 0; i < views.size(); i++) {
         String id = stocks.get(i);
@@ -7510,12 +7797,22 @@ public final class MainActivity extends Activity {
           int rowBottom = gridOffsetY + row.getBottom();
           if (rowBottom > rowTop && (rowBottom < viewTop || rowTop > viewBottom)) continue;
         }
-        requestFilmThumb(id, view);
+        if (pass == 0 || !cull || (view.getParent() instanceof View f && f.getParent() instanceof View c2
+            && c2.getParent() instanceof View r2 && (gridOffsetY + r2.getBottom() >= sv.getScrollY()
+            && gridOffsetY + r2.getTop() <= sv.getScrollY() + sv.getHeight()))) {
+          beginGalleryPerfTarget(id);
+        }
+        orderedStocks.add(id);
+        orderedViews.add(view);
       }
+    }
+    requestFilmThumbBatch(orderedStocks, orderedViews);
+    if (!thumbBusy && thumbQueued.isEmpty() && thumbDiskPending.isEmpty() && !mainPreviewPending()) {
+      scheduleGalleryLookahead(galleryLookaheadActive ? 24L : 140L);
     }
   }
 
-  /** Render visible cards plus a 160dp buffer, never all stocks up front. */
+  /** Render visible cards plus a prefetch buffer, streaming smoothly over the isolated thumb session. */
   private void fillVisibleThumbs(
       HorizontalScrollView scroll,
       List<ImageView> views,
@@ -7525,15 +7822,25 @@ public final class MainActivity extends Activity {
     if (!galleryVisible() || scroll != filmScrollRef || scroll.getWidth() <= 0) return;
     syncThumbCache();
     int left = scroll.getScrollX(), right = left + scroll.getWidth();
+    int leftMargin = dp(120);
+    int rightMargin = dp(240);
+    List<String> orderedStocks = new ArrayList<>();
+    List<ImageView> orderedViews = new ArrayList<>();
     // Selected visible card first, then actual viewport, then the prefetch margin.
     for (int pass = 0; pass < 3; pass++) {
       for (int i = 0; i < views.size(); i++) {
         int l = i * stridePx, r = l + sizePx;
         boolean visible = r > left && l < right;
         int priority = visible ? (stocks.get(i).equals(settings.optString("film_stock")) ? 0 : 1) : 2;
-        if (pass != priority || r < left - dp(160) || l > right + dp(160)) continue;
-        requestFilmThumb(stocks.get(i), views.get(i));
+        if (pass != priority || r < left - leftMargin || l > right + rightMargin) continue;
+        if (visible) beginGalleryPerfTarget(stocks.get(i));
+        orderedStocks.add(stocks.get(i));
+        orderedViews.add(views.get(i));
       }
+    }
+    requestFilmThumbBatch(orderedStocks, orderedViews);
+    if (!thumbBusy && thumbQueued.isEmpty() && thumbDiskPending.isEmpty() && !mainPreviewPending()) {
+      scheduleGalleryLookahead(galleryLookaheadActive ? 24L : 140L);
     }
   }
 
@@ -7620,7 +7927,10 @@ public final class MainActivity extends Activity {
       recipe.put("halation_amount", 1);
       recipe.put("halation_headroom_ev", 4);
       recipe.put("film_format_mm", 36);
-      recipe.put("auto_exposure", sourceRaw);
+      // Match the main canvas default (auto_exposure = false): DNGs already apply
+      // BaselineExposure during linear RAW decode, so forcing auto_exposure here
+      // double-brightens film and preset thumbnails on dark or high-contrast RAW scenes.
+      recipe.put("auto_exposure", false);
       recipe.put("auto_exposure_method", "balanced");
       recipe.put("glare_amount", 1);
       recipe.put("dir_couplers_amount", 1);
@@ -7643,7 +7953,7 @@ public final class MainActivity extends Activity {
     String photoKey = ThumbnailDiskCache.key(file.getAbsolutePath());
     SeasonalFilmPack.Entry seasonal = SeasonalFilmPack.findById(stock);
     String schema =
-        (sourceRaw ? "neutral-gallery-v5" : "neutral-gallery-v6-raster")
+        (sourceRaw ? "neutral-gallery-v8-direct-raw" : "neutral-gallery-v8-direct-raster")
             + (seasonal != null ? ":seasonal-v1:" + seasonal.id + ":" + seasonal.overlayId : "");
     return photoKey
         + "-"
@@ -7681,6 +7991,11 @@ public final class MainActivity extends Activity {
       if (diskKey == null) continue;
       thumbStockDiskKeys.put(stock, diskKey);
       if (thumbDiskChecked.contains(diskKey) || thumbDiskPending.containsKey(diskKey)) continue;
+      if (filmDiskCache.isIndexed() && !filmDiskCache.containsKey(diskKey)) {
+        thumbDiskChecked.add(diskKey);
+        ++galleryPerfProbesSkipped;
+        continue;
+      }
       thumbDiskPending.put(diskKey, generation);
       ++queued;
       thumbnailIo.execute(
@@ -7716,7 +8031,9 @@ public final class MainActivity extends Activity {
                       ++thumbDiskHits;
                       cacheFilmThumb(stock, hit);
                       ImageView live = thumbTargets.get(stock);
-                      if (live != null && stock.equals(live.getTag())) live.setImageBitmap(hit);
+                      if (live != null && stock.equals(live.getTag()))
+                        bindFilmThumbBitmap(live, hit, true);
+                      recordGalleryPerfResolved(stock, true, 0L, 0L);
                     }
                   } else Bitmaps.release(hit);
                   if (!destroyed) {
@@ -7729,37 +8046,13 @@ public final class MainActivity extends Activity {
   }
 
   private void requestFilmThumb(String stock, ImageView target) {
-    if (FilmStockPolicy.isNone(stock)) {
-      Bitmap orig = originalFilmThumb();
-      if (orig != null) {
-        if (target != null) target.setImageBitmap(orig);
-        ImageView live = thumbTargets.get(stock);
-        if (live != null && live != target && stock.equals(live.getTag())) live.setImageBitmap(orig);
-      }
-      return;
-    }
-    Bitmap cached = filmThumbs.get(stock);
-    if (cached != null && !cached.isRecycled()) {
-      if (target != null) target.setImageBitmap(cached);
-      return;
-    }
-    // One thumbnail at a time lets a newly requested main preview jump ahead of the rest.
-    if (thumbFailed.contains(stock)
-        || source == null
-        || !ready
-        || activeImport != null) return;
-    String knownKey = thumbStockDiskKeys.get(stock);
-    if (knownKey != null && thumbDiskPending.containsKey(knownKey)) return;
-    boolean waitForPreview = thumbBusy || edgeBusy || exporting || mainPreviewPending()
-        || previewWorkTicket == revision || thumbWrites.get() >= 2;
-    if (waitForPreview && (sourceFile == null
-        || (knownKey != null && thumbDiskChecked.contains(knownKey)))) return;
-    String[] neutral = filmThumbParams(stock);
-    if (neutral == null) {
-      thumbFailed.add(stock);
-      return;
-    }
-    final String renderParams = neutral[0], openParams1 = neutral[1];
+    requestFilmThumbBatch(
+        java.util.Collections.singletonList(stock),
+        java.util.Collections.singletonList(target));
+  }
+
+  private void requestFilmThumbBatch(List<String> orderedStocks, List<ImageView> orderedViews) {
+    if (orderedStocks == null || orderedStocks.isEmpty()) return;
     final Bitmap input = source;
     final File file = sourceFile;
     final boolean raw = sourceRaw;
@@ -7770,175 +8063,327 @@ public final class MainActivity extends Activity {
     final SpectralRenderer activeRenderer = renderer;
     final String backendKey = galleryBackendKey();
     final String photoKey = file == null ? null : ThumbnailDiskCache.key(file.getAbsolutePath());
-    final String diskKey = filmThumbDiskKey(stock, renderParams);
-    if (diskKey != null) thumbStockDiskKeys.put(stock, diskKey);
-    if (diskKey != null && !thumbDiskChecked.contains(diskKey)) {
-      if (!thumbDiskPending.containsKey(diskKey)) {
-        thumbDiskPending.put(diskKey, generation);
-        thumbnailIo.execute(() -> {
-          Bitmap saved = null;
-          File entry = filmDiskCache.get(diskKey);
-          if (entry != null) {
-            BitmapFactory.Options bounds = new BitmapFactory.Options();
-            bounds.inJustDecodeBounds = true;
-            BitmapFactory.decodeFile(entry.getAbsolutePath(), bounds);
-            if (bounds.outWidth > 0 && bounds.outHeight > 0
-                && Math.max(bounds.outWidth, bounds.outHeight) <= 512)
-              saved = BitmapFactory.decodeFile(entry.getAbsolutePath());
-            if (saved == null) filmDiskCache.remove(diskKey);
-          }
-          Bitmap hit = saved;
-          thumbnailDeliveries.post(main, hit, () -> {
-            if (Integer.valueOf(generation).equals(thumbDiskPending.get(diskKey)))
-              thumbDiskPending.remove(diskKey);
-            boolean current = !destroyed && generation == thumbGeneration
-                && fingerprint.equals(thumbFingerprint()) && backendKey.equals(galleryBackendKey());
-            if (current) {
-              thumbDiskChecked.add(diskKey);
-              if (hit != null) {
-                ++thumbDiskHits;
-                cacheFilmThumb(stock, hit);
-                ImageView live = thumbTargets.get(stock);
-                if (live != null && stock.equals(live.getTag())) live.setImageBitmap(hit);
-              }
-            } else Bitmaps.release(hit);
-            if (!destroyed) {
-              refillThumbs();
-              warmGalleryThumbs();
-            }
-          });
-        });
+    final boolean renderAllowed =
+        ready
+            && input != null
+            && activeRenderer != null
+            && activeImport == null
+            && !thumbBusy
+            && !edgeBusy
+            && !exporting
+            && !mainPreviewPending()
+            && previewWorkTicket != revision;
+    // Stream 1 card at a time over the persistent isolated thumb_session (IPC overhead is ~1-2ms),
+    // avoiding chunk popping during horizontal scroll and keeping stock-tap preemption immediate.
+    final int maxBatch = 1;
+
+    List<String> batchStocks = null;
+    List<String> batchRenderParams = null;
+    List<String> batchOpenParams = null;
+    List<String> batchEdits = null;
+    List<String> batchDiskKeys = null;
+    Set<String> seenInBatch = null;
+
+    for (int idx = 0; idx < orderedStocks.size(); idx++) {
+      String stock = orderedStocks.get(idx);
+      ImageView target =
+          orderedViews != null && idx < orderedViews.size() ? orderedViews.get(idx) : null;
+      if (FilmStockPolicy.isNone(stock)) {
+        Bitmap orig = originalFilmThumb();
+        if (orig != null) {
+          if (target != null) target.setImageBitmap(orig);
+          ImageView live = thumbTargets.get(stock);
+          if (live != null && live != target && stock.equals(live.getTag()))
+            live.setImageBitmap(orig);
+        }
+        continue;
       }
-      return;
+      Bitmap cached = filmThumbs.get(stock);
+      if (cached != null && !cached.isRecycled()) {
+        if (target != null) bindFilmThumbBitmap(target, cached, false);
+        continue;
+      }
+      if (thumbFailed.contains(stock)
+          || input == null
+          || !ready
+          || activeImport != null
+          || activeRenderer == null) continue;
+      String knownKey = thumbStockDiskKeys.get(stock);
+      if (knownKey != null && thumbDiskPending.containsKey(knownKey)) continue;
+      if (!renderAllowed
+          && (file == null || (knownKey != null && thumbDiskChecked.contains(knownKey)))) continue;
+
+      String[] neutral = filmThumbParams(stock);
+      if (neutral == null) {
+        thumbFailed.add(stock);
+        continue;
+      }
+      final String renderParams = neutral[0], openParams1 = neutral[1];
+      final String diskKey = filmThumbDiskKey(stock, renderParams);
+      if (diskKey != null) thumbStockDiskKeys.put(stock, diskKey);
+      if (diskKey != null && !thumbDiskChecked.contains(diskKey)) {
+        if (filmDiskCache != null
+            && filmDiskCache.isIndexed()
+            && !filmDiskCache.containsKey(diskKey)) {
+          // O(1) in-memory miss: skip async disk I/O round-trip and enter the render queue directly.
+          thumbDiskChecked.add(diskKey);
+          ++galleryPerfProbesSkipped;
+        } else {
+          if (!thumbDiskPending.containsKey(diskKey)) {
+            thumbDiskPending.put(diskKey, generation);
+            thumbnailIo.execute(
+                () -> {
+                  Bitmap saved = null;
+                  File entry = filmDiskCache.get(diskKey);
+                  if (entry != null) {
+                    BitmapFactory.Options bounds = new BitmapFactory.Options();
+                    bounds.inJustDecodeBounds = true;
+                    BitmapFactory.decodeFile(entry.getAbsolutePath(), bounds);
+                    if (bounds.outWidth > 0
+                        && bounds.outHeight > 0
+                        && Math.max(bounds.outWidth, bounds.outHeight) <= 512)
+                      saved = BitmapFactory.decodeFile(entry.getAbsolutePath());
+                    if (saved == null) filmDiskCache.remove(diskKey);
+                  }
+                  Bitmap hit = saved;
+                  thumbnailDeliveries.post(
+                      main,
+                      hit,
+                      () -> {
+                        if (Integer.valueOf(generation).equals(thumbDiskPending.get(diskKey)))
+                          thumbDiskPending.remove(diskKey);
+                        boolean current =
+                            !destroyed
+                                && generation == thumbGeneration
+                                && fingerprint.equals(thumbFingerprint())
+                                && backendKey.equals(galleryBackendKey());
+                        if (current) {
+                          thumbDiskChecked.add(diskKey);
+                          if (hit != null) {
+                            ++thumbDiskHits;
+                            cacheFilmThumb(stock, hit);
+                            ImageView live = thumbTargets.get(stock);
+                            if (live != null && stock.equals(live.getTag()))
+                              bindFilmThumbBitmap(live, hit, true);
+                            recordGalleryPerfResolved(stock, true, 0L, 0L);
+                          }
+                        } else Bitmaps.release(hit);
+                        if (!destroyed) {
+                          refillThumbs();
+                          warmGalleryThumbs();
+                        }
+                      });
+                });
+          }
+          continue;
+        }
+      }
+
+      if (!renderAllowed) continue;
+      if (batchStocks != null && batchStocks.size() >= maxBatch) continue;
+      if (seenInBatch != null && seenInBatch.contains(stock)) continue;
+      if (batchStocks == null) {
+        batchStocks = new ArrayList<>(maxBatch);
+        batchRenderParams = new ArrayList<>(maxBatch);
+        batchOpenParams = new ArrayList<>(maxBatch);
+        batchEdits = new ArrayList<>(maxBatch);
+        batchDiskKeys = new ArrayList<>(maxBatch);
+        seenInBatch = new HashSet<>(maxBatch * 2);
+      }
+      seenInBatch.add(stock);
+      batchStocks.add(stock);
+      batchRenderParams.add(renderParams);
+      batchOpenParams.add(openParams1);
+      SeasonalFilmPack.Entry seasonalThumb = SeasonalFilmPack.findById(stock);
+      String thumbEdits;
+      if (seasonalThumb != null) {
+        thumbEdits =
+            "{\"seasonal_overlay\":\""
+                + seasonalThumb.overlayId
+                + "\",\"seasonal_thumb_mode\":true}";
+      } else {
+        thumbEdits = FilmStockPolicy.monochrome(stock) ? "{\"silver_highlight_edr\":true}" : "{}";
+      }
+      batchEdits.add(thumbEdits);
+      batchDiskKeys.add(diskKey);
     }
-    // Disk hits need no renderer slot; only cache misses wait for the main preview.
-    if (thumbBusy || edgeBusy || exporting || mainPreviewPending()
-        || previewWorkTicket == revision || thumbWrites.get() >= 2) return;
+
+    if (batchStocks == null || batchStocks.isEmpty()) return;
+
+    final List<String> finalStocks = batchStocks;
+    final String[] paramsArray = batchRenderParams.toArray(new String[0]);
+    final String[] editsArray = batchEdits.toArray(new String[0]);
+    final String firstOpenParams = batchOpenParams.get(0);
+    final List<String> finalDiskKeys = batchDiskKeys;
+
     thumbBusy = true;
-    thumbQueued.add(stock);
+    thumbQueued.addAll(finalStocks);
     worker.execute(
         () -> {
-          Bitmap made = null;
+          List<Bitmap> madeList = null;
           boolean failed = false;
+          long openMs = 0L;
+          long renderMs = 0L;
           try {
-            if (!destroyed && generation == thumbGeneration && activeRenderer == renderer
+            if (!destroyed
+                && generation == thumbGeneration
+                && activeRenderer == renderer
                 && !mainPreviewPending()) {
-              // One open per batch, not per stock: the engine switches film stock inside
-              // set_params, which rebuilds the pipeline and drops the cached negative anyway.
-              // Reopening only added a decode, a source upload and a meter pass per tile.
-              try {
-                long started = SystemClock.elapsedRealtime();
-                if (thumbSource != input) {
-                  // The session now holds the gallery-sized source, so the preview must reopen.
-                  openedSource = null;
-                  if (raw) activeRenderer.openRaw(file.getAbsolutePath(), openParams1, 800);
-                  else {
-                    // Reuse the editor's oriented, color-managed decode at card size instead of
-                    // decoding the file again for every strip.
-                    Bitmap small = downscalePreview(input, sourceEdge);
-                    activeRenderer.open(small, openParams1);
-                  }
-                  thumbSource = input;
-                }
-                long opened = SystemClock.elapsedRealtime();
-                SeasonalFilmPack.Entry seasonalThumb = SeasonalFilmPack.findById(stock);
-                String thumbEdits;
-                if (seasonalThumb != null) {
-                  thumbEdits =
-                      "{\"seasonal_overlay\":\""
-                          + seasonalThumb.overlayId
-                          + "\",\"seasonal_thumb_mode\":true}";
+              long started = SystemClock.elapsedRealtime();
+              if (thumbSource != input) {
+                // Dedicated native thumb_session: opening it never invalidates openedSource or
+                // the main preview session, eliminating main<->gallery open ping-pong.
+                if (raw && file != null) {
+                  activeRenderer.openThumbRaw(
+                      file.getAbsolutePath(), firstOpenParams, sourceEdge);
                 } else {
-                  thumbEdits =
-                      FilmStockPolicy.monochrome(stock)
-                          ? "{\"silver_highlight_edr\":true}"
-                          : "{}";
+                  // Reuse the editor's oriented, color-managed decode at card size.
+                  Bitmap small = downscalePreview(input, sourceEdge);
+                  activeRenderer.openThumb(small, firstOpenParams);
                 }
-                made = activeRenderer.render(renderParams, thumbEdits, false, postLongEdge);
-                ++thumbRenderCount;
-                if (made != null && !destroyed && diskKey != null
-                    && backendKey.equals(galleryBackendKey())
-                    && !removedGalleryPhotos.contains(photoKey) && thumbWrites.get() < 2) {
-                  Bitmap diskCopy = made.copy(Bitmap.Config.ARGB_8888, false);
-                  if (diskCopy != null) {
-                    thumbWrites.incrementAndGet();
-                    try {
-                      thumbnailIo.execute(() -> {
+                thumbSource = input;
+                ++thumbOpenCount;
+              }
+              long opened = SystemClock.elapsedRealtime();
+              openMs = opened - started;
+              madeList =
+                  activeRenderer.renderThumbBatch(paramsArray, editsArray, postLongEdge, false);
+              long rendered = SystemClock.elapsedRealtime();
+              renderMs = rendered - opened;
+              ++thumbBatchCount;
+
+              int produced = 0;
+              Bitmap sampleBmp = null;
+              if (madeList != null) {
+                for (int i = 0; i < Math.min(madeList.size(), finalStocks.size()); i++) {
+                  Bitmap made = madeList.get(i);
+                  if (made == null) continue;
+                  ++produced;
+                  ++thumbRenderCount;
+                  if (sampleBmp == null) sampleBmp = made;
+                  final String stockId = finalStocks.get(i);
+                  final String dKey = finalDiskKeys.get(i);
+                  if (!destroyed
+                      && dKey != null
+                      && backendKey.equals(galleryBackendKey())
+                      && !removedGalleryPhotos.contains(photoKey)
+                      && thumbWrites.get() < 4) {
+                    Bitmap diskCopy = made.copy(Bitmap.Config.ARGB_8888, false);
+                    if (diskCopy != null) {
+                      thumbWrites.incrementAndGet();
                       try {
-                        if (!destroyed && !removedGalleryPhotos.contains(photoKey))
-                          filmDiskCache.put(diskKey, output ->
-                              diskCopy.compress(Bitmap.CompressFormat.PNG, 100, output)
-                                  && !removedGalleryPhotos.contains(photoKey));
-                      } catch (IOException ex) {
-                        android.util.Log.w("FilmThumb", "Disk cache unavailable", ex);
-                      } finally {
+                        thumbnailIo.execute(
+                            () -> {
+                              long writeStart = SystemClock.elapsedRealtime();
+                              try {
+                                if (!destroyed && !removedGalleryPhotos.contains(photoKey)) {
+                                  filmDiskCache.put(
+                                      dKey,
+                                      output ->
+                                          diskCopy.compress(
+                                                  Bitmap.CompressFormat.JPEG, 92, output)
+                                              && !removedGalleryPhotos.contains(photoKey));
+                                }
+                              } catch (IOException ex) {
+                                android.util.Log.w("FilmThumb", "Disk cache unavailable", ex);
+                              } finally {
+                                long writeMs = SystemClock.elapsedRealtime() - writeStart;
+                                android.util.Log.d(
+                                    "FilmThumb", stockId + " diskWrite=" + writeMs + "ms");
+                                Bitmaps.release(diskCopy);
+                                thumbWrites.decrementAndGet();
+                                main.post(
+                                    () -> {
+                                      refillThumbs();
+                                      warmGalleryThumbs();
+                                    });
+                              }
+                            });
+                      } catch (RejectedExecutionException closed) {
                         Bitmaps.release(diskCopy);
                         thumbWrites.decrementAndGet();
-                        main.post(
-                            () -> {
-                              refillThumbs();
-                              warmGalleryThumbs();
-                            });
                       }
-                      });
-                    } catch (RejectedExecutionException closed) {
-                      Bitmaps.release(diskCopy);
-                      thumbWrites.decrementAndGet();
                     }
                   }
                 }
-                long rendered = SystemClock.elapsedRealtime();
-                if (made != null)
-                  android.util.Log.i(
-                      "FilmThumb",
-                      stock
-                          + " opened="
-                          + (opened - started)
-                          + "ms rendered="
-                          + (rendered - opened)
-                          + "ms bitmap="
-                          + made.getWidth()
-                          + "x"
-                          + made.getHeight()
-                          + " source="
-                          + sourceEdge);
-              } finally {
-                // Only the preview's marker: the engine still holds this batch's gallery source,
-                // which is what keeps the next stock from paying for another open.
-                openedSource = null;
+              }
+              if (produced > 0 && sampleBmp != null) {
+                android.util.Log.i(
+                    "FilmThumb",
+                    "batch size="
+                        + produced
+                        + " opened="
+                        + openMs
+                        + "ms rendered="
+                        + renderMs
+                        + "ms avg="
+                        + (renderMs / produced)
+                        + "ms bitmap="
+                        + sampleBmp.getWidth()
+                        + "x"
+                        + sampleBmp.getHeight()
+                        + " source="
+                        + sourceEdge
+                        + " stocks="
+                        + finalStocks);
               }
             }
           } catch (Throwable ex) {
             failed = true;
-            // The session state is unknown after a failure: make the next stock open again.
+            // Only reset the isolated gallery thumb_session; main preview session stays intact.
             thumbSource = null;
-            openedSource = null;
-            android.util.Log.w("FilmThumb", stock + " failed", ex);
+            android.util.Log.w("FilmThumb", "batch " + finalStocks + " failed", ex);
           }
-          final Bitmap result = made;
+          final List<Bitmap> results = madeList;
           final boolean error = failed;
-          thumbnailDeliveries.post(main, result,
+          final long finalOpenMs = openMs;
+          final long finalRenderMs = renderMs;
+          thumbnailDeliveries.postBatch(
+              main,
+              results,
               () -> {
                 thumbBusy = false;
-                thumbQueued.remove(stock);
+                thumbQueued.removeAll(finalStocks);
                 boolean current =
                     !destroyed
                         && generation == thumbGeneration
                         && fingerprint.equals(thumbFingerprint());
-                if (current && result != null) {
-                  thumbRetries.remove(stock);
-                  cacheFilmThumb(stock, result);
-                  ImageView live = thumbTargets.get(stock);
-                  if (live != null && stock.equals(live.getTag())) live.setImageBitmap(result);
-                } else Bitmaps.release(result);
+                if (current && results != null) {
+                  int validCount = 0;
+                  for (int i = 0; i < Math.min(results.size(), finalStocks.size()); i++) {
+                    if (results.get(i) != null) ++validCount;
+                  }
+                  long perCardMs = validCount > 0 ? finalRenderMs / validCount : 0L;
+                  long remMs = validCount > 0 ? finalRenderMs - perCardMs * validCount : 0L;
+                  int seenValid = 0;
+                  for (int i = 0; i < results.size(); i++) {
+                    Bitmap bmp = results.get(i);
+                    if (i >= finalStocks.size() || bmp == null) {
+                      Bitmaps.release(bmp);
+                      continue;
+                    }
+                    String stockId = finalStocks.get(i);
+                    thumbRetries.remove(stockId);
+                    cacheFilmThumb(stockId, bmp);
+                    ImageView live = thumbTargets.get(stockId);
+                    if (live != null && stockId.equals(live.getTag()))
+                      bindFilmThumbBitmap(live, bmp, true);
+                    long cardOpen = seenValid == 0 ? finalOpenMs : 0L;
+                    long cardRender = perCardMs + (seenValid == 0 ? remMs : 0L);
+                    ++seenValid;
+                    recordGalleryPerfResolved(stockId, false, cardOpen, cardRender);
+                  }
+                } else if (results != null) {
+                  for (Bitmap bmp : results) Bitmaps.release(bmp);
+                }
                 boolean retry = false;
                 if (current && error) {
-                  int attempts = thumbRetries.getOrDefault(stock, 0) + 1;
-                  thumbRetries.put(stock, attempts);
-                  // A renderer restart or a transient OOM should not leave a card blank forever.
-                  // Retry twice, then give up until the photo or engine generation changes.
-                  if (attempts < 3) retry = true;
-                  else thumbFailed.add(stock);
+                  for (String stockId : finalStocks) {
+                    int attempts = thumbRetries.getOrDefault(stockId, 0) + 1;
+                    thumbRetries.put(stockId, attempts);
+                    if (attempts < 3) retry = true;
+                    else thumbFailed.add(stockId);
+                  }
                 }
                 if (!destroyed) {
                   if (selectedTab == 4) {
@@ -7962,9 +8407,9 @@ public final class MainActivity extends Activity {
   }
 
   private int galleryThumbEdge() {
-    // 88dp cards stay sharp on 4x-density screens without carrying an 800px bitmap for every
-    // stock. The engine still renders at its required 800px minimum.
-    return Math.max(256, Math.min(512, dp(112)));
+    // 68dp cards on phones and ~72-96dp on foldables stay crisp at 3-4x density with 208..288px,
+    // cutting per-stock spectral pixel work by >50%.
+    return Math.max(208, Math.min(288, dp(76)));
   }
 
   /**
@@ -8300,8 +8745,8 @@ public final class MainActivity extends Activity {
       if (raw) renderer.openRaw(file.getAbsolutePath(), openParams(params), 1024);
       else renderer.open(input, openParams(params));
       openedSource = input;
-      // The preview source replaced whatever the film gallery had opened.
-      thumbSource = null;
+      ++mainOpenCount;
+      // Dedicated native thumb_session is independent of the main preview session.
     }
   }
 
@@ -10666,22 +11111,26 @@ public final class MainActivity extends Activity {
             isSource ? "当前来源" : "",
             true,
             false));
-    items.add(
-        new LibraryActionSheet.ActionItem(
-            LibraryActionSheet.PASTE,
-            "粘贴编辑参数",
-            "应用到当前照片",
-            canPaste ? "可粘贴" : "未复制",
-            canPaste,
-            false));
-    items.add(
-        new LibraryActionSheet.ActionItem(
-            LibraryActionSheet.BATCH_PASTE,
-            "批量粘贴编辑参数",
-            "一次最多选择 20 张照片",
-            canPaste ? "可多选" : "未复制",
-            canPaste,
-            false));
+    if (canPaste && !isSource) {
+      items.add(
+          new LibraryActionSheet.ActionItem(
+              LibraryActionSheet.PASTE,
+              "粘贴编辑参数",
+              "应用到当前照片",
+              "可粘贴",
+              true,
+              false));
+    }
+    if (canPaste) {
+      items.add(
+          new LibraryActionSheet.ActionItem(
+              LibraryActionSheet.BATCH_PASTE,
+              "批量粘贴编辑参数",
+              "一次最多选择 20 张照片",
+              "可多选",
+              true,
+              false));
+    }
     items.add(
         new LibraryActionSheet.ActionItem(
             LibraryActionSheet.FAVORITE,
@@ -12621,6 +13070,7 @@ public final class MainActivity extends Activity {
     compared = null;
     clearCompareCache();
     setPreviewAnalysis(null);
+    cancelGalleryLookahead();
     main.removeCallbacks(edgeRefreshRunnable);
     Bitmaps.release(edgeBaseBitmap);
     edgeBaseBitmap = null;

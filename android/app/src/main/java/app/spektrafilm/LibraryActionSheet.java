@@ -153,6 +153,14 @@ final class LibraryActionSheet extends Dialog {
 
   private void addGroup(
       LinearLayout list, String name, List<ActionItem> items, int first, int last) {
+    boolean hasMatching = false;
+    for (ActionItem item : items) {
+      if (item.action >= first && item.action <= last) {
+        hasMatching = true;
+        break;
+      }
+    }
+    if (!hasMatching) return;
     LinearLayout group = column();
     TextView heading = text(name, AppStyle.TYPE_MICRO, AppStyle.MUTED);
     AppStyle.setTypeface(heading, AppStyle.FONT_MEDIUM);

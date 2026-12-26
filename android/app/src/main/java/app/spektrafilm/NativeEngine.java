@@ -24,6 +24,13 @@ public final class NativeEngine {
 
   public static native void open(long engine, Bitmap source, String params);
 
+  public static native void openThumb(long engine, Bitmap source, String params);
+
+  public static native void openThumbRaw(long engine, String path, String params, int longEdge);
+
+  public static native Bitmap[] renderThumbBatch(
+      long engine, String[] params, String[] edits, boolean warmUpFirst);
+
   public static native Bitmap render(long engine, String params, boolean full);
 
   public static native String inspectRaw(String path);

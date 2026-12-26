@@ -52,6 +52,7 @@ final class CropPage extends LinearLayout {
   private final HorizontalScrollView ratioScroll;
   private final AdjustmentSeekBar angleBar;
   private final FrameLayout deckHost;
+  private final View flipBtn, resetBtn;
   private final ArgbEvaluator angleColorEval = new ArgbEvaluator();
   private ValueAnimator angleHighlightAnim;
   private float angleActive;
@@ -176,11 +177,19 @@ final class CropPage extends LinearLayout {
               cropView.rotate90();
               if (selectedRatioIndex == 1) {
                 cropView.ratio(aspectForIndex(1));
-                updateDimensions();
               }
+              updateDimensions();
             });
-    View flipBtn = actionChip(R.drawable.ic_crop_flip, "水平翻转", AppStyle.INK, cropView::toggleFlipH);
-    View resetBtn =
+    flipBtn =
+        actionChip(
+            R.drawable.ic_crop_flip,
+            "水平翻转",
+            AppStyle.INK,
+            () -> {
+              cropView.toggleFlipH();
+              updateDimensions();
+            });
+    resetBtn =
         actionChip(
             R.drawable.ic_ui_reset,
             "重置构图",
@@ -193,6 +202,9 @@ final class CropPage extends LinearLayout {
               syncAngleSlider(0f, true);
               updateDimensions();
             });
+    rotateBtn.setTag("crop.rotate");
+    flipBtn.setTag("crop.flip");
+    resetBtn.setTag("crop.reset");
     actionsRow.addView(rotateBtn, new LayoutParams(0, dp(38), 1));
     LayoutParams midP = new LayoutParams(0, dp(38), 1);
     midP.leftMargin = dp(8);
@@ -501,9 +513,46 @@ final class CropPage extends LinearLayout {
     angleValue.setText(formatAngle(deg));
   }
 
+  private boolean isDefaultFraming() {
+    if (selectedRatioIndex != 0) return false;
+    if (cropView.turns() != 0 || cropView.flipH() || cropView.flipV()) return false;
+    if (Math.abs(cropView.angleDeg()) >= 0.05f) return false;
+    RectF r = cropView.value();
+    return r.left <= 0.002f && r.top <= 0.002f && r.right >= 0.998f && r.bottom >= 0.998f;
+  }
+
+  private void syncActionButtons() {
+    if (resetBtn != null) {
+      resetBtn.setVisibility(isDefaultFraming() ? View.GONE : View.VISIBLE);
+    }
+    if (flipBtn instanceof LinearLayout flipLayout) {
+      boolean flipped = cropView.flipH();
+      flipLayout.setSelected(flipped);
+      GradientDrawable bg =
+          AppStyle.shape(
+              activity, flipped ? AppStyle.ACCENT_SOFT : AppStyle.CONTROL, 10f, !flipped);
+      if (flipped) bg.setStroke(Math.max(1, dp(1f)), AppStyle.GOLD);
+      flipLayout.setBackground(
+          new RippleDrawable(
+              ColorStateList.valueOf(AppStyle.RIPPLE),
+              bg,
+              AppStyle.shape(activity, Color.WHITE, 10f, false)));
+      int fg = flipped ? AppStyle.GOLD : AppStyle.INK;
+      for (int i = 0; i < flipLayout.getChildCount(); i++) {
+        View child = flipLayout.getChildAt(i);
+        if (child instanceof ImageView iv) {
+          iv.setImageTintList(ColorStateList.valueOf(fg));
+        } else if (child instanceof TextView tv) {
+          tv.setTextColor(fg);
+        }
+      }
+    }
+  }
+
   private void updateDimensions() {
     int outW = cropView.outputWidth(fullWidth, fullHeight);
     int outH = cropView.outputHeight(fullWidth, fullHeight);
+    syncActionButtons();
     String prefix = RATIO_LABELS[selectedRatioIndex];
     dimPill.setText(prefix + " · " + outW + " × " + outH);
   }

@@ -371,6 +371,13 @@ final class LightTablePage extends LinearLayout {
   private TextView countLabel, exportButton;
   private ImageButton headerLoupeButton, headerArrangeButton, headerAddButton;
   private LinearLayout contextBar, selectionPill, loupePill;
+  private int activeContextTool = -1;
+  private final Runnable clearActiveContextTool =
+      () -> {
+        if (LightTablePage.this.released) return;
+        activeContextTool = -1;
+        updateTools();
+      };
   private LinearLayout dimmerPill;
   private PowerSwitchView dimmerPowerButton;
   private DimmerScaleView dimmerScale;
@@ -829,8 +836,10 @@ final class LightTablePage extends LinearLayout {
   private LinearLayout buildContextBar() {
     LinearLayout row = new LinearLayout(activity);
     row.setOrientation(HORIZONTAL);
-    row.setGravity(Gravity.CENTER_VERTICAL);
+    row.setGravity(Gravity.CENTER);
     row.setPadding(dp(16), dp(8), dp(16), dp(14));
+    row.setClipChildren(false);
+    row.setClipToPadding(false);
     row.setVisibility(GONE);
     row.setTag("lighttable.context");
 
@@ -851,7 +860,8 @@ final class LightTablePage extends LinearLayout {
       R.drawable.ic_ui_lt_rotate,
       R.drawable.ic_ui_lt_remove
     };
-    for (int i = 0; i < labels.length; i++) {
+    for (int i = 0; i < contextSlots.length; i++) contextSlots[i] = null;
+    for (int i = 1; i < labels.length; i++) {
       final int tool = i;
       LinearLayout item = new LinearLayout(activity);
       item.setOrientation(VERTICAL);
@@ -880,82 +890,23 @@ final class LightTablePage extends LinearLayout {
       labelParams.topMargin = dp(2);
       item.addView(label, labelParams);
 
+      AppMotion.attachCardPress(item, 0.96f);
       item.setOnClickListener(
           v -> {
-            if (tool == 0) toggleMagnifier();
-            else if (tool == 1) rotateSelected();
+            if (tool == 1) rotateSelected();
             else removeSelected();
           });
       contextSlots[i] = new ToolSlot(item, icon, label);
-      selectionPill.addView(item, new LayoutParams(0, dp(48), 1));
+      selectionPill.addView(item, new LayoutParams(dp(106), dp(48)));
     }
-    row.addView(selectionPill, new LayoutParams(0, dp(56), 1));
-
-    loupePill = new LinearLayout(activity);
-    loupePill.setOrientation(HORIZONTAL);
-    loupePill.setGravity(Gravity.CENTER);
-    loupePill.setPadding(dp(16), 0, dp(16), 0);
-    GradientDrawable loupeBg =
-        AppStyle.shape(activity, AppStyle.withAlpha(AppStyle.SURFACE, .96f), 16f, false);
-    loupeBg.setStroke(Math.max(1, dp(.85f)), AppStyle.ACCENT_BORDER);
-    loupePill.setBackground(loupeBg);
-    loupePill.setElevation(dp(8));
-    loupePill.setVisibility(GONE);
-
-    View dot = new View(activity);
-    GradientDrawable dotBg = new GradientDrawable();
-    dotBg.setShape(GradientDrawable.OVAL);
-    dotBg.setColor(AppStyle.GOLD);
-    dot.setBackground(dotBg);
-    LinearLayout.LayoutParams dotParams = new LinearLayout.LayoutParams(dp(6), dp(6));
-    dotParams.rightMargin = dp(8);
-    loupePill.addView(dot, dotParams);
-
-    TextView loupeLabel = text("3× 放大镜 · 拖动查看", AppStyle.TYPE_BODY, AppStyle.INK);
-    AppStyle.setTypeface(loupeLabel, AppStyle.FONT_MEDIUM);
-    loupeLabel.setSingleLine(true);
-    loupeLabel.setEllipsize(TextUtils.TruncateAt.END);
-    loupePill.addView(loupeLabel, new LayoutParams(-2, -2));
-    row.addView(loupePill, new LayoutParams(0, dp(56), 1));
-
-    LinearLayout donePill = new LinearLayout(activity);
-    donePill.setOrientation(HORIZONTAL);
-    donePill.setGravity(Gravity.CENTER);
-    donePill.setClickable(true);
-    donePill.setFocusable(true);
-    donePill.setContentDescription("完成操作");
-    donePill.setBackground(
-        new RippleDrawable(
-            ColorStateList.valueOf(AppStyle.RIPPLE),
-            AppStyle.shape(activity, AppStyle.PRIMARY, 14f, false),
-            AppStyle.shape(activity, Color.WHITE, 14f, false)));
-    donePill.setElevation(dp(8));
-    donePill.setClipToOutline(true);
-
-    ImageView doneIcon = new ImageView(activity);
-    doneIcon.setImageResource(R.drawable.ic_material_check);
-    doneIcon.setImageTintList(ColorStateList.valueOf(AppStyle.ON_PRIMARY));
-    doneIcon.setScaleType(ImageView.ScaleType.FIT_CENTER);
-    doneIcon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-    donePill.addView(doneIcon, new LayoutParams(dp(18), dp(18)));
-
-    TextView doneLabel = text("完成", AppStyle.TYPE_TITLE, AppStyle.ON_PRIMARY);
-    AppStyle.setTypeface(doneLabel, AppStyle.FONT_BOLD);
-    doneLabel.setSingleLine(true);
-    doneLabel.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-    LayoutParams doneLabelParams = new LayoutParams(-2, -2);
-    doneLabelParams.leftMargin = dp(5);
-    donePill.addView(doneLabel, doneLabelParams);
-
-    donePill.setOnClickListener(v -> finishContextMode());
-    LayoutParams doneParams = new LayoutParams(dp(96), dp(56));
-    doneParams.leftMargin = dp(10);
-    row.addView(donePill, doneParams);
-
+    row.addView(selectionPill, new LayoutParams(-2, dp(56)));
+    loupePill = null;
     return row;
   }
 
   private void finishContextMode() {
+    removeCallbacks(clearActiveContextTool);
+    activeContextTool = -1;
     if (magnifier) {
       magnifier = false;
       if (canvas != null) canvas.hideLens();
@@ -968,23 +919,28 @@ final class LightTablePage extends LinearLayout {
   private void toggleMagnifier() {
     if (table.isEmpty()) return;
     magnifier = !magnifier;
-    if (magnifier) canvas.showLensAtSelected();
-    else canvas.hideLens();
+    if (magnifier) {
+      canvas.showLensAtSelected();
+      removeCallbacks(clearActiveContextTool);
+      activeContextTool = -1;
+      selected = null;
+    } else {
+      canvas.hideLens();
+    }
     updateTools();
+    if (canvas != null) canvas.invalidate();
   }
 
   private void updateTools() {
     boolean hasPhotos = !table.isEmpty();
+    boolean hasLibrary = !sources.isEmpty();
     boolean hasSelected = selected != null;
     if (!hasPhotos && magnifier) {
       magnifier = false;
       if (canvas != null) canvas.hideLens();
     }
-    if (exportButton != null) {
-      exportButton.setEnabled(hasPhotos);
-      exportButton.setAlpha(hasPhotos ? 1f : .42f);
-    }
     if (headerLoupeButton != null) {
+      headerLoupeButton.setVisibility(hasPhotos ? VISIBLE : GONE);
       headerLoupeButton.setEnabled(hasPhotos);
       int tint = !hasPhotos ? AppStyle.DISABLED : (magnifier ? AppStyle.GOLD : AppStyle.INK);
       headerLoupeButton.setImageTintList(ColorStateList.valueOf(tint));
@@ -1000,38 +956,47 @@ final class LightTablePage extends LinearLayout {
               AppStyle.shape(activity, Color.WHITE, 9f, false)));
     }
     if (headerArrangeButton != null) {
+      headerArrangeButton.setVisibility(hasPhotos ? VISIBLE : GONE);
       headerArrangeButton.setEnabled(hasPhotos);
       headerArrangeButton.setImageTintList(
           ColorStateList.valueOf(hasPhotos ? AppStyle.INK : AppStyle.DISABLED));
+    }
+    if (headerAddButton != null) {
+      headerAddButton.setVisibility(hasLibrary ? VISIBLE : GONE);
+    }
+    if (exportButton != null) {
+      exportButton.setVisibility(hasPhotos ? VISIBLE : GONE);
+      exportButton.setEnabled(hasPhotos);
+      exportButton.setAlpha(hasPhotos ? 1f : .42f);
     }
 
     for (int i = 0; i < contextSlots.length; i++) {
       ToolSlot slot = contextSlots[i];
       if (slot == null) continue;
       boolean enabled = (i == 0) ? hasPhotos : hasSelected;
-      boolean activeLoupe = (i == 0) && magnifier && hasPhotos;
+      boolean activeSlot = enabled && activeContextTool == i;
       int color =
           !enabled ? AppStyle.DISABLED
-              : activeLoupe ? AppStyle.GOLD
+              : activeSlot ? AppStyle.GOLD
               : (i == 2 ? AppStyle.DANGER : AppStyle.MUTED);
       slot.container.setEnabled(enabled);
       slot.container.setBackground(
           new RippleDrawable(
               ColorStateList.valueOf(AppStyle.RIPPLE),
-              activeLoupe ? AppStyle.shape(activity, AppStyle.ACCENT_SOFT, 10f, false) : null,
+              activeSlot ? AppStyle.shape(activity, AppStyle.ACCENT_SOFT, 10f, false) : null,
               AppStyle.shape(activity, Color.WHITE, 10f, false)));
       slot.icon.setImageTintList(ColorStateList.valueOf(color));
       slot.label.setTextColor(color);
       AppStyle.setTypeface(
-          slot.label, activeLoupe ? AppStyle.FONT_SEMIBOLD : AppStyle.FONT_MEDIUM);
+          slot.label, activeSlot ? AppStyle.FONT_SEMIBOLD : AppStyle.FONT_MEDIUM);
     }
 
-    boolean showContext = magnifier || hasSelected;
+    boolean showContext = hasSelected;
     if (contextBar != null) {
       contextBar.setVisibility(showContext ? VISIBLE : GONE);
       if (selectionPill != null)
-        selectionPill.setVisibility(showContext && hasSelected ? VISIBLE : GONE);
-      if (loupePill != null) loupePill.setVisibility(magnifier && !hasSelected ? VISIBLE : GONE);
+        selectionPill.setVisibility(showContext ? VISIBLE : GONE);
+      if (loupePill != null) loupePill.setVisibility(GONE);
     }
     if (contextBarVisible != showContext) {
       contextBarVisible = showContext;
@@ -1047,6 +1012,12 @@ final class LightTablePage extends LinearLayout {
   }
 
   private void select(TablePhoto photo) {
+    removeCallbacks(clearActiveContextTool);
+    activeContextTool = -1;
+    if (photo != null && magnifier) {
+      magnifier = false;
+      if (canvas != null) canvas.hideLens();
+    }
     selected = photo;
     if (photo != null) {
       table.remove(photo);
@@ -1070,10 +1041,18 @@ final class LightTablePage extends LinearLayout {
       AppNotice.show(activity, "先选一张照片");
       return;
     }
+    if (magnifier) {
+      magnifier = false;
+      if (canvas != null) canvas.hideLens();
+    }
     canvas.finishSnapBackImmediately();
     selected.rotation = (selected.rotation + 90f) % 360f;
     canvas.clampPhotoInPlace(selected);
     saveState();
+    removeCallbacks(clearActiveContextTool);
+    activeContextTool = 1;
+    updateTools();
+    postDelayed(clearActiveContextTool, 260L);
     canvas.invalidate();
   }
 
@@ -1081,6 +1060,12 @@ final class LightTablePage extends LinearLayout {
     if (selected == null) {
       AppNotice.show(activity, "先选一张照片");
       return;
+    }
+    removeCallbacks(clearActiveContextTool);
+    activeContextTool = -1;
+    if (magnifier) {
+      magnifier = false;
+      if (canvas != null) canvas.hideLens();
     }
     canvas.finishSnapBackImmediately();
     TablePhoto removed = selected;
@@ -2751,6 +2736,7 @@ final class LightTablePage extends LinearLayout {
 
   void release() {
     released = true;
+    removeCallbacks(clearActiveContextTool);
     main.removeCallbacksAndMessages(null);
     cancelLampAnimator();
     if (lampSound != null) {
@@ -3225,8 +3211,9 @@ final class LightTablePage extends LinearLayout {
       if (table.isEmpty()) {
         if (!forLoupe) {
           hintPaint.setAlpha(lightLevel < .15f ? 110 : 255);
+          String emptyHint = sources.isEmpty() ? "还没有导入照片" : "添加照片开始布置";
           c.drawText(
-              "添加照片开始布置",
+              emptyHint,
               litRect.centerX(),
               litRect.centerY() + dp(4) * scaleFactor,
               hintPaint);
@@ -3482,12 +3469,14 @@ final class LightTablePage extends LinearLayout {
         showLens = true;
         return;
       }
-      if (selected != null) {
+      TablePhoto focus =
+          selected != null ? selected : (!table.isEmpty() ? table.get(table.size() - 1) : null);
+      if (focus != null) {
         float pad = dp(8);
         float cw = Math.max(1f, diffuserRect.width() - pad * 2f);
         float ch = Math.max(1f, diffuserRect.height() - pad * 2f);
-        lensX = clamp(diffuserRect.left + pad + selected.x * cw, diffuserRect.left, diffuserRect.right);
-        lensY = clamp(diffuserRect.top + pad + selected.y * ch, diffuserRect.top, diffuserRect.bottom);
+        lensX = clamp(diffuserRect.left + pad + focus.x * cw, diffuserRect.left, diffuserRect.right);
+        lensY = clamp(diffuserRect.top + pad + focus.y * ch, diffuserRect.top, diffuserRect.bottom);
       } else {
         lensX = diffuserRect.centerX();
         lensY = diffuserRect.centerY();

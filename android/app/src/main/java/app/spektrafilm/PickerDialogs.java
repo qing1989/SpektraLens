@@ -123,6 +123,11 @@ final class PickerDialogs {
     input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
     input.setSingleLine(true);
     AppStyle.field(input);
+    if (date) {
+      input.setTypeface(AppStyle.quartzDateTypeface(activity));
+      input.setTextSize(20f);
+      input.setLetterSpacing(0.06f);
+    }
     input.setImeOptions(EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
     input.setMinHeight(picker.dp(48));
     input.setText(value);
@@ -282,7 +287,7 @@ final class PickerDialogs {
     window.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
     window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
         | (textInput
-            ? WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE
+            ? WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE
             : WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN));
     if (!textInput) window.addFlags(WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM);
     Haptics.install(window);
@@ -297,8 +302,21 @@ final class PickerDialogs {
     dialog.show();
     dialog.getWindow().setLayout(MATCH, MATCH);
     animateEnter();
-    if (initialFocus != null) initialFocus.requestFocus();
-    else modal.requestFocus();
+    if (initialFocus != null) {
+      initialFocus.requestFocus();
+      initialFocus.post(
+          () -> {
+            android.view.inputmethod.InputMethodManager imm =
+                (android.view.inputmethod.InputMethodManager)
+                    activity.getSystemService(android.content.Context.INPUT_METHOD_SERVICE);
+            if (imm != null) {
+              imm.showSoftInput(
+                  initialFocus, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT);
+            }
+          });
+    } else {
+      modal.requestFocus();
+    }
   }
 
   private void animateEnter() {
@@ -571,22 +589,39 @@ final class PickerDialogs {
       addView(scrim);
       addView(card);
       setOnApplyWindowInsetsListener((v, insets) -> {
-        if (android.os.Build.VERSION.SDK_INT >= 30) {
-          android.graphics.Insets sys = insets.getInsets(
-              android.view.WindowInsets.Type.systemBars()
-                  | android.view.WindowInsets.Type.ime()
-                  | android.view.WindowInsets.Type.displayCutout());
-          safeInsets.set(sys.left, sys.top, sys.right, sys.bottom);
-        } else {
-          safeInsets.set(
-              insets.getSystemWindowInsetLeft(),
-              insets.getSystemWindowInsetTop(),
-              insets.getSystemWindowInsetRight(),
-              insets.getSystemWindowInsetBottom());
-        }
-        requestLayout();
+        updateSafeInsets(insets);
         return insets;
       });
+      if (android.os.Build.VERSION.SDK_INT >= 30) {
+        setWindowInsetsAnimationCallback(
+            new android.view.WindowInsetsAnimation.Callback(
+                android.view.WindowInsetsAnimation.Callback.DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
+              @Override
+              public android.view.WindowInsets onProgress(
+                  android.view.WindowInsets insets,
+                  java.util.List<android.view.WindowInsetsAnimation> runningAnimations) {
+                updateSafeInsets(insets);
+                return insets;
+              }
+            });
+      }
+    }
+
+    private void updateSafeInsets(android.view.WindowInsets insets) {
+      if (android.os.Build.VERSION.SDK_INT >= 30) {
+        android.graphics.Insets sys = insets.getInsets(
+            android.view.WindowInsets.Type.systemBars()
+                | android.view.WindowInsets.Type.ime()
+                | android.view.WindowInsets.Type.displayCutout());
+        safeInsets.set(sys.left, sys.top, sys.right, sys.bottom);
+      } else {
+        safeInsets.set(
+            insets.getSystemWindowInsetLeft(),
+            insets.getSystemWindowInsetTop(),
+            insets.getSystemWindowInsetRight(),
+            insets.getSystemWindowInsetBottom());
+      }
+      requestLayout();
     }
 
     @Override protected void onAttachedToWindow() {

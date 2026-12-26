@@ -133,21 +133,40 @@ final class FloatingSheetHost extends FrameLayout {
 
     setOnApplyWindowInsetsListener(
         (v, insets) -> {
-          if (Build.VERSION.SDK_INT >= 30) {
-            android.graphics.Insets sys =
-                insets.getInsets(
-                    WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-            safeInsets.set(sys.left, sys.top, sys.right, sys.bottom);
-          } else {
-            safeInsets.set(
-                insets.getSystemWindowInsetLeft(),
-                insets.getSystemWindowInsetTop(),
-                insets.getSystemWindowInsetRight(),
-                insets.getSystemWindowInsetBottom());
-          }
-          applyMargins();
+          updateSafeInsets(insets);
           return insets;
         });
+    if (Build.VERSION.SDK_INT >= 30) {
+      setWindowInsetsAnimationCallback(
+          new android.view.WindowInsetsAnimation.Callback(
+              android.view.WindowInsetsAnimation.Callback.DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
+            @Override
+            public WindowInsets onProgress(
+                WindowInsets insets,
+                java.util.List<android.view.WindowInsetsAnimation> runningAnimations) {
+              updateSafeInsets(insets);
+              return insets;
+            }
+          });
+    }
+  }
+
+  private void updateSafeInsets(WindowInsets insets) {
+    if (Build.VERSION.SDK_INT >= 30) {
+      android.graphics.Insets sys =
+          insets.getInsets(
+              WindowInsets.Type.systemBars()
+                  | WindowInsets.Type.displayCutout()
+                  | WindowInsets.Type.ime());
+      safeInsets.set(sys.left, sys.top, sys.right, sys.bottom);
+    } else {
+      safeInsets.set(
+          insets.getSystemWindowInsetLeft(),
+          insets.getSystemWindowInsetTop(),
+          insets.getSystemWindowInsetRight(),
+          insets.getSystemWindowInsetBottom());
+    }
+    applyMargins();
   }
 
   static FloatingSheetHost wrap(

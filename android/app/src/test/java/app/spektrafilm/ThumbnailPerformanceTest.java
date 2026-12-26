@@ -163,12 +163,20 @@ public final class ThumbnailPerformanceTest {
       check(cache.get(a) != null && cache.get(b) == null && cache.get(c) != null,
           "LRU keeps recently viewed entries within the byte budget");
       ThumbnailDiskCache reopened = new ThumbnailDiskCache(directory, 12);
+      check(!reopened.isIndexed(), "fresh cache is not indexed until sweepPending");
       check(reopened.get(a) != null, "new cache instance reuses completed files");
       Files.write(new File(directory, "interrupted.pending").toPath(), new byte[] {0});
       reopened.sweepPending();
       check(!new File(directory, "interrupted.pending").exists(), "interrupted writes are swept");
+      check(reopened.isIndexed(), "sweepPending builds in-memory key index");
+      check(reopened.containsKey(a) && reopened.containsKey(c) && !reopened.containsKey(b),
+          "in-memory index reflects surviving keys accurately");
       reopened.removePhoto(photo);
+      check(!reopened.containsKey(a) && reopened.containsKey(c),
+          "removePhoto evicts matching keys from in-memory index");
       check(reopened.get(a) == null && reopened.get(c) != null, "delete only removes requested photo");
+      reopened.clear();
+      check(!reopened.containsKey(c), "clear empties in-memory index");
       check(Files.readAllBytes(original.toPath())[0] == 42, "cache operations never modify original");
       boolean invalid = false;
       try { cache.get("../../original.jpg"); }

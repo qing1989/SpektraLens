@@ -25,6 +25,8 @@ final class SpectralRenderer implements AutoCloseable {
   }
 
   private volatile OpenState lastOpenState;
+  private volatile OpenState lastThumbOpenState;
+  private volatile boolean mainNeedsReplay, thumbNeedsReplay;
   private long testGpuStorageLimit;
 
   SpectralRenderer(Context c) {
@@ -114,9 +116,38 @@ final class SpectralRenderer implements AutoCloseable {
     return capabilities;
   }
 
+  private void replayState(RendererConnection conn, OpenState state, Throwable cause) {
+    if (state == null || state.args == null) {
+      throw new IllegalStateException("照片需要重新打开", cause);
+    }
+    Bitmap bitmap = state.args.getParcelable("bitmap");
+    if (bitmap != null && bitmap.isRecycled()) {
+      throw new IllegalStateException("照片预览已切换，请重试", cause);
+    }
+    conn.request(state.code, state.args, 120000);
+  }
+
   private Bundle request(int op, Bundle args, long deadline) {
     RendererConnection active = connection;
     if (active == null) throw new IllegalStateException("显影引擎尚未初始化");
+    boolean isMainOp =
+        op == RendererService.RENDER
+            || op == RendererService.EXPORT
+            || op == RendererService.EXPORT_FD;
+    boolean isThumbOp = op == RendererService.RENDER_THUMB_BATCH;
+    if ((isMainOp && mainNeedsReplay) || (isThumbOp && thumbNeedsReplay)) {
+      synchronized (fallbackLock) {
+        active = connection;
+        if (active == null) throw new IllegalStateException("显影引擎尚未初始化");
+        if (isMainOp && mainNeedsReplay) {
+          replayState(active, lastOpenState, null);
+          mainNeedsReplay = false;
+        } else if (isThumbOp && thumbNeedsReplay) {
+          replayState(active, lastThumbOpenState, null);
+          thumbNeedsReplay = false;
+        }
+      }
+    }
     try {
       return active.request(op, args, deadline);
     } catch (IllegalStateException ex) {
@@ -137,6 +168,10 @@ final class SpectralRenderer implements AutoCloseable {
               || op == RendererService.OPEN
               || op == RendererService.OPEN_RAW
               || op == RendererService.OPEN_FILE
+              || op == RendererService.OPEN_THUMB
+              || op == RendererService.OPEN_THUMB_RAW
+              || op == RendererService.OPEN_THUMB_FILE
+              || op == RendererService.RENDER_THUMB_BATCH
               || op == RendererService.RAW_PREVIEW
               || op == RendererService.EDIT_BITMAP
               || op == RendererService.INSPECT_RAW;
@@ -148,25 +183,24 @@ final class SpectralRenderer implements AutoCloseable {
           fallbackReason = String.valueOf(ex.getMessage());
           active.close();
           capabilities = createSession(resourceRoot, "cpu", 90000, 0);
+          mainNeedsReplay = lastOpenState != null;
+          thumbNeedsReplay = lastThumbOpenState != null;
         } else if (connection == active && backend.equals("cpu") && !active.isAlive()) {
           fallbackReason = String.valueOf(ex.getMessage());
           active.close();
           capabilities = createSession(resourceRoot, "cpu", 90000, 0);
+          mainNeedsReplay = lastOpenState != null;
+          thumbNeedsReplay = lastThumbOpenState != null;
         } else if (connection == active || !backend.equals("cpu") || connection == null) {
           throw ex;
         }
         retryConnection = connection;
-        if (op == RendererService.RENDER
-            || op == RendererService.EXPORT
-            || op == RendererService.EXPORT_FD) {
-          OpenState state = lastOpenState;
-          if (state == null || state.args == null) {
-            throw new IllegalStateException("照片需要重新打开", ex);
-          }
-          Bitmap bitmap = state.args.getParcelable("bitmap");
-          if (bitmap != null && bitmap.isRecycled())
-            throw new IllegalStateException("照片预览已切换，请重试", ex);
-          retryConnection.request(state.code, state.args, 120000);
+        if (isMainOp) {
+          replayState(retryConnection, lastOpenState, ex);
+          mainNeedsReplay = false;
+        } else if (isThumbOp) {
+          replayState(retryConnection, lastThumbOpenState, ex);
+          thumbNeedsReplay = false;
         }
       }
       return retryConnection.request(op, args, deadline);
@@ -198,6 +232,13 @@ final class SpectralRenderer implements AutoCloseable {
     // Recovery must replay the last successful open, never a rejected photo or recipe.
     request(code, args, deadline);
     lastOpenState = new OpenState(code, args);
+    mainNeedsReplay = false;
+  }
+
+  private void openThumbSession(int code, Bundle args, long deadline) {
+    request(code, args, deadline);
+    lastThumbOpenState = new OpenState(code, args);
+    thumbNeedsReplay = false;
   }
 
   void open(Bitmap bitmap, String params) {
@@ -229,6 +270,42 @@ final class SpectralRenderer implements AutoCloseable {
     a.putString("params", params);
     a.putInt("edge", edge);
     openSession(RendererService.OPEN_RAW, a, 120000);
+  }
+
+  void openThumb(Bitmap bitmap, String params) {
+    Bundle a = new Bundle();
+    a.putParcelable("bitmap", bitmap);
+    a.putString("params", params);
+    openThumbSession(RendererService.OPEN_THUMB, a, 60000);
+  }
+
+  void openThumbFile(String path, String params, int targetLongEdge) {
+    Bundle a = new Bundle();
+    a.putString("path", path);
+    a.putString("params", params);
+    if (targetLongEdge > 0) a.putInt("edge", targetLongEdge);
+    openThumbSession(RendererService.OPEN_THUMB_FILE, a, 120000);
+  }
+
+  void openThumbRaw(String path, String params, int edge) {
+    Bundle a = new Bundle();
+    a.putString("path", path);
+    a.putString("params", params);
+    a.putInt("edge", edge);
+    openThumbSession(RendererService.OPEN_THUMB_RAW, a, 120000);
+  }
+
+  java.util.ArrayList<Bitmap> renderThumbBatch(
+      String[] params, String[] edits, int postLongEdge, boolean warmUpFirst) {
+    Bundle a = new Bundle();
+    a.putStringArray("params_array", params);
+    a.putStringArray("edits_array", edits);
+    if (postLongEdge > 0) a.putInt("post_edge", postLongEdge);
+    if (warmUpFirst) a.putBoolean("warm_up", true);
+    long deadline = Math.max(60000L, 30000L * (params == null ? 1 : Math.max(1, params.length)));
+    Bundle res = request(RendererService.RENDER_THUMB_BATCH, a, deadline);
+    java.util.ArrayList<Bitmap> bitmaps = res.getParcelableArrayList("bitmaps");
+    return bitmaps == null ? new java.util.ArrayList<>() : bitmaps;
   }
 
   Bitmap rawPreview(String path, int edge) {
@@ -300,6 +377,8 @@ final class SpectralRenderer implements AutoCloseable {
   }
 
   String exportImage(String params, String edits, String path, String format) {
+    lastThumbOpenState = null;
+    thumbNeedsReplay = false;
     Bundle a = new Bundle();
     a.putString("params", params);
     a.putString("edits", edits);
@@ -309,6 +388,8 @@ final class SpectralRenderer implements AutoCloseable {
   }
 
   String exportImageFd(String params, String edits, ParcelFileDescriptor pfd, String format) {
+    lastThumbOpenState = null;
+    thumbNeedsReplay = false;
     Bundle a = new Bundle();
     a.putString("params", params);
     a.putString("edits", edits);
@@ -331,12 +412,18 @@ final class SpectralRenderer implements AutoCloseable {
       android.util.Log.w("SpektraLensRenderer", "closeImage deferred", ex);
     } finally {
       lastOpenState = null;
+      lastThumbOpenState = null;
+      mainNeedsReplay = false;
+      thumbNeedsReplay = false;
     }
   }
 
   public synchronized void close() {
     closed = true;
     lastOpenState = null;
+    lastThumbOpenState = null;
+    mainNeedsReplay = false;
+    thumbNeedsReplay = false;
     if (connection != null) connection.close();
   }
 }

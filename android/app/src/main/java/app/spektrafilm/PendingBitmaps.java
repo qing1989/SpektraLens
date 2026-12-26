@@ -5,6 +5,7 @@ package app.spektrafilm;
 import android.graphics.Bitmap;
 import android.os.Handler;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 
 /** Owns images crossing a Handler boundary until the receiver takes ownership or the owner closes. */
@@ -27,6 +28,36 @@ final class PendingBitmaps implements AutoCloseable {
     })) {
       pending.remove(image);
       Bitmaps.release(image);
+    }
+  }
+
+  synchronized void postBatch(Handler handler, List<Bitmap> images, Runnable receive) {
+    if (closed) {
+      if (images != null) for (Bitmap image : images) Bitmaps.release(image);
+      return;
+    }
+    if (images != null) {
+      for (Bitmap image : images) {
+        if (image != null) pending.add(image);
+      }
+    }
+    if (!handler.post(() -> {
+      synchronized (PendingBitmaps.this) {
+        if (closed) return;
+        if (images != null) {
+          for (Bitmap image : images) {
+            if (image != null) pending.remove(image);
+          }
+        }
+      }
+      receive.run();
+    })) {
+      if (images != null) {
+        for (Bitmap image : images) {
+          pending.remove(image);
+          Bitmaps.release(image);
+        }
+      }
     }
   }
 
