@@ -67,8 +67,8 @@ public final class ImportProgressInstrumentedTest
         () -> {
           try {
             running(true);
-            call("startHomeImportProgress", new Class<?>[] {int.class}, 20);
-            call("setHomeImportProgress", new Class<?>[] {int.class, int.class, float.class}, 5, 20, .5f);
+            call("startHomeImportProgress", new Class<?>[] {int.class}, 99);
+            call("setHomeImportProgress", new Class<?>[] {int.class, int.class, float.class}, 5, 99, .5f);
           } catch (Exception error) {
             throw new RuntimeException(error);
           }
@@ -83,8 +83,8 @@ public final class ImportProgressInstrumentedTest
             assertEquals(View.VISIBLE, button.getVisibility());
             assertEquals(Gravity.CENTER, button.getGravity());
             assertEquals(button.getPaddingLeft(), button.getPaddingRight());
-            assertEquals("正在导入 6 / 20", button.getContentDescription().toString());
-            assertTrue(button.getText().toString().endsWith("6 / 20"));
+            assertEquals("正在导入 6 / 99", button.getContentDescription().toString());
+            assertTrue(button.getText().toString().endsWith("6 / 99"));
             assertFalse(button.isEnabled());
             assertSame(field("homeImportProgress"), button.getBackground());
             Bitmap rendered = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
@@ -119,10 +119,10 @@ public final class ImportProgressInstrumentedTest
         () -> {
           try {
             running(true);
-            call("startHomeImportProgress", new Class<?>[] {int.class}, 20);
+            call("startHomeImportProgress", new Class<?>[] {int.class}, 99);
             running(false);
-            call("completeHomeImportProgress", new Class<?>[] {int.class, int.class}, 20, 0);
-            assertEquals("已导入 20 张", button.getText().toString());
+            call("completeHomeImportProgress", new Class<?>[] {int.class, int.class}, 99, 0);
+            assertEquals("已导入 99 张", button.getText().toString());
             Bitmap bitmap = Bitmap.createBitmap(button.getWidth(), button.getHeight(), Bitmap.Config.ARGB_8888);
             try {
               button.draw(new Canvas(bitmap));

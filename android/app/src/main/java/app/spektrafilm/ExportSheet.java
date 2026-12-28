@@ -11,8 +11,15 @@ import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Rect;
 import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.Drawable;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.SpannableStringBuilder;
+import android.text.Spanned;
+import android.text.TextUtils;
+import android.text.style.DynamicDrawableSpan;
+import android.text.style.ImageSpan;
+import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.Window;
@@ -68,7 +75,7 @@ final class ExportSheet extends Dialog {
   private FloatingSheetHost sheetHost;
   private SlidingTabBar formatBar, qualityBar, hdrFormatBar;
   private TextView dimensionsText;
-  private TextView lossless, description, size, sizeNote, share, cancelButton, progressLabel;
+  private TextView lossless, description, size, sizeNote, share, saveButton, cancelButton, progressLabel;
   private TextView progressMeta, hdrNote;
   private Switch hdrSwitch;
   private View progressBar, progressDot;
@@ -133,10 +140,44 @@ final class ExportSheet extends Dialog {
     parent.addView(new View(getContext()), new LinearLayout.LayoutParams(1, dp(height)));
   }
 
+  private void styleCloseButton(boolean active) {
+    if (active) {
+      cancelButton.setText("");
+      cancelButton.setContentDescription("取消");
+      cancelButton.setOnClickListener(view -> dismiss());
+      cancelButton.setClickable(true);
+      cancelButton.setFocusable(true);
+      AppStyle.stylePlayIconButton(
+          cancelButton,
+          R.drawable.ic_ui_close,
+          UiPolishPolicy.ICON_CLOSE_DP,
+          UiPolishPolicy.PLAY_EXPORT_CLOSE_DP * .5f,
+          AppStyle.CONTROL,
+          AppStyle.INK,
+          true,
+          4);
+      LinearLayout.LayoutParams lp =
+          new LinearLayout.LayoutParams(
+              dp(UiPolishPolicy.PLAY_TOP_TOUCH_DP), dp(UiPolishPolicy.PLAY_TOP_TOUCH_DP));
+      cancelButton.setLayoutParams(lp);
+    } else {
+      cancelButton.setBackground(null);
+      cancelButton.setPadding(dp(8), 0, dp(4), 0);
+      cancelButton.setText("请稍候");
+      cancelButton.setTextSize(AppStyle.TYPE_LABEL);
+      cancelButton.setTextColor(AppStyle.MUTED);
+      cancelButton.setOnClickListener(null);
+      cancelButton.setClickable(false);
+      cancelButton.setFocusable(false);
+      cancelButton.setLayoutParams(new LinearLayout.LayoutParams(-2, -2));
+    }
+  }
+
   private void build(String dimensions) {
     root = column();
-    root.setPadding(dp(18), dp(20), dp(18), dp(18));
-    root.setBackground(AppStyle.shape(getContext(), AppStyle.SURFACE, AppStyle.R_LARGE, true));
+    root.setPadding(dp(18), dp(24), dp(18), dp(18));
+    root.setBackground(
+        AppStyle.shape(getContext(), AppStyle.SURFACE, UiPolishPolicy.PLAY_SHEET_R_DP, true));
     root.setClipToOutline(true);
 
     header = new LinearLayout(getContext());
@@ -144,11 +185,11 @@ final class ExportSheet extends Dialog {
     TextView title = text("导出照片", AppStyle.TYPE_HEADING, AppStyle.INK);
     AppStyle.setTypeface(title, AppStyle.FONT_BOLD);
     header.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
-    cancelButton =
-        action("取消", "export.cancel", AppStyle.MUTED, Color.TRANSPARENT, this::dismiss);
-    cancelButton.setTextSize(AppStyle.TYPE_BODY);
-    AppStyle.setTypeface(cancelButton, AppStyle.FONT_SEMIBOLD);
-    header.addView(cancelButton, new LinearLayout.LayoutParams(-2, -2));
+    cancelButton = text("", AppStyle.TYPE_BODY, AppStyle.INK);
+    cancelButton.setTag("export.cancel");
+    cancelButton.setGravity(Gravity.CENTER);
+    header.addView(cancelButton);
+    styleCloseButton(true);
     root.addView(header);
     dimensionsText = text("原尺寸 · " + dimensions, AppStyle.TYPE_MICRO, AppStyle.MUTED);
     AppStyle.setNumericTypeface(dimensionsText);
@@ -257,9 +298,6 @@ final class ExportSheet extends Dialog {
     gap(qualityPanel, 10);
     description = text("", AppStyle.TYPE_BODY, AppStyle.MUTED);
     qualityPanel.addView(description);
-    gap(qualityPanel, 8);
-    qualityPanel.addView(
-        text("仅调整编码画质，像素尺寸保持不变", AppStyle.TYPE_LABEL, AppStyle.MUTED));
 
     hdrRow = new LinearLayout(getContext());
     hdrRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -329,40 +367,100 @@ final class ExportSheet extends Dialog {
     lossless.setLineSpacing(dp(6), 1);
     content.addView(lossless);
     gap(content, 16);
-    LinearLayout estBox = column();
-    estBox.setPadding(dp(14), dp(12), dp(14), dp(12));
-    estBox.setBackground(AppStyle.shape(getContext(), AppStyle.CONTROL, AppStyle.R_MEDIUM, true));
-    estBox.addView(text("预计大小", AppStyle.TYPE_MICRO, AppStyle.MUTED));
-    gap(estBox, 4);
-    size = text("", 20, AppStyle.VALUE);
-    AppStyle.setNumericTypeface(size);
-    AppStyle.setTypeface(size, AppStyle.FONT_BOLD);
-    size.setTag("export.estimate");
-    estBox.addView(size);
-    gap(estBox, 4);
+    boolean stackEstimate =
+        getContext().getResources().getConfiguration().fontScale >= 1.25f
+            || FoldableUi.windowWidthDp(activity) < 320;
+    LinearLayout estBox = new LinearLayout(getContext());
+    estBox.setOrientation(stackEstimate ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
+    if (!stackEstimate) estBox.setGravity(Gravity.CENTER_VERTICAL);
+    estBox.setPadding(0, dp(6), 0, dp(6));
+    LinearLayout leftCol = column();
+    TextView estLabel = text("预计大小", AppStyle.TYPE_MICRO, AppStyle.MUTED);
+    AppStyle.setTypeface(estLabel, AppStyle.FONT_SEMIBOLD);
+    leftCol.addView(estLabel);
     sizeNote = text("", AppStyle.TYPE_MICRO, AppStyle.MUTED);
     AppStyle.setNumericTypeface(sizeNote);
-    sizeNote.setLineSpacing(dp(3), 1);
-    estBox.addView(sizeNote);
+    sizeNote.setLineSpacing(dp(2), 1);
+    LinearLayout.LayoutParams noteLp = new LinearLayout.LayoutParams(-1, -2);
+    noteLp.topMargin = dp(3);
+    leftCol.addView(sizeNote, noteLp);
+    if (stackEstimate) {
+      estBox.addView(leftCol, new LinearLayout.LayoutParams(-1, -2));
+    } else {
+      LinearLayout.LayoutParams leftLp = new LinearLayout.LayoutParams(0, -2, 1f);
+      leftLp.rightMargin = dp(10);
+      estBox.addView(leftCol, leftLp);
+    }
+    size = text("", AppStyle.TYPE_BODY, AppStyle.INK);
+    AppStyle.setNumericTypeface(size, AppStyle.FONT_SEMIBOLD);
+    size.setSingleLine(true);
+    size.setTag("export.estimate");
+    if (stackEstimate) {
+      LinearLayout.LayoutParams sizeLp = new LinearLayout.LayoutParams(-2, -2);
+      sizeLp.topMargin = dp(6);
+      estBox.addView(size, sizeLp);
+    } else {
+      size.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+      estBox.addView(size, new LinearLayout.LayoutParams(-2, -2));
+    }
     content.addView(estBox, new LinearLayout.LayoutParams(-1, -2));
     gap(content, 10);
 
     idleFooter = column();
     idleFooter.setPadding(0, dp(12), 0, 0);
     idleFooter.setTag("export.actions");
-    TextView save =
+    int footerH = dp(UiPolishPolicy.PLAY_EXPORT_FOOTER_H_DP);
+    LinearLayout actionRow = new LinearLayout(getContext());
+    actionRow.setOrientation(LinearLayout.HORIZONTAL);
+    actionRow.setGravity(Gravity.CENTER_VERTICAL);
+    share = text("", AppStyle.TYPE_BODY, AppStyle.INK);
+    share.setTag("export.share");
+    share.setContentDescription("分享 JPEG");
+    share.setOnClickListener(view -> submit(true));
+    AppStyle.stylePlayIconButton(
+        share,
+        R.drawable.ic_ui_share,
+        UiPolishPolicy.ICON_TOP_CIRCLE_DP,
+        UiPolishPolicy.PLAY_CARD_R_DP,
+        AppStyle.CONTROL,
+        AppStyle.INK,
+        true,
+        0);
+    LinearLayout.LayoutParams shareLp = new LinearLayout.LayoutParams(footerH, footerH);
+    shareLp.rightMargin = dp(8);
+    actionRow.addView(share, shareLp);
+    saveButton =
         action(
             "保存到相册",
             "export.save",
             AppStyle.ON_PRIMARY,
             AppStyle.PRIMARY,
             () -> submit(false));
-    AppStyle.setTypeface(save, AppStyle.FONT_BOLD);
-    save.setMinHeight(dp(AppStyle.TOUCH_PRIMARY));
-    idleFooter.addView(save, new LinearLayout.LayoutParams(-1, -2));
-    share =
-        action("分享 JPEG", "export.share", AppStyle.MUTED, Color.TRANSPARENT, () -> submit(true));
-    idleFooter.addView(share, new LinearLayout.LayoutParams(-1, -2));
+    saveButton.setSingleLine(false);
+    saveButton.setMaxLines(1);
+    saveButton.setEllipsize(TextUtils.TruncateAt.END);
+    saveButton.setPadding(dp(12), 0, dp(12), 0);
+    AppStyle.action(saveButton, AppStyle.ON_PRIMARY, AppStyle.PRIMARY, UiPolishPolicy.PLAY_CARD_R_DP);
+    AppStyle.setTypeface(saveButton, AppStyle.FONT_BOLD);
+    saveButton.setAutoSizeTextTypeUniformWithConfiguration(
+        UiPolishPolicy.PLAY_EXPORT_CTA_MIN_SP,
+        UiPolishPolicy.PLAY_EXPORT_CTA_MAX_SP,
+        1,
+        TypedValue.COMPLEX_UNIT_SP);
+    Drawable dlIcon =
+        AppStyle.inlineVectorIcon(getContext(), R.drawable.ic_ui_download, 17, AppStyle.ON_PRIMARY);
+    if (dlIcon != null) {
+      SpannableStringBuilder styled = new SpannableStringBuilder("\uFFFC\u2009 保存到相册");
+      styled.setSpan(
+          new ImageSpan(dlIcon, DynamicDrawableSpan.ALIGN_CENTER),
+          0,
+          1,
+          Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+      saveButton.setText(styled);
+    }
+    saveButton.setContentDescription("保存到相册");
+    actionRow.addView(saveButton, new LinearLayout.LayoutParams(0, footerH, 1f));
+    idleFooter.addView(actionRow, new LinearLayout.LayoutParams(-1, footerH));
     root.addView(idleFooter);
 
     sheetHost = FloatingSheetHost.wrap(this, root, true, super::dismiss);
@@ -438,20 +536,22 @@ final class ExportSheet extends Dialog {
     if (format == ExportOptions.JPEG) {
       for (int index = 0; index < qualities.length; index++)
         if (qualities[index] == quality) range = estimates[index];
-      note = "根据当前预览估算；颗粒、纹理会让实际大小有约 ±20% 波动";
+      note = "";
     } else if (format == ExportOptions.PNG) {
       range = pngEstimate;
-      note = "压缩率随画面内容变化，实际可能相差约 ±20%";
+      note = "";
     } else {
       range = tiffBytes > 0 ? new long[] {tiffBytes, tiffBytes} : null;
-      note = "未压缩，文件大小基本固定";
+      note = "";
     }
     if (range == null) {
       size.setText(estimationFinished ? "以实际导出为准" : "估算中…");
       sizeNote.setText("可以直接保存，无需等待估算");
+      sizeNote.setVisibility(View.VISIBLE);
     } else {
       size.setText(formatRange(range));
       sizeNote.setText(note);
+      sizeNote.setVisibility(note.isEmpty() ? View.GONE : View.VISIBLE);
     }
   }
 
@@ -539,12 +639,7 @@ final class ExportSheet extends Dialog {
     setCancelable(false);
     setCanceledOnTouchOutside(false);
     if (sheetHost != null) sheetHost.setDismissible(false);
-    cancelButton.setText("请稍候");
-    cancelButton.setTextSize(AppStyle.TYPE_LABEL);
-    cancelButton.setTextColor(AppStyle.MUTED);
-    cancelButton.setOnClickListener(null);
-    cancelButton.setClickable(false);
-    cancelButton.setFocusable(false);
+    styleCloseButton(false);
     if (formatBar != null) formatBar.setTabsEnabled(false);
     if (qualityBar != null) qualityBar.setTabsEnabled(false);
     if (hdrSwitch != null) hdrSwitch.setEnabled(false);
@@ -625,12 +720,7 @@ final class ExportSheet extends Dialog {
     progressFooter.setVisibility(View.GONE);
     idleFooter.setVisibility(View.VISIBLE);
     content.setAlpha(1f);
-    cancelButton.setText("取消");
-    cancelButton.setTextSize(AppStyle.TYPE_BODY);
-    cancelButton.setTextColor(AppStyle.MUTED);
-    cancelButton.setOnClickListener(view -> dismiss());
-    cancelButton.setClickable(true);
-    cancelButton.setFocusable(true);
+    styleCloseButton(true);
     if (formatBar != null) formatBar.setTabsEnabled(true);
     if (qualityBar != null) qualityBar.setTabsEnabled(true);
     if (hdrSwitch != null) {

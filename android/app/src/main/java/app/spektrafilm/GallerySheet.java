@@ -262,7 +262,8 @@ final class GallerySheet extends Dialog {
 
   private void build() {
     root = column();
-    root.setBackground(AppStyle.shape(getContext(), AppStyle.SURFACE, AppStyle.R_LARGE, true));
+    root.setBackground(
+        AppStyle.shape(getContext(), AppStyle.SURFACE, UiPolishPolicy.PLAY_SHEET_R_DP, true));
     root.setClipToOutline(true);
     LinearLayout meta = new LinearLayout(getContext());
     meta.setOrientation(LinearLayout.HORIZONTAL);
@@ -815,11 +816,16 @@ final class GallerySheet extends Dialog {
       AppStyle.setNumericTypeface(orderBadge);
       AppStyle.setTypeface(orderBadge, AppStyle.FONT_BOLD);
       orderBadge.setGravity(Gravity.CENTER);
+      orderBadge.setSingleLine(true);
+      orderBadge.setIncludeFontPadding(false);
+      orderBadge.setMinWidth(dp(20));
+      orderBadge.setMinHeight(dp(20));
+      orderBadge.setPadding(dp(4), dp(1), dp(4), dp(1));
       orderBadge.setBackground(AppStyle.shape(getContext(), AppStyle.GOLD, 6f, false));
       orderBadge.setVisibility(View.GONE);
       orderBadge.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
       FrameLayout.LayoutParams checkParams =
-          new FrameLayout.LayoutParams(dp(20), dp(20), Gravity.TOP | Gravity.END);
+          new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END);
       checkParams.topMargin = dp(5);
       checkParams.rightMargin = dp(5);
       addView(orderBadge, checkParams);

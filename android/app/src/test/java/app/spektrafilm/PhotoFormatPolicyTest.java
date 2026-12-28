@@ -80,6 +80,7 @@ public final class PhotoFormatPolicyTest {
     check(
         !PhotoFormatPolicy.supported("trip.2026", "application/octet-stream"),
         "numeric suffix with generic MIME rejected");
+    check(PhotoFormatPolicy.MAX_BATCH_IMPORT == 99, "batch import ceiling is 99");
     System.out.println("PhotoFormatPolicy: " + checks + " checks passed");
   }
 }

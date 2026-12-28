@@ -50,6 +50,7 @@ import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
 import android.view.ScaleGestureDetector;
+import android.util.TypedValue;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
@@ -106,6 +107,10 @@ final class LightTablePage extends LinearLayout {
   enum PosterTheme {
     LIGHT,
     DARK
+  }
+
+  interface ExportGate {
+    boolean allowExport();
   }
 
   /**
@@ -186,6 +191,19 @@ final class LightTablePage extends LinearLayout {
 
     static TablePalette current() {
       boolean light = AppStyle.isLight();
+      if (true) {
+        return new TablePalette(
+            light,
+            AppStyle.BG,
+            0xe67c8292,
+            0xffe8eaf0,
+            AppStyle.GOLD,
+            AppStyle.withAlpha(AppStyle.GOLD, light ? .34f : .45f),
+            0x6bffffff,
+            light ? 0xfff5f6fa : 0xff262933,
+            light ? 0xffd5d8e0 : 0xff404454,
+            0xffffffff);
+      }
       return new TablePalette(
           light,
           AppStyle.BG,
@@ -338,6 +356,7 @@ final class LightTablePage extends LinearLayout {
   private final Activity activity;
   private final Runnable close;
   private final ContextBarListener contextBarListener;
+  private final ExportGate exportGate;
   private final SharedPreferences prefs;
   private final List<SourcePhoto> sources;
   private final ArrayList<TablePhoto> table = new ArrayList<>();
@@ -361,6 +380,7 @@ final class LightTablePage extends LinearLayout {
   private static final long LAMP_TRANSITION_MS = 180L;
 
   private LightTableView canvas;
+  private int floatingHeaderHeightPx;
   private FrameLayout canvasHost;
   private FrameLayout addPopupHost;
   private View addPopupView;
@@ -369,6 +389,8 @@ final class LightTablePage extends LinearLayout {
   private TextView orientLandBtn, orientPortBtn;
   private boolean landscapeMode;
   private TextView countLabel, exportButton;
+  private LinearLayout headerToolsCapsule;
+  private View headerDivider1, headerDivider2;
   private ImageButton headerLoupeButton, headerArrangeButton, headerAddButton;
   private LinearLayout contextBar, selectionPill, loupePill;
   private int activeContextTool = -1;
@@ -445,10 +467,20 @@ final class LightTablePage extends LinearLayout {
       Runnable close,
       List<SourcePhoto> sources,
       ContextBarListener contextBarListener) {
+    this(activity, close, sources, contextBarListener, null);
+  }
+
+  LightTablePage(
+      Activity activity,
+      Runnable close,
+      List<SourcePhoto> sources,
+      ContextBarListener contextBarListener,
+      ExportGate exportGate) {
     super(activity);
     this.activity = activity;
     this.close = close;
     this.contextBarListener = contextBarListener;
+    this.exportGate = exportGate;
     this.sources = new ArrayList<>();
     if (sources != null) this.sources.addAll(sources);
     this.prefs = activity.getSharedPreferences("darkroom", Activity.MODE_PRIVATE);
@@ -463,33 +495,83 @@ final class LightTablePage extends LinearLayout {
     setTag("lighttable.page");
     setClickable(true);
 
-    addView(header(), new LayoutParams(-1, -2));
+    if (true) {
+      floatingHeaderHeightPx = dp(60);
+      canvasHost = new FrameLayout(activity);
+      canvasHost.setClipChildren(false);
+      canvas = new LightTableView(this);
+      canvasHost.addView(canvas, new FrameLayout.LayoutParams(-1, -1));
 
-    canvasHost = new FrameLayout(activity);
-    canvasHost.setClipChildren(false);
-    canvas = new LightTableView(this);
-    canvasHost.addView(canvas, new FrameLayout.LayoutParams(-1, -1));
+      View hdr = header();
+      hdr.setPadding(dp(16), dp(12), dp(16), dp(8));
+      FrameLayout floatingHdr =
+          AppStyle.wrapPlayFloatingHeader(activity, hdr, palette.pageBg);
+      hdr.addOnLayoutChangeListener(
+          (v, l, t, r, b, ol, ot, or, ob) -> {
+            int hdrH = b - t;
+            if (hdrH > 0 && hdrH != floatingHeaderHeightPx) {
+              floatingHeaderHeightPx = hdrH;
+              if (canvas != null) canvas.recomputeAndRebake();
+              if (addPopupView != null) {
+                attachAddPopupForWidth(FoldableUi.windowWidthDp(activity));
+              }
+            }
+          });
+      canvasHost.addView(floatingHdr, new FrameLayout.LayoutParams(-1, -2, Gravity.TOP));
 
-    lampSound = new LightTableSound(activity);
+      lampSound = new LightTableSound(activity);
 
-    dimmerPill = buildDimmerPill();
-    FrameLayout.LayoutParams dimmerParams =
-        new FrameLayout.LayoutParams(-2, dp(38), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-    dimmerParams.bottomMargin = dp(84);
-    canvasHost.addView(dimmerPill, dimmerParams);
+      dimmerPill = buildDimmerPill();
+      FrameLayout.LayoutParams dimmerParams =
+          new FrameLayout.LayoutParams(
+              -2,
+              dp(UiPolishPolicy.PLAY_DIMMER_H_DP),
+              Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+      dimmerParams.bottomMargin = dp(84);
+      canvasHost.addView(dimmerPill, dimmerParams);
 
-    contextBar = buildContextBar();
-    canvasHost.addView(contextBar, contextBarLayoutParams(initWidthDp));
+      contextBar = buildContextBar();
+      canvasHost.addView(contextBar, contextBarLayoutParams(initWidthDp));
 
-    addPopupHost = new FrameLayout(activity);
-    addPopupHost.setClipChildren(false);
-    addPopupHost.setVisibility(GONE);
-    addPopupHost.setClickable(true);
-    addPopupHost.setBackgroundColor(Color.TRANSPARENT);
-    addPopupHost.setOnClickListener(v -> closeAddPopup());
-    canvasHost.addView(addPopupHost, new FrameLayout.LayoutParams(-1, -1));
+      addPopupHost = new FrameLayout(activity);
+      addPopupHost.setClipChildren(false);
+      addPopupHost.setVisibility(GONE);
+      addPopupHost.setClickable(true);
+      addPopupHost.setBackgroundColor(Color.TRANSPARENT);
+      addPopupHost.setOnClickListener(v -> closeAddPopup());
+      canvasHost.addView(addPopupHost, new FrameLayout.LayoutParams(-1, -1));
 
-    addView(canvasHost, new LayoutParams(-1, 0, 1));
+      addView(canvasHost, new LayoutParams(-1, 0, 1));
+    } else {
+      addView(header(), new LayoutParams(-1, -2));
+
+      canvasHost = new FrameLayout(activity);
+      canvasHost.setClipChildren(false);
+      canvas = new LightTableView(this);
+      canvasHost.addView(canvas, new FrameLayout.LayoutParams(-1, -1));
+
+      lampSound = new LightTableSound(activity);
+
+      dimmerPill = buildDimmerPill();
+      FrameLayout.LayoutParams dimmerParams =
+          new FrameLayout.LayoutParams(
+              -2, dp(38), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+      dimmerParams.bottomMargin = dp(84);
+      canvasHost.addView(dimmerPill, dimmerParams);
+
+      contextBar = buildContextBar();
+      canvasHost.addView(contextBar, contextBarLayoutParams(initWidthDp));
+
+      addPopupHost = new FrameLayout(activity);
+      addPopupHost.setClipChildren(false);
+      addPopupHost.setVisibility(GONE);
+      addPopupHost.setClickable(true);
+      addPopupHost.setBackgroundColor(Color.TRANSPARENT);
+      addPopupHost.setOnClickListener(v -> closeAddPopup());
+      canvasHost.addView(addPopupHost, new FrameLayout.LayoutParams(-1, -1));
+
+      addView(canvasHost, new LayoutParams(-1, 0, 1));
+    }
 
     syncOrientationUi(initWidthDp);
     loadState();
@@ -516,11 +598,13 @@ final class LightTablePage extends LinearLayout {
       orientToggle.setVisibility(foldable ? VISIBLE : GONE);
     }
     if (orientLandBtn != null && orientPortBtn != null) {
-      orientLandBtn.setBackground(landscapeMode ? AppStyle.selectedShape(activity, 6f) : null);
+      float innerR =
+          true ? UiPolishPolicy.PLAY_FILTER_INNER_R_DP : 6f;
+      orientLandBtn.setBackground(landscapeMode ? AppStyle.selectedShape(activity, innerR) : null);
       orientLandBtn.setTextColor(landscapeMode ? AppStyle.INK : AppStyle.MUTED);
       AppStyle.setTypeface(
           orientLandBtn, landscapeMode ? AppStyle.FONT_SEMIBOLD : AppStyle.FONT_MEDIUM);
-      orientPortBtn.setBackground(!landscapeMode ? AppStyle.selectedShape(activity, 6f) : null);
+      orientPortBtn.setBackground(!landscapeMode ? AppStyle.selectedShape(activity, innerR) : null);
       orientPortBtn.setTextColor(!landscapeMode ? AppStyle.INK : AppStyle.MUTED);
       AppStyle.setTypeface(
           orientPortBtn, !landscapeMode ? AppStyle.FONT_SEMIBOLD : AppStyle.FONT_MEDIUM);
@@ -565,45 +649,55 @@ final class LightTablePage extends LinearLayout {
   }
 
   private View header() {
+    boolean playLt = true;
+    int winDp = FoldableUi.windowWidthDp(activity);
     LinearLayout header = new LinearLayout(activity);
     header.setOrientation(HORIZONTAL);
     header.setGravity(Gravity.CENTER_VERTICAL);
-    header.setPadding(dp(20), dp(12), dp(16), dp(8));
+    if (!playLt) header.setPadding(dp(20), dp(12), dp(16), dp(8));
 
-    LinearLayout titleBlock = new LinearLayout(activity);
-    titleBlock.setOrientation(HORIZONTAL);
-    titleBlock.setGravity(Gravity.CENTER_VERTICAL);
-    TextView title = text("观片台", 20, AppStyle.INK);
+    TextView title = text("观片台", playLt ? (int) UiPolishPolicy.PLAY_PAGE_TITLE_SP : 20, AppStyle.INK);
     AppStyle.setTypeface(title, AppStyle.FONT_BOLD);
     title.setLetterSpacing(-.02f);
     title.setSingleLine(true);
     title.setEllipsize(TextUtils.TruncateAt.END);
     title.setAccessibilityHeading(true);
-    titleBlock.addView(title, new LayoutParams(-2, -2));
-
     countLabel = text("0 / " + MAX_PHOTOS, AppStyle.TYPE_MICRO, AppStyle.MUTED);
-    AppStyle.setNumericTypeface(countLabel);
+    if (playLt) countLabel.setTextSize(11.5f);
+    AppStyle.setNumericTypeface(countLabel, playLt ? AppStyle.FONT_SEMIBOLD : AppStyle.FONT_MEDIUM);
     countLabel.setGravity(Gravity.CENTER);
     countLabel.setSingleLine(true);
-    countLabel.setPadding(dp(8), dp(2), dp(8), dp(2));
-    countLabel.setBackground(AppStyle.shape(activity, AppStyle.CONTROL, 6f, true));
-    LinearLayout.LayoutParams countParams = new LinearLayout.LayoutParams(-2, -2);
-    countParams.leftMargin = dp(8);
-    titleBlock.addView(countLabel, countParams);
-    header.addView(titleBlock, new LayoutParams(0, -2, 1));
+    countLabel.setPadding(dp(playLt ? 7 : 8), dp(2), dp(playLt ? 7 : 8), dp(2));
+    countLabel.setBackground(AppStyle.shape(activity, AppStyle.CONTROL, playLt ? 8f : 6f, true));
+    if (!playLt) {
+      LinearLayout titleBlock = new LinearLayout(activity);
+      titleBlock.setGravity(Gravity.CENTER_VERTICAL);
+      titleBlock.addView(title, new LayoutParams(-2, -2));
+      LayoutParams countParams = new LayoutParams(-2, -2);
+      countParams.leftMargin = dp(8);
+      titleBlock.addView(countLabel, countParams);
+      header.addView(titleBlock, new LayoutParams(0, -2, 1));
+    }
 
     orientToggle = new LinearLayout(activity);
     orientToggle.setOrientation(HORIZONTAL);
     orientToggle.setGravity(Gravity.CENTER_VERTICAL);
-    orientToggle.setPadding(dp(2), dp(2), dp(2), dp(2));
-    orientToggle.setBackground(AppStyle.shape(activity, AppStyle.CONTROL, AppStyle.R_SMALL, true));
+    int orientInset = dp(playLt ? (int) UiPolishPolicy.PLAY_FILTER_INSET_DP : 2);
+    orientToggle.setPadding(orientInset, orientInset, orientInset, orientInset);
+    orientToggle.setBackground(
+        AppStyle.shape(
+            activity,
+            AppStyle.CONTROL,
+            playLt ? UiPolishPolicy.PLAY_FILTER_OUTER_R_DP : AppStyle.R_SMALL,
+            true));
+    if (playLt) orientToggle.setClipToOutline(true);
     orientToggle.setVisibility(GONE);
     orientLandBtn = text("横 3:2", AppStyle.TYPE_MICRO, AppStyle.MUTED);
     orientPortBtn = text("竖 2:3", AppStyle.TYPE_MICRO, AppStyle.MUTED);
     for (TextView opt : new TextView[] {orientLandBtn, orientPortBtn}) {
       opt.setGravity(Gravity.CENTER);
       opt.setSingleLine(true);
-      opt.setMinHeight(dp(28));
+      opt.setMinHeight(dp(playLt ? 30 : 28));
       opt.setPadding(dp(9), dp(2), dp(9), dp(2));
       opt.setClickable(true);
       opt.setFocusable(true);
@@ -618,9 +712,9 @@ final class LightTablePage extends LinearLayout {
           closeAddPopup();
           setLandscapeMode(false, true);
         });
-    orientToggle.addView(orientLandBtn, new LayoutParams(-2, -2));
-    orientToggle.addView(orientPortBtn, new LayoutParams(-2, -2));
-    LayoutParams orientParams = new LayoutParams(-2, dp(34));
+    orientToggle.addView(orientLandBtn, new LayoutParams(-2, playLt ? -1 : -2));
+    orientToggle.addView(orientPortBtn, new LayoutParams(-2, playLt ? -1 : -2));
+    LayoutParams orientParams = new LayoutParams(-2, dp(playLt ? UiPolishPolicy.PLAY_FILTER_H_DP : 34));
     orientParams.rightMargin = dp(8);
     header.addView(orientToggle, orientParams);
 
@@ -632,8 +726,6 @@ final class LightTablePage extends LinearLayout {
               closeAddPopup();
               toggleMagnifier();
             });
-    header.addView(headerLoupeButton, new LayoutParams(dp(36), dp(36)));
-
     headerArrangeButton =
         topActionButton(
             R.drawable.ic_ui_lt_arrange,
@@ -642,31 +734,136 @@ final class LightTablePage extends LinearLayout {
               closeAddPopup();
               arrange();
             });
-    LayoutParams arrangeParams = new LayoutParams(dp(36), dp(36));
-    arrangeParams.leftMargin = dp(6);
-    header.addView(headerArrangeButton, arrangeParams);
-
     headerAddButton =
         topActionButton(R.drawable.ic_ui_add, "添加照片", this::showAddPhotos);
-    LayoutParams addParams = new LayoutParams(dp(36), dp(36));
-    addParams.leftMargin = dp(6);
-    header.addView(headerAddButton, addParams);
 
-    exportButton = button("导出", AppStyle.ON_PRIMARY, AppStyle.PRIMARY);
-    exportButton.setTextSize(AppStyle.TYPE_BODY);
-    AppStyle.setTypeface(exportButton, AppStyle.FONT_BOLD);
-    exportButton.setMinHeight(0);
-    exportButton.setMinWidth(dp(64));
-    exportButton.setPadding(dp(14), 0, dp(14), 0);
-    exportButton.setOnClickListener(
-        v -> {
-          closeAddPopup();
-          exportTable();
-        });
-    LayoutParams exportParams = new LayoutParams(-2, dp(36));
-    exportParams.leftMargin = dp(8);
-    header.addView(exportButton, exportParams);
+    if (playLt) {
+      int btnH = dp(UiPolishPolicy.PLAY_TOP_BTN_H_DP);
+      int slotW = dp(winDp > 0 && winDp < 400 ? 34 : 36);
+      LinearLayout toolsCapsule = new LinearLayout(activity);
+      toolsCapsule.setOrientation(HORIZONTAL);
+      toolsCapsule.setGravity(Gravity.CENTER_VERTICAL);
+      toolsCapsule.setBackground(
+          AppStyle.groupedCapsuleBg(activity, UiPolishPolicy.PLAY_FILTER_OUTER_R_DP));
+      toolsCapsule.setClipToOutline(true);
+      stylePlayTopSlot(headerLoupeButton, magnifier, true);
+      stylePlayTopSlot(headerArrangeButton, false, true);
+      stylePlayTopSlot(headerAddButton, false, true);
+      headerDivider1 = ltDivider();
+      headerDivider2 = ltDivider();
+      headerToolsCapsule = toolsCapsule;
+      toolsCapsule.addView(headerLoupeButton, new LayoutParams(slotW, btnH));
+      toolsCapsule.addView(headerDivider1, new LayoutParams(Math.max(1, dp(.75f)), dp(16)));
+      toolsCapsule.addView(headerArrangeButton, new LayoutParams(slotW, btnH));
+      toolsCapsule.addView(headerDivider2, new LayoutParams(Math.max(1, dp(.75f)), dp(16)));
+      toolsCapsule.addView(headerAddButton, new LayoutParams(slotW, btnH));
+      header.addView(toolsCapsule, new LayoutParams(-2, btnH));
+
+      exportButton = text("", AppStyle.TYPE_BODY, AppStyle.ON_PRIMARY);
+      exportButton.setContentDescription("导出");
+      AppStyle.stylePlayIconButton(
+          exportButton,
+          R.drawable.ic_ui_export_photo,
+          UiPolishPolicy.ICON_TOP_CIRCLE_DP,
+          UiPolishPolicy.PLAY_TOP_BTN_R_DP,
+          AppStyle.PRIMARY,
+          AppStyle.ON_PRIMARY,
+          false,
+          0);
+      exportButton.setOnClickListener(
+          v -> {
+            closeAddPopup();
+            exportTable();
+          });
+      LayoutParams exportParams = new LayoutParams(btnH, btnH);
+      exportParams.leftMargin = dp(8);
+      header.addView(exportButton, exportParams);
+      return playHeader(title, header);
+    } else {
+      header.addView(headerLoupeButton, new LayoutParams(dp(36), dp(36)));
+      LayoutParams arrangeParams = new LayoutParams(dp(36), dp(36));
+      arrangeParams.leftMargin = dp(6);
+      header.addView(headerArrangeButton, arrangeParams);
+      LayoutParams addParams = new LayoutParams(dp(36), dp(36));
+      addParams.leftMargin = dp(6);
+      header.addView(headerAddButton, addParams);
+
+      exportButton = button("导出", AppStyle.ON_PRIMARY, AppStyle.PRIMARY);
+      exportButton.setTextSize(AppStyle.TYPE_BODY);
+      AppStyle.setTypeface(exportButton, AppStyle.FONT_BOLD);
+      exportButton.setMinHeight(0);
+      exportButton.setMinWidth(dp(64));
+      exportButton.setPadding(dp(14), 0, dp(14), 0);
+      exportButton.setOnClickListener(
+          v -> {
+            closeAddPopup();
+            exportTable();
+          });
+      LayoutParams exportParams = new LayoutParams(-2, dp(36));
+      exportParams.leftMargin = dp(8);
+      header.addView(exportButton, exportParams);
+    }
     return header;
+  }
+
+  // Keep the count and visible actions together. Measure them before assigning title space,
+  // so changing the language, window width or table contents takes effect in the same pass.
+  private View playHeader(TextView title, LinearLayout actions) {
+    actions.addView(countLabel, 0, new LayoutParams(-2, -2));
+    actions.addView(new android.widget.Space(activity), 1, new LayoutParams(0, 0, 1));
+    LinearLayout header =
+        new LinearLayout(activity) {
+          private final Paint probe = new Paint();
+
+          private boolean fits(int sp, int available) {
+            probe.setTextSize(TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_SP, sp, getResources().getDisplayMetrics()));
+            return probe.measureText(title.getText().toString()) + dp(1) <= available;
+          }
+
+          @Override
+          protected void onMeasure(int widthSpec, int heightSpec) {
+            int width = MeasureSpec.getSize(widthSpec) - getPaddingLeft() - getPaddingRight();
+            int natural = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED);
+            actions.measure(natural, natural);
+            int inline = width - actions.getMeasuredWidth() - dp(7 + 8);
+            probe.set(title.getPaint());
+            boolean stacked = !fits(16, inline);
+            int available = stacked ? width : inline;
+            int size = (int) UiPolishPolicy.PLAY_PAGE_TITLE_SP;
+            while (size > 12 && !fits(size, available)) size--;
+            title.setTextSize(size);
+            setOrientation(stacked ? VERTICAL : HORIZONTAL);
+            LayoutParams lp = (LayoutParams) actions.getLayoutParams();
+            lp.width = stacked ? -1 : 0;
+            lp.weight = stacked ? 0 : 1;
+            lp.leftMargin = stacked ? 0 : dp(7);
+            lp.topMargin = stacked ? dp(6) : 0;
+            super.onMeasure(widthSpec, heightSpec);
+          }
+        };
+    header.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+    header.addView(title, new LayoutParams(-2, -2));
+    header.addView(actions, new LayoutParams(-1, -2));
+    return header;
+  }
+
+  private View ltDivider() {
+    View sep = new View(activity);
+    sep.setBackgroundColor(AppStyle.OUTLINE);
+    sep.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+    return sep;
+  }
+
+  private void stylePlayTopSlot(ImageButton btn, boolean active, boolean enabled) {
+    if (btn == null) return;
+    int tint = !enabled ? AppStyle.DISABLED : (active ? AppStyle.GOLD : AppStyle.INK);
+    btn.setImageTintList(ColorStateList.valueOf(tint));
+    btn.setBackground(
+        new RippleDrawable(
+            ColorStateList.valueOf(AppStyle.RIPPLE),
+            active ? new ColorDrawable(AppStyle.ACCENT_SOFT) : null,
+            new ColorDrawable(Color.WHITE)));
   }
 
   private ImageButton topActionButton(int iconRes, String description, Runnable action) {
@@ -676,13 +873,15 @@ final class LightTablePage extends LinearLayout {
     btn.setPadding(dp(9), dp(9), dp(9), dp(9));
     btn.setContentDescription(description);
     btn.setImageTintList(ColorStateList.valueOf(AppStyle.INK));
-    GradientDrawable bg = AppStyle.shape(activity, AppStyle.SURFACE, 9f, true);
-    btn.setBackground(
-        new RippleDrawable(
-            ColorStateList.valueOf(AppStyle.RIPPLE),
-            bg,
-            AppStyle.shape(activity, Color.WHITE, 9f, false)));
-    btn.setClipToOutline(true);
+    if (!true) {
+      GradientDrawable bg = AppStyle.shape(activity, AppStyle.SURFACE, 9f, true);
+      btn.setBackground(
+          new RippleDrawable(
+              ColorStateList.valueOf(AppStyle.RIPPLE),
+              bg,
+              AppStyle.shape(activity, Color.WHITE, 9f, false)));
+      btn.setClipToOutline(true);
+    }
     btn.setOnClickListener(v -> action.run());
     return btn;
   }
@@ -692,23 +891,34 @@ final class LightTablePage extends LinearLayout {
    * precision tick scale with vermilion index needle, and right tabular percentage/OFF readout.
    */
   private LinearLayout buildDimmerPill() {
+    boolean playDimmer = true;
     LinearLayout pill = new LinearLayout(activity);
     pill.setOrientation(HORIZONTAL);
     pill.setGravity(Gravity.CENTER_VERTICAL);
-    pill.setPadding(dp(5), dp(4), dp(13), dp(4));
+    pill.setPadding(
+        dp(playDimmer ? (int) UiPolishPolicy.PLAY_DIMMER_INSET_DP : 5),
+        dp(playDimmer ? (int) UiPolishPolicy.PLAY_DIMMER_INSET_DP : 4),
+        dp(13),
+        dp(playDimmer ? (int) UiPolishPolicy.PLAY_DIMMER_INSET_DP : 4));
     pill.setTag("lighttable.dimmer");
     GradientDrawable bg =
-        AppStyle.shape(activity, AppStyle.withAlpha(AppStyle.SURFACE, .96f), 13f, true);
+        AppStyle.shape(
+            activity,
+            AppStyle.withAlpha(AppStyle.SURFACE, .96f),
+            playDimmer ? UiPolishPolicy.PLAY_DIMMER_OUTER_R_DP : 13f,
+            true);
     pill.setBackground(bg);
     pill.setElevation(0f);
     pill.setClipToOutline(true);
+    if (playDimmer) pill.setClipToPadding(false);
     pill.setClickable(true);
 
     dimmerPowerButton = new PowerSwitchView(activity);
     dimmerPowerButton.setTag("lighttable.dimmer.power");
     dimmerPowerButton.setTag(R.id.haptic_on_click, Boolean.TRUE);
     dimmerPowerButton.setOnClickListener(v -> toggleLampPower());
-    pill.addView(dimmerPowerButton, new LayoutParams(dp(28), dp(28)));
+    int powerSize = dp(playDimmer ? 30 : 28);
+    pill.addView(dimmerPowerButton, new LayoutParams(powerSize, powerSize));
 
     dimmerScale = new DimmerScaleView(activity);
     dimmerScale.setTag("lighttable.dimmer.scale");
@@ -719,8 +929,7 @@ final class LightTablePage extends LinearLayout {
 
     dimmerValueLabel = text("100%", 11, AppStyle.INK);
     dimmerValueLabel.setTextSize(11.5f);
-    AppStyle.setNumericTypeface(dimmerValueLabel);
-    AppStyle.setTypeface(dimmerValueLabel, AppStyle.FONT_BOLD);
+    AppStyle.setNumericTypeface(dimmerValueLabel, AppStyle.FONT_BOLD);
     dimmerValueLabel.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
     dimmerValueLabel.setSingleLine(true);
     dimmerValueLabel.setMinWidth(dp(34));
@@ -732,7 +941,7 @@ final class LightTablePage extends LinearLayout {
 
   private void positionDimmerPill(float boxBottomPx, int hostHeightPx) {
     if (dimmerPill == null || hostHeightPx <= 0) return;
-    int pillH = dp(38);
+    int pillH = dp(true ? UiPolishPolicy.PLAY_DIMMER_H_DP : 38);
     int dockBand = dp(82);
     int gapBelowBox = dp(11);
     int minBottom = dockBand;
@@ -748,7 +957,8 @@ final class LightTablePage extends LinearLayout {
   private void syncDimmerUi() {
     if (dimmerPowerButton != null) {
       dimmerPowerButton.setOnState(lampOn);
-      dimmerPowerButton.setContentDescription(lampOn ? "关闭观片台灯光" : "打开观片台灯光");
+      dimmerPowerButton.setContentDescription(
+          lampOn ? "关闭观片台灯光" : "打开观片台灯光");
     }
     if (dimmerScale != null) {
       dimmerScale.setState(lampOn, lampBrightness);
@@ -834,24 +1044,35 @@ final class LightTablePage extends LinearLayout {
    * bottom bars never stack.
    */
   private LinearLayout buildContextBar() {
+    final boolean play = true;
     LinearLayout row = new LinearLayout(activity);
     row.setOrientation(HORIZONTAL);
-    row.setGravity(Gravity.CENTER);
+    row.setGravity(play ? Gravity.CENTER : Gravity.CENTER_VERTICAL);
     row.setPadding(dp(16), dp(8), dp(16), dp(14));
     row.setClipChildren(false);
     row.setClipToPadding(false);
     row.setVisibility(GONE);
     row.setTag("lighttable.context");
 
+    int dockH = dp(play ? UiPolishPolicy.PLAY_DOCK_H_DP : 56);
+    int innerH = dp(play ? UiPolishPolicy.PLAY_DOCK_INNER_H_DP : 48);
+    float outerR = play ? UiPolishPolicy.PLAY_DOCK_OUTER_R_DP : 14f;
+    float innerR = play ? UiPolishPolicy.PLAY_DOCK_INNER_R_DP : 10f;
+
     selectionPill = new LinearLayout(activity);
     selectionPill.setOrientation(HORIZONTAL);
     selectionPill.setGravity(Gravity.CENTER_VERTICAL);
     selectionPill.setPadding(dp(4), dp(4), dp(4), dp(4));
-    GradientDrawable selBg =
-        AppStyle.shape(activity, AppStyle.withAlpha(AppStyle.SURFACE, .96f), 14f, false);
-    selBg.setStroke(Math.max(1, dp(.85f)), AppStyle.ACCENT_BORDER);
-    selectionPill.setBackground(selBg);
-    selectionPill.setElevation(dp(8));
+    if (play) {
+      selectionPill.setBackground(AppStyle.playNavDockShell(activity, outerR));
+      AppStyle.applyPlayElevation(selectionPill, 4f, 9f);
+    } else {
+      GradientDrawable selBg =
+          AppStyle.shape(activity, AppStyle.withAlpha(AppStyle.SURFACE, .96f), 14f, false);
+      selBg.setStroke(Math.max(1, dp(.85f)), AppStyle.ACCENT_BORDER);
+      selectionPill.setBackground(selBg);
+      selectionPill.setElevation(dp(8));
+    }
     selectionPill.setClipToOutline(true);
 
     String[] labels = {"3× 放大镜", "旋转", "移除"};
@@ -860,8 +1081,9 @@ final class LightTablePage extends LinearLayout {
       R.drawable.ic_ui_lt_rotate,
       R.drawable.ic_ui_lt_remove
     };
+    int startIdx = play ? 1 : 0;
     for (int i = 0; i < contextSlots.length; i++) contextSlots[i] = null;
-    for (int i = 1; i < labels.length; i++) {
+    for (int i = startIdx; i < labels.length; i++) {
       final int tool = i;
       LinearLayout item = new LinearLayout(activity);
       item.setOrientation(VERTICAL);
@@ -873,7 +1095,7 @@ final class LightTablePage extends LinearLayout {
           new RippleDrawable(
               ColorStateList.valueOf(AppStyle.RIPPLE),
               null,
-              AppStyle.shape(activity, Color.WHITE, 10f, false)));
+              AppStyle.shape(activity, Color.WHITE, innerR, false)));
 
       ImageView icon = new ImageView(activity);
       icon.setImageResource(icons[i]);
@@ -882,25 +1104,125 @@ final class LightTablePage extends LinearLayout {
       item.addView(icon, new LayoutParams(dp(18), dp(18)));
 
       TextView label = text(labels[i], AppStyle.TYPE_MICRO, AppStyle.MUTED);
+      if (play) label.setTextSize(UiPolishPolicy.MIN_DOCK_LABEL_SP);
       label.setGravity(Gravity.CENTER);
       label.setSingleLine(true);
       label.setEllipsize(TextUtils.TruncateAt.END);
+      label.setPadding(dp(3), 0, dp(3), 0);
+      label.setAutoSizeTextTypeUniformWithConfiguration(
+          8,
+          play ? Math.round(UiPolishPolicy.MIN_DOCK_LABEL_SP) : AppStyle.TYPE_MICRO,
+          1,
+          android.util.TypedValue.COMPLEX_UNIT_SP);
       label.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-      LayoutParams labelParams = new LayoutParams(-2, -2);
+      LayoutParams labelParams = new LayoutParams(-1, -2);
       labelParams.topMargin = dp(2);
       item.addView(label, labelParams);
 
-      AppMotion.attachCardPress(item, 0.96f);
+      if (play) {
+        AppMotion.attachCardPress(item, 0.96f);
+      }
       item.setOnClickListener(
           v -> {
-            if (tool == 1) rotateSelected();
+            if (tool == 0) toggleMagnifier();
+            else if (tool == 1) rotateSelected();
             else removeSelected();
           });
       contextSlots[i] = new ToolSlot(item, icon, label);
-      selectionPill.addView(item, new LayoutParams(dp(106), dp(48)));
+      if (play) {
+        selectionPill.addView(item, new LayoutParams(dp(106), innerH));
+      } else {
+        selectionPill.addView(item, new LayoutParams(0, innerH, 1));
+      }
     }
-    row.addView(selectionPill, new LayoutParams(-2, dp(56)));
-    loupePill = null;
+    if (play) {
+      row.addView(selectionPill, new LayoutParams(-2, dockH));
+      loupePill = null;
+      return row;
+    }
+    row.addView(selectionPill, new LayoutParams(0, dockH, 1));
+
+    loupePill = new LinearLayout(activity);
+    loupePill.setOrientation(HORIZONTAL);
+    loupePill.setGravity(Gravity.CENTER);
+    loupePill.setPadding(dp(16), 0, dp(16), 0);
+    if (play) {
+      loupePill.setBackground(AppStyle.playNavDockShell(activity, outerR));
+      AppStyle.applyPlayElevation(loupePill, 4f, 9f);
+    } else {
+      GradientDrawable loupeBg =
+          AppStyle.shape(activity, AppStyle.withAlpha(AppStyle.SURFACE, .96f), 16f, false);
+      loupeBg.setStroke(Math.max(1, dp(.85f)), AppStyle.ACCENT_BORDER);
+      loupePill.setBackground(loupeBg);
+      loupePill.setElevation(dp(8));
+    }
+    loupePill.setClipToOutline(true);
+    loupePill.setVisibility(GONE);
+
+    View dot = new View(activity);
+    GradientDrawable dotBg = new GradientDrawable();
+    dotBg.setShape(GradientDrawable.OVAL);
+    dotBg.setColor(AppStyle.GOLD);
+    dot.setBackground(dotBg);
+    LinearLayout.LayoutParams dotParams = new LinearLayout.LayoutParams(dp(6), dp(6));
+    dotParams.rightMargin = dp(8);
+    loupePill.addView(dot, dotParams);
+
+    TextView loupeLabel = text("3× 放大镜 · 拖动查看", AppStyle.TYPE_BODY, AppStyle.INK);
+    AppStyle.setTypeface(loupeLabel, play ? AppStyle.FONT_SEMIBOLD : AppStyle.FONT_MEDIUM);
+    loupeLabel.setSingleLine(true);
+    loupeLabel.setEllipsize(TextUtils.TruncateAt.END);
+    loupePill.addView(loupeLabel, new LayoutParams(-2, -2));
+    row.addView(loupePill, new LayoutParams(0, dockH, 1));
+
+    LinearLayout donePill = new LinearLayout(activity);
+    donePill.setOrientation(HORIZONTAL);
+    donePill.setGravity(Gravity.CENTER);
+    donePill.setClickable(true);
+    donePill.setFocusable(true);
+    donePill.setContentDescription("完成操作");
+    if (play) {
+      GradientDrawable doneFill = AppStyle.shape(activity, AppStyle.PRIMARY, outerR, false);
+      doneFill.setStroke(
+          Math.max(1, dp(.65f)), AppStyle.isLight() ? 0x18ffffff : 0x24ffffff);
+      donePill.setBackground(
+          new RippleDrawable(
+              ColorStateList.valueOf(AppStyle.RIPPLE),
+              doneFill,
+              AppStyle.shape(activity, Color.WHITE, outerR, false)));
+      AppStyle.applyPlayElevation(donePill, 3.5f, 8f);
+    } else {
+      donePill.setBackground(
+          new RippleDrawable(
+              ColorStateList.valueOf(AppStyle.RIPPLE),
+              AppStyle.shape(activity, AppStyle.PRIMARY, 14f, false),
+              AppStyle.shape(activity, Color.WHITE, 14f, false)));
+      donePill.setElevation(dp(8));
+    }
+    donePill.setClipToOutline(true);
+
+    ImageView doneIcon = new ImageView(activity);
+    doneIcon.setImageResource(R.drawable.ic_material_check);
+    doneIcon.setImageTintList(ColorStateList.valueOf(AppStyle.ON_PRIMARY));
+    doneIcon.setScaleType(ImageView.ScaleType.FIT_CENTER);
+    doneIcon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+    donePill.addView(doneIcon, new LayoutParams(dp(18), dp(18)));
+
+    TextView doneLabel = text("完成", play ? AppStyle.TYPE_BODY : AppStyle.TYPE_TITLE, AppStyle.ON_PRIMARY);
+    AppStyle.setTypeface(doneLabel, AppStyle.FONT_BOLD);
+    doneLabel.setSingleLine(true);
+    doneLabel.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+    LayoutParams doneLabelParams = new LayoutParams(-2, -2);
+    doneLabelParams.leftMargin = dp(5);
+    donePill.addView(doneLabel, doneLabelParams);
+
+    donePill.setOnClickListener(v -> finishContextMode());
+    donePill.setMinimumWidth(dp(96));
+    donePill.setPadding(dp(18), 0, dp(18), 0);
+    LayoutParams doneParams = new LayoutParams(-2, dockH);
+    doneParams.leftMargin = dp(10);
+    row.addView(donePill, doneParams);
+
     return row;
   }
 
@@ -921,9 +1243,11 @@ final class LightTablePage extends LinearLayout {
     magnifier = !magnifier;
     if (magnifier) {
       canvas.showLensAtSelected();
-      removeCallbacks(clearActiveContextTool);
-      activeContextTool = -1;
-      selected = null;
+      if (true) {
+        removeCallbacks(clearActiveContextTool);
+        activeContextTool = -1;
+        selected = null;
+      }
     } else {
       canvas.hideLens();
     }
@@ -932,6 +1256,7 @@ final class LightTablePage extends LinearLayout {
   }
 
   private void updateTools() {
+    boolean play = true;
     boolean hasPhotos = !table.isEmpty();
     boolean hasLibrary = !sources.isEmpty();
     boolean hasSelected = selected != null;
@@ -939,64 +1264,93 @@ final class LightTablePage extends LinearLayout {
       magnifier = false;
       if (canvas != null) canvas.hideLens();
     }
-    if (headerLoupeButton != null) {
-      headerLoupeButton.setVisibility(hasPhotos ? VISIBLE : GONE);
-      headerLoupeButton.setEnabled(hasPhotos);
-      int tint = !hasPhotos ? AppStyle.DISABLED : (magnifier ? AppStyle.GOLD : AppStyle.INK);
-      headerLoupeButton.setImageTintList(ColorStateList.valueOf(tint));
-      GradientDrawable bg =
-          AppStyle.shape(
-              activity, magnifier ? AppStyle.ACCENT_SOFT : AppStyle.SURFACE, 9f, false);
-      bg.setStroke(
-          Math.max(1, dp(.85f)), magnifier ? AppStyle.GOLD : AppStyle.OUTLINE);
-      headerLoupeButton.setBackground(
-          new RippleDrawable(
-              ColorStateList.valueOf(AppStyle.RIPPLE),
-              bg,
-              AppStyle.shape(activity, Color.WHITE, 9f, false)));
-    }
-    if (headerArrangeButton != null) {
-      headerArrangeButton.setVisibility(hasPhotos ? VISIBLE : GONE);
-      headerArrangeButton.setEnabled(hasPhotos);
-      headerArrangeButton.setImageTintList(
-          ColorStateList.valueOf(hasPhotos ? AppStyle.INK : AppStyle.DISABLED));
-    }
-    if (headerAddButton != null) {
-      headerAddButton.setVisibility(hasLibrary ? VISIBLE : GONE);
+    if (play) {
+      if (headerLoupeButton != null) headerLoupeButton.setVisibility(hasPhotos ? VISIBLE : GONE);
+      if (headerDivider1 != null) headerDivider1.setVisibility(hasPhotos ? VISIBLE : GONE);
+      if (headerArrangeButton != null) headerArrangeButton.setVisibility(hasPhotos ? VISIBLE : GONE);
+      if (headerDivider2 != null) headerDivider2.setVisibility(hasPhotos ? VISIBLE : GONE);
+      if (headerAddButton != null) headerAddButton.setVisibility(hasLibrary ? VISIBLE : GONE);
+      if (headerToolsCapsule != null) {
+        headerToolsCapsule.setVisibility((hasPhotos || hasLibrary) ? VISIBLE : GONE);
+      }
+      if (exportButton != null) exportButton.setVisibility(hasPhotos ? VISIBLE : GONE);
     }
     if (exportButton != null) {
-      exportButton.setVisibility(hasPhotos ? VISIBLE : GONE);
       exportButton.setEnabled(hasPhotos);
       exportButton.setAlpha(hasPhotos ? 1f : .42f);
+    }
+    if (headerLoupeButton != null) {
+      headerLoupeButton.setEnabled(hasPhotos);
+      if (play) {
+        stylePlayTopSlot(headerLoupeButton, magnifier && hasPhotos, hasPhotos);
+      } else {
+        int tint = !hasPhotos ? AppStyle.DISABLED : (magnifier ? AppStyle.GOLD : AppStyle.INK);
+        headerLoupeButton.setImageTintList(ColorStateList.valueOf(tint));
+        GradientDrawable bg =
+            AppStyle.shape(
+                activity, magnifier ? AppStyle.ACCENT_SOFT : AppStyle.SURFACE, 9f, false);
+        bg.setStroke(
+            Math.max(1, dp(.85f)), magnifier ? AppStyle.GOLD : AppStyle.OUTLINE);
+        headerLoupeButton.setBackground(
+            new RippleDrawable(
+                ColorStateList.valueOf(AppStyle.RIPPLE),
+                bg,
+                AppStyle.shape(activity, Color.WHITE, 9f, false)));
+      }
+    }
+    if (headerArrangeButton != null) {
+      headerArrangeButton.setEnabled(hasPhotos);
+      if (play) {
+        stylePlayTopSlot(headerArrangeButton, false, hasPhotos);
+      } else {
+        headerArrangeButton.setImageTintList(
+            ColorStateList.valueOf(hasPhotos ? AppStyle.INK : AppStyle.DISABLED));
+      }
     }
 
     for (int i = 0; i < contextSlots.length; i++) {
       ToolSlot slot = contextSlots[i];
       if (slot == null) continue;
       boolean enabled = (i == 0) ? hasPhotos : hasSelected;
-      boolean activeSlot = enabled && activeContextTool == i;
+      boolean activeSlot =
+          play
+              ? (enabled && activeContextTool == i)
+              : ((i == 0) && magnifier && hasPhotos);
+      int inactiveColor =
+          play
+              ? (AppStyle.isLight()
+                  ? UiPolishPolicy.PLAY_DOCK_INACTIVE_LIGHT
+                  : UiPolishPolicy.PLAY_DOCK_INACTIVE_DARK)
+              : AppStyle.MUTED;
       int color =
-          !enabled ? AppStyle.DISABLED
-              : activeSlot ? AppStyle.GOLD
-              : (i == 2 ? AppStyle.DANGER : AppStyle.MUTED);
+          !enabled
+              ? AppStyle.DISABLED
+              : activeSlot ? AppStyle.GOLD : (i == 2 ? AppStyle.DANGER : inactiveColor);
+      float slotR = play ? UiPolishPolicy.PLAY_DOCK_INNER_R_DP : 10f;
+      android.graphics.drawable.Drawable activeBg =
+          !activeSlot
+              ? null
+              : (play
+                  ? AppStyle.playNavDockIndicator(activity, slotR)
+                  : AppStyle.shape(activity, AppStyle.ACCENT_SOFT, 10f, false));
       slot.container.setEnabled(enabled);
       slot.container.setBackground(
           new RippleDrawable(
               ColorStateList.valueOf(AppStyle.RIPPLE),
-              activeSlot ? AppStyle.shape(activity, AppStyle.ACCENT_SOFT, 10f, false) : null,
-              AppStyle.shape(activity, Color.WHITE, 10f, false)));
+              activeBg,
+              AppStyle.shape(activity, Color.WHITE, slotR, false)));
       slot.icon.setImageTintList(ColorStateList.valueOf(color));
       slot.label.setTextColor(color);
       AppStyle.setTypeface(
-          slot.label, activeSlot ? AppStyle.FONT_SEMIBOLD : AppStyle.FONT_MEDIUM);
+          slot.label, activeSlot ? AppStyle.FONT_BOLD : (play ? AppStyle.FONT_SEMIBOLD : AppStyle.FONT_MEDIUM));
     }
 
-    boolean showContext = hasSelected;
+    boolean showContext = play ? hasSelected : (magnifier || hasSelected);
     if (contextBar != null) {
       contextBar.setVisibility(showContext ? VISIBLE : GONE);
       if (selectionPill != null)
-        selectionPill.setVisibility(showContext ? VISIBLE : GONE);
-      if (loupePill != null) loupePill.setVisibility(GONE);
+        selectionPill.setVisibility(showContext && hasSelected ? VISIBLE : GONE);
+      if (loupePill != null) loupePill.setVisibility(magnifier && !hasSelected ? VISIBLE : GONE);
     }
     if (contextBarVisible != showContext) {
       contextBarVisible = showContext;
@@ -1007,14 +1361,15 @@ final class LightTablePage extends LinearLayout {
   private void updateCount() {
     if (countLabel == null) return;
     countLabel.setText(String.format(Locale.ROOT, "%d / %d", table.size(), MAX_PHOTOS));
-    countLabel.setContentDescription("已添加 " + table.size() + " 张，最多 " + MAX_PHOTOS + " 张");
+    countLabel.setContentDescription(
+        "观片台照片数" + " " + table.size() + " / " + MAX_PHOTOS);
     updateTools();
   }
 
   private void select(TablePhoto photo) {
     removeCallbacks(clearActiveContextTool);
     activeContextTool = -1;
-    if (photo != null && magnifier) {
+    if (true && photo != null && magnifier) {
       magnifier = false;
       if (canvas != null) canvas.hideLens();
     }
@@ -1041,7 +1396,7 @@ final class LightTablePage extends LinearLayout {
       AppNotice.show(activity, "先选一张照片");
       return;
     }
-    if (magnifier) {
+    if (true && magnifier) {
       magnifier = false;
       if (canvas != null) canvas.hideLens();
     }
@@ -1049,10 +1404,12 @@ final class LightTablePage extends LinearLayout {
     selected.rotation = (selected.rotation + 90f) % 360f;
     canvas.clampPhotoInPlace(selected);
     saveState();
-    removeCallbacks(clearActiveContextTool);
-    activeContextTool = 1;
-    updateTools();
-    postDelayed(clearActiveContextTool, 260L);
+    if (true) {
+      removeCallbacks(clearActiveContextTool);
+      activeContextTool = 1;
+      updateTools();
+      postDelayed(clearActiveContextTool, 260L);
+    }
     canvas.invalidate();
   }
 
@@ -1063,7 +1420,7 @@ final class LightTablePage extends LinearLayout {
     }
     removeCallbacks(clearActiveContextTool);
     activeContextTool = -1;
-    if (magnifier) {
+    if (true && magnifier) {
       magnifier = false;
       if (canvas != null) canvas.hideLens();
     }
@@ -1492,13 +1849,17 @@ final class LightTablePage extends LinearLayout {
       addPopupHost.setVisibility(GONE);
     }
     if (headerAddButton != null) {
-      headerAddButton.setImageTintList(ColorStateList.valueOf(AppStyle.INK));
-      GradientDrawable bg = AppStyle.shape(activity, AppStyle.SURFACE, 9f, true);
-      headerAddButton.setBackground(
-          new RippleDrawable(
-              ColorStateList.valueOf(AppStyle.RIPPLE),
-              bg,
-              AppStyle.shape(activity, Color.WHITE, 9f, false)));
+      if (true) {
+        stylePlayTopSlot(headerAddButton, false, true);
+      } else {
+        headerAddButton.setImageTintList(ColorStateList.valueOf(AppStyle.INK));
+        GradientDrawable bg = AppStyle.shape(activity, AppStyle.SURFACE, 9f, true);
+        headerAddButton.setBackground(
+            new RippleDrawable(
+                ColorStateList.valueOf(AppStyle.RIPPLE),
+                bg,
+                AppStyle.shape(activity, Color.WHITE, 9f, false)));
+      }
     }
   }
 
@@ -1513,7 +1874,7 @@ final class LightTablePage extends LinearLayout {
     }
     int popupW = dp(Math.max(200, FoldableLayout.lightTableAddPopupWidthDp(widthDp)));
     FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(popupW, -1, Gravity.END);
-    params.topMargin = dp(6);
+    params.topMargin = floatingHeaderHeightPx + dp(6);
     params.rightMargin = dp(18);
     params.bottomMargin = dp(84);
     addPopupHost.removeAllViews();
@@ -1530,15 +1891,19 @@ final class LightTablePage extends LinearLayout {
     panel.setOrientation(VERTICAL);
     panel.setBackground(AppStyle.shape(activity, AppStyle.SURFACE, 18f, true));
     panel.setClipToOutline(true);
-    panel.setElevation(dp(18));
+    if (true) {
+      AppStyle.applyPlayElevation(panel, 5f, 12f);
+    } else {
+      panel.setElevation(dp(18));
+    }
     panel.setClickable(true);
-    panel.setPadding(dp(12), dp(12), dp(12), dp(12));
+    panel.setPadding(dp(14), dp(14), dp(14), dp(14));
     panel.setTag("lighttable.add.popup");
 
     LinearLayout popupHeader = new LinearLayout(activity);
     popupHeader.setOrientation(HORIZONTAL);
     popupHeader.setGravity(Gravity.CENTER_VERTICAL);
-    popupHeader.setPadding(dp(2), 0, 0, dp(10));
+    popupHeader.setPadding(dp(2), 0, dp(2), dp(10));
     LinearLayout titleCol = new LinearLayout(activity);
     titleCol.setOrientation(VERTICAL);
     TextView heading = text("添加照片", AppStyle.TYPE_TITLE, AppStyle.INK);
@@ -1552,14 +1917,6 @@ final class LightTablePage extends LinearLayout {
     subLp.topMargin = dp(2);
     titleCol.addView(sub, subLp);
     popupHeader.addView(titleCol, new LayoutParams(0, -2, 1));
-
-    TextView closeBtn = text("×", 18, AppStyle.MUTED);
-    closeBtn.setGravity(Gravity.CENTER);
-    closeBtn.setContentDescription("关闭添加照片面板");
-    closeBtn.setClickable(true);
-    closeBtn.setFocusable(true);
-    closeBtn.setOnClickListener(v -> closeAddPopup());
-    popupHeader.addView(closeBtn, new LayoutParams(dp(34), dp(34)));
     panel.addView(popupHeader, new LayoutParams(-1, -2));
 
     ScrollView scroll = new ScrollView(activity);
@@ -1682,14 +2039,14 @@ final class LightTablePage extends LinearLayout {
           cell.setClickable(false);
         }
         LinearLayout.LayoutParams cellParams = new LinearLayout.LayoutParams(0, -2, 1);
-        cellParams.bottomMargin = dp(8);
-        if (i % 2 == 0) cellParams.rightMargin = dp(4);
-        else cellParams.leftMargin = dp(4);
+        cellParams.bottomMargin = dp(10);
+        if (i % 2 == 0) cellParams.rightMargin = dp(5);
+        else cellParams.leftMargin = dp(5);
         row.addView(cell, cellParams);
       }
       if (visible.size() % 2 == 1 && row != null) {
         LinearLayout.LayoutParams spacerParams = new LinearLayout.LayoutParams(0, 1, 1);
-        spacerParams.leftMargin = dp(4);
+        spacerParams.leftMargin = dp(5);
         row.addView(new View(activity), spacerParams);
       }
     }
@@ -1721,14 +2078,18 @@ final class LightTablePage extends LinearLayout {
     addPopupView = panel;
     attachAddPopupForWidth(widthDp);
     if (headerAddButton != null) {
-      headerAddButton.setImageTintList(ColorStateList.valueOf(AppStyle.GOLD));
-      GradientDrawable activeBg = AppStyle.shape(activity, AppStyle.ACCENT_SOFT, 9f, false);
-      activeBg.setStroke(Math.max(1, dp(.85f)), AppStyle.GOLD);
-      headerAddButton.setBackground(
-          new RippleDrawable(
-              ColorStateList.valueOf(AppStyle.RIPPLE),
-              activeBg,
-              AppStyle.shape(activity, Color.WHITE, 9f, false)));
+      if (true) {
+        stylePlayTopSlot(headerAddButton, true, true);
+      } else {
+        headerAddButton.setImageTintList(ColorStateList.valueOf(AppStyle.GOLD));
+        GradientDrawable activeBg = AppStyle.shape(activity, AppStyle.ACCENT_SOFT, 9f, false);
+        activeBg.setStroke(Math.max(1, dp(.85f)), AppStyle.GOLD);
+        headerAddButton.setBackground(
+            new RippleDrawable(
+                ColorStateList.valueOf(AppStyle.RIPPLE),
+                activeBg,
+                AppStyle.shape(activity, Color.WHITE, 9f, false)));
+      }
     }
     for (Runnable task : pendingThumbLoads) task.run();
   }
@@ -1780,9 +2141,14 @@ final class LightTablePage extends LinearLayout {
     dialog.setCanceledOnTouchOutside(true);
     LinearLayout sheet = new LinearLayout(activity);
     sheet.setOrientation(VERTICAL);
-    sheet.setBackground(AppStyle.shape(activity, AppStyle.SURFACE, AppStyle.R_LARGE, true));
+    sheet.setBackground(
+        AppStyle.shape(
+            activity,
+            AppStyle.SURFACE,
+            UiPolishPolicy.sheetCornerRadiusDp(true),
+            true));
     sheet.setClipToOutline(true);
-    sheet.setPadding(dp(20), dp(22), dp(20), dp(14));
+    sheet.setPadding(dp(20), dp(true ? 24 : 22), dp(20), dp(14));
 
     LinearLayout title = new LinearLayout(activity);
     title.setGravity(Gravity.CENTER_VERTICAL);
@@ -2037,6 +2403,7 @@ final class LightTablePage extends LinearLayout {
       AppNotice.show(activity, "先添加照片");
       return;
     }
+    if (exportGate != null && !exportGate.allowExport()) return;
     if (canvas != null) canvas.finishSnapBackImmediately();
     showExportSheet();
   }
@@ -2089,9 +2456,14 @@ final class LightTablePage extends LinearLayout {
 
     LinearLayout sheet = new LinearLayout(activity);
     sheet.setOrientation(VERTICAL);
-    sheet.setBackground(AppStyle.shape(activity, AppStyle.SURFACE, AppStyle.R_LARGE, true));
+    sheet.setBackground(
+        AppStyle.shape(
+            activity,
+            AppStyle.SURFACE,
+            UiPolishPolicy.sheetCornerRadiusDp(true),
+            true));
     sheet.setClipToOutline(true);
-    sheet.setPadding(dp(20), dp(22), dp(20), dp(14));
+    sheet.setPadding(dp(20), dp(true ? 24 : 22), dp(20), dp(14));
 
     LinearLayout headerRow = new LinearLayout(activity);
     headerRow.setOrientation(HORIZONTAL);
@@ -2137,7 +2509,11 @@ final class LightTablePage extends LinearLayout {
     GradientDrawable previewClip = AppStyle.shape(activity, AppStyle.CONTROL, 8f, false);
     previewImage.setBackground(previewClip);
     previewImage.setClipToOutline(true);
-    previewImage.setElevation(dp(4));
+    if (true) {
+      AppStyle.applyPlayElevation(previewImage, 1.5f, 4f);
+    } else {
+      previewImage.setElevation(dp(4));
+    }
     previewWell.addView(
         previewImage, new FrameLayout.LayoutParams(previewW, previewH, Gravity.CENTER));
     body.addView(previewWell, new LayoutParams(-1, -2));
@@ -2392,7 +2768,9 @@ final class LightTablePage extends LinearLayout {
       List<RenderPiece> pieces,
       Runnable onFinished) {
     final long stamp = System.currentTimeMillis();
-    final File file = new File(activity.getCacheDir(), "Spektra_lighttable_" + stamp + ".jpg");
+    final String cachePrefix =
+        "Spektra_lighttable_";
+    final File file = new File(activity.getCacheDir(), cachePrefix + stamp + ".jpg");
     io.execute(
         () -> {
           ArrayList<RenderPiece> exportPieces = new ArrayList<>(pieces.size());
@@ -2452,7 +2830,8 @@ final class LightTablePage extends LinearLayout {
                   .getCacheDir()
                   .listFiles(
                       (dir, name) ->
-                          name.startsWith("Spektra_lighttable_")
+                          (name.startsWith("Spektra_Lighttable_")
+                                  || name.startsWith("Spektra_lighttable_"))
                               && name.endsWith(".jpg")
                               && !name.equals(file.getName()));
           if (staleExports != null) {
@@ -2471,7 +2850,9 @@ final class LightTablePage extends LinearLayout {
             ContentValues values = new ContentValues();
             values.put(
                 MediaStore.Images.Media.DISPLAY_NAME,
-                "Spektra_Lighttable_" + stamp + ".jpg");
+                "Spektra_Lighttable_"
+                    + stamp
+                    + ".jpg");
             values.put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg");
             values.put(
                 MediaStore.Images.Media.RELATIVE_PATH,
@@ -2533,6 +2914,28 @@ final class LightTablePage extends LinearLayout {
                   return;
                 }
                 String title = galleryOk ? "已导出观片台" : "未能保存到相册";
+                if (true) {
+                  PlayAlerts.exportReceipt(
+                      activity,
+                      galleryOk,
+                      title,
+                      galleryOk
+                          ? ("Pictures / " + activity.getString(R.string.app_name))
+                          : "导出成功 · 本地副本就绪",
+                      new String[][] {
+                        {"输出分辨率", width + " × " + height},
+                        {"格式深度", "JPEG 8-bit"}
+                      },
+                      galleryOk ? null : "未能保存到相册，可点下方按钮分享导出",
+                      "完成",
+                      null,
+                      "分享",
+                      () -> {
+                        if (cacheOk) shareTable(file);
+                        else AppNotice.show(activity, "图片已保存到相册");
+                      });
+                  return;
+                }
                 String detail =
                     (galleryOk
                             ? "已保存到 Pictures / " + activity.getString(R.string.app_name)
@@ -2565,8 +2968,11 @@ final class LightTablePage extends LinearLayout {
     share.putExtra(Intent.EXTRA_STREAM, uri);
     share.setClipData(android.content.ClipData.newRawUri("观片台", uri));
     share.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+    Intent chooser = Intent.createChooser(share, "分享观片台");
+    chooser.setClipData(android.content.ClipData.newRawUri("观片台", uri));
+    chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
     try {
-      activity.startActivity(Intent.createChooser(share, "分享观片台"));
+      activity.startActivity(chooser);
     } catch (Exception error) {
       AppNotice.show(activity, "没有可用的分享应用");
     }
@@ -2782,7 +3188,7 @@ final class LightTablePage extends LinearLayout {
     };
   }
 
-  private float clamp(float value, float lo, float hi) {
+  private static float clamp(float value, float lo, float hi) {
     return Math.max(lo, Math.min(hi, value));
   }
 
@@ -2830,7 +3236,7 @@ final class LightTablePage extends LinearLayout {
    * glass loupe overlays off the UI thread so dragging and 3x inspection stay at 60–120fps.
    */
   final class LightTableView extends View {
-    // Physical lightbox geometry in millimetres (portrait 2:3 = 140×210mm; foldable landscape 3:2 = 210×140mm).
+    // Physical lightbox geometry in millimetres (portrait 2:3 outer = 148.8×218.8mm; foldable landscape 3:2 = 218.8×148.8mm).
     private static final float HALF_SHORT_MM = 70.0f;
     private static final float HALF_LONG_MM = 105.0f;
     private static final float FRAME_W_MM = 4.4f;
@@ -2840,20 +3246,28 @@ final class LightTablePage extends LinearLayout {
     private static final float LOUPE_RIM_ZOOM = 1.80f;
     private static final float LOUPE_CORE_ZOOM = 2.85f;
 
-    private float halfWMm(boolean landscape) {
-      return landscape ? HALF_LONG_MM : HALF_SHORT_MM;
+    private float frameWMm() {
+      return true ? UiPolishPolicy.PLAY_LT_FRAME_W_MM : FRAME_W_MM;
     }
 
-    private float halfHMm(boolean landscape) {
-      return landscape ? HALF_SHORT_MM : HALF_LONG_MM;
+    private float innerRMm() {
+      return true ? UiPolishPolicy.PLAY_LT_INNER_R_MM : INNER_R_MM;
     }
 
     private float outWMm(boolean landscape) {
-      return halfWMm(landscape) + FRAME_W_MM;
+      return (landscape ? HALF_LONG_MM : HALF_SHORT_MM) + FRAME_W_MM;
     }
 
     private float outHMm(boolean landscape) {
-      return halfHMm(landscape) + FRAME_W_MM;
+      return (landscape ? HALF_SHORT_MM : HALF_LONG_MM) + FRAME_W_MM;
+    }
+
+    private float halfWMm(boolean landscape) {
+      return outWMm(landscape) - frameWMm();
+    }
+
+    private float halfHMm(boolean landscape) {
+      return outHMm(landscape) - frameWMm();
     }
 
     // Normalized Gaussian spread radii for hardware/software-identical layered soft drop shadows.
@@ -2879,6 +3293,10 @@ final class LightTablePage extends LinearLayout {
     private final Paint fallbackStrokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint fallbackDiffuserPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint lensFillBgPaint = new Paint();
+    private final Paint playRulerTickPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint playRulerTextPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint playInnerRimPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Path playRulerClipPath = new Path();
 
     private final Path loupeOuterPath = new Path();
     private final Path loupeInnerPath = new Path();
@@ -2939,6 +3357,13 @@ final class LightTablePage extends LinearLayout {
       fallbackDiffuserPaint.setColor(palette.fallbackDiffuser);
 
       lensFillBgPaint.setColor(palette.pageBg);
+
+      playRulerTickPaint.setStyle(Paint.Style.STROKE);
+      playRulerTickPaint.setStrokeCap(Paint.Cap.BUTT);
+      playRulerTextPaint.setTypeface(rulerFont);
+      playRulerTextPaint.setFontFeatureSettings("tnum");
+      playInnerRimPaint.setStyle(Paint.Style.STROKE);
+      playInnerRimPaint.setStrokeWidth(Math.max(1f, dp(.8f)));
 
       scaleDetector =
           new ScaleGestureDetector(
@@ -3013,16 +3438,17 @@ final class LightTablePage extends LinearLayout {
       if (Math.abs(lightLevel - cachedFilterLevel) < .002f) return;
       cachedFilterLevel = lightLevel;
       float gain, sat, warmAmt;
+      boolean playLightStudio = true && palette.lightMode;
       if (lightLevel >= .15f) {
         float t = (lightLevel - .15f) / .85f;
-        gain = .66f + .34f * t;
-        sat = .90f + .10f * t;
-        warmAmt = (1f - t) * .065f;
+        gain = playLightStudio ? (.95f + .05f * t) : (.66f + .34f * t);
+        sat = playLightStudio ? (.96f + .04f * t) : (.90f + .10f * t);
+        warmAmt = true ? 0f : (1f - t) * .065f;
       } else {
         float onFrac = lightLevel / .15f;
-        gain = .42f + .24f * onFrac;
-        sat = .74f + .16f * onFrac;
-        warmAmt = onFrac * .065f;
+        gain = playLightStudio ? (.94f + .01f * onFrac) : (.42f + .24f * onFrac);
+        sat = playLightStudio ? (.94f + .02f * onFrac) : (.74f + .16f * onFrac);
+        warmAmt = true ? 0f : onFrac * .065f;
       }
       lightColorMatrix.reset();
       lightSatMatrix.setSaturation(sat);
@@ -3041,7 +3467,7 @@ final class LightTablePage extends LinearLayout {
       float halfH = halfHMm(land);
       float outW = outWMm(land);
       float outH = outHMm(land);
-      float topPad = dp(8);
+      float topPad = dp(8) + (true ? Math.max(0, floatingHeaderHeightPx - dp(6)) : 0);
       float bottomReserve = dp(134);
       float availW = Math.max(1f, w - dp(28));
       float availH = Math.max(1f, h - topPad - bottomReserve);
@@ -3112,7 +3538,7 @@ final class LightTablePage extends LinearLayout {
                     bakePpm,
                     SPILL_MM,
                     bakeLandscape,
-                    true,
+                    !true,
                     rulerFont,
                     gen);
             if (bakedBackdrop == null || released || bakeGeneration.get() != gen) {
@@ -3177,7 +3603,7 @@ final class LightTablePage extends LinearLayout {
         float clipCy,
         float clipR) {
       float outerR = OUTER_R_MM * ppm * scaleFactor;
-      float innerR = INNER_R_MM * ppm * scaleFactor;
+      float innerR = innerRMm() * ppm * scaleFactor;
       if (bakedBackdrop != null && !bakedBackdrop.isRecycled()) {
         c.drawBitmap(bakedBackdrop, null, backdropRect, bitmapPaint);
       } else {
@@ -3190,28 +3616,80 @@ final class LightTablePage extends LinearLayout {
       if (lightLevel < .999f) {
         int dimRgb;
         float dimAlpha;
+        int lowRgb =
+            true
+                ? (palette.lightMode
+                    ? UiPolishPolicy.PLAY_LT_DIM_RGB_LIGHT
+                    : UiPolishPolicy.PLAY_LT_DIM_RGB_DARK)
+                : (palette.lightMode ? 0x9c968c : 0x1d1a15);
+        int offRgb =
+            true
+                ? (palette.lightMode
+                    ? UiPolishPolicy.PLAY_LT_OFF_RGB_LIGHT
+                    : UiPolishPolicy.PLAY_LT_OFF_RGB_DARK)
+                : (palette.lightMode ? 0xc4c4ca : 0x232327);
+        float maxMidAlpha =
+            true
+                ? (palette.lightMode ? .34f : .48f)
+                : (palette.lightMode ? .42f : .60f);
+        float maxOffAlpha =
+            true
+                ? (palette.lightMode ? .92f : .98f)
+                : (palette.lightMode ? .82f : .87f);
         if (lightLevel >= .15f) {
           float t = (lightLevel - .15f) / .85f;
-          dimRgb = palette.lightMode ? 0x9c968c : 0x1d1a15;
-          dimAlpha = (1f - (float) Math.pow(t, .85f)) * (palette.lightMode ? .42f : .60f);
+          dimRgb = lowRgb;
+          dimAlpha = (1f - (float) Math.pow(t, .85f)) * maxMidAlpha;
         } else {
           float onFrac = lightLevel / .15f;
-          int offRgb = palette.lightMode ? 0xc4c4ca : 0x232327;
-          int lowRgb = palette.lightMode ? 0x9c968c : 0x1d1a15;
-          int rr = Math.round(mix((offRgb >> 16) & 0xff, (lowRgb >> 16) & 0xff, onFrac));
-          int gg = Math.round(mix((offRgb >> 8) & 0xff, (lowRgb >> 8) & 0xff, onFrac));
-          int bb = Math.round(mix(offRgb & 0xff, lowRgb & 0xff, onFrac));
-          dimRgb = (rr << 16) | (gg << 8) | bb;
-          dimAlpha = mix(palette.lightMode ? .82f : .87f, palette.lightMode ? .42f : .60f, onFrac);
+          dimRgb = mixRgb(offRgb, lowRgb, onFrac);
+          dimAlpha = mix(maxOffAlpha, maxMidAlpha, onFrac);
         }
         diffuserDimPaint.setColor((Math.round(dimAlpha * 255f) << 24) | dimRgb);
         c.drawRoundRect(litRect, innerR, innerR, diffuserDimPaint);
+        if (true && !palette.lightMode && lightLevel < .20f) {
+          float rimAlpha = clamp((.20f - lightLevel) / .20f, 0f, 1f) * .32f;
+          playInnerRimPaint.setColor((Math.round(rimAlpha * 255f) << 24) | 0x62687c);
+          float insetPx = Math.max(.5f, playInnerRimPaint.getStrokeWidth() * .5f);
+          tmpRect.set(
+              litRect.left + insetPx,
+              litRect.top + insetPx,
+              litRect.right - insetPx,
+              litRect.bottom - insetPx);
+          c.drawRoundRect(tmpRect, Math.max(0f, innerR - insetPx), Math.max(0f, innerR - insetPx), playInnerRimPaint);
+        }
+      }
+
+      if (true) {
+        drawPlayEtchedRuler(
+            c,
+            litRect,
+            innerR,
+            ppm * scaleFactor,
+            halfWMm(landscapeMode),
+            halfHMm(landscapeMode),
+            lightLevel,
+            palette.lightMode,
+            playRulerTickPaint,
+            playRulerTextPaint,
+            playRulerClipPath);
       }
 
       if (table.isEmpty()) {
         if (!forLoupe) {
-          hintPaint.setAlpha(lightLevel < .15f ? 110 : 255);
-          String emptyHint = sources.isEmpty() ? "还没有导入照片" : "添加照片开始布置";
+          if (true) {
+            if (lightLevel < .15f) {
+              hintPaint.setColor(palette.lightMode ? 0xd83e4454 : 0xc29da3b4);
+            } else {
+              hintPaint.setColor(palette.hintText);
+            }
+          } else {
+            hintPaint.setAlpha(lightLevel < .15f ? 110 : 255);
+          }
+          String emptyHint =
+              true && sources.isEmpty()
+                  ? "还没有导入照片"
+                  : "添加照片开始布置";
           c.drawText(
               emptyHint,
               litRect.centerX(),
@@ -3316,16 +3794,28 @@ final class LightTablePage extends LinearLayout {
         // The larger foldable table needs a tighter, lighter shadow than the Compact table.
         float shadowScale = wideTable ? .78f : 1f;
         float shadowOpacity = wideTable ? .45f : 1f;
+        int softRgb =
+            true
+                ? UiPolishPolicy.PLAY_LT_SHADOW_RGB
+                : (lifted ? 0x20160c : 0x1c140c);
+        int contactRgb =
+            true
+                ? UiPolishPolicy.PLAY_LT_SHADOW_RGB
+                : (lifted ? 0x1a120a : 0x18110a);
+        float softAlpha =
+            true ? (lifted ? .16f : .11f) : (lifted ? .19f : .14f);
+        float contactAlpha =
+            true ? .10f : (lifted ? .12f : .13f);
         shadow(c, cx, cy, rotation, hw, hh, transmits,
             dp(lifted ? 3.25f : 1.1f) * scale * shadowScale,
             dp(lifted ? 7f : 2.4f) * scale * shadowScale,
             dp(lifted ? 20f : 12f) * scale * shadowScale,
-            lifted ? 0x20160c : 0x1c140c,
-            (lifted ? .19f : .14f) * shadowOpacity, SOFT_SHADOW_SPREAD);
+            softRgb,
+            softAlpha * shadowOpacity, SOFT_SHADOW_SPREAD);
         shadow(c, cx, cy, rotation, hw, hh, transmits, dp(.2f) * scale, dp(.5f) * scale,
             dp(lifted ? 4.2f : 3.2f) * scale * shadowScale,
-            lifted ? 0x1a120a : 0x18110a,
-            (lifted ? .12f : .13f) * shadowOpacity, CONTACT_SHADOW_SPREAD);
+            contactRgb,
+            contactAlpha * shadowOpacity, CONTACT_SHADOW_SPREAD);
 
         c.save();
         c.translate(cx, cy);
@@ -3470,7 +3960,11 @@ final class LightTablePage extends LinearLayout {
         return;
       }
       TablePhoto focus =
-          selected != null ? selected : (!table.isEmpty() ? table.get(table.size() - 1) : null);
+          selected != null
+              ? selected
+              : ((true && !table.isEmpty())
+                  ? table.get(table.size() - 1)
+                  : null);
       if (focus != null) {
         float pad = dp(8);
         float cw = Math.max(1f, diffuserRect.width() - pad * 2f);
@@ -3882,17 +4376,38 @@ final class LightTablePage extends LinearLayout {
               exportCy - halfH * exportPpm,
               exportCx + halfW * exportPpm,
               exportCy + halfH * exportPpm);
-      drawEtchedRuler(
-          c,
-          exportLit.left,
-          exportLit.top,
-          exportLit.width(),
-          exportLit.height(),
-          INNER_R_MM * exportPpm,
-          exportPpm,
-          halfW,
-          halfH,
-          rulerFont);
+      if (true) {
+        Paint tickPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        tickPaint.setStyle(Paint.Style.STROKE);
+        tickPaint.setStrokeCap(Paint.Cap.BUTT);
+        Paint numPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        numPaint.setTypeface(rulerFont);
+        numPaint.setFontFeatureSettings("tnum");
+        drawPlayEtchedRuler(
+            c,
+            exportLit,
+            innerRMm() * exportPpm,
+            exportPpm,
+            halfW,
+            halfH,
+            1f,
+            !isDark,
+            tickPaint,
+            numPaint,
+            new Path());
+      } else {
+        drawEtchedRuler(
+            c,
+            exportLit.left,
+            exportLit.top,
+            exportLit.width(),
+            exportLit.height(),
+            INNER_R_MM * exportPpm,
+            exportPpm,
+            halfW,
+            halfH,
+            rulerFont);
+      }
 
       // Deterministic physical scale independent of live view size / device density.
       float scaleFactor = exportPpm / (dp(1) * 2.57f);
@@ -3968,23 +4483,27 @@ final class LightTablePage extends LinearLayout {
       float iconY = Math.round(footCenterY - iconSize * .5f);
       float iconRadius = iconSize * .22f;
 
-      // Soft physical lift shadow under app icon.
-      c.save();
-      c.translate(iconX + iconSize * .5f, iconY + iconSize * .5f + iconSize * .08f);
-      drawLayeredShadow(
-          c,
-          iconSize * .46f,
-          iconSize * .46f,
-          iconSize * .16f,
-          isDark ? 0x00000000 : 0x0014141a,
-          isDark ? .55f : .18f,
-          SOFT_SHADOW_SPREAD,
-          localShadowPaint,
-          localRect);
-      c.restore();
+      // Soft physical lift shadow under app icon (direct edition only; Play poster uses crisp flat
+      // D50 mounting with hairline border so no boxy smudge appears around the bottom-left icon).
+      if (!true) {
+        c.save();
+        c.translate(iconX + iconSize * .5f, iconY + iconSize * .5f + iconSize * .08f);
+        drawLayeredShadow(
+            c,
+            iconSize * .46f,
+            iconSize * .46f,
+            iconSize * .16f,
+            isDark ? 0x00000000 : 0x0014141a,
+            isDark ? .55f : .18f,
+            SOFT_SHADOW_SPREAD,
+            localShadowPaint,
+            localRect);
+        c.restore();
+      }
 
       Bitmap logo =
-          BitmapFactory.decodeResource(activity.getResources(), R.drawable.ic_spektra_film_s_logo);
+          BitmapFactory.decodeResource(
+              activity.getResources(), R.drawable.ic_spektra_film_s_logo);
       localRect.set(iconX, iconY, iconX + iconSize, iconY + iconSize);
       if (logo != null) {
         c.save();
@@ -3995,10 +4514,10 @@ final class LightTablePage extends LinearLayout {
         c.restore();
         logo.recycle();
       }
-      if (isDark) {
+      if (isDark || true) {
         Paint border = new Paint(Paint.ANTI_ALIAS_FLAG);
         border.setStyle(Paint.Style.STROKE);
-        border.setColor(0x24ffffff);
+        border.setColor(isDark ? 0x24ffffff : 0x1814161e);
         border.setStrokeWidth(Math.max(1f, s * .0014f));
         c.drawRoundRect(localRect, iconRadius, iconRadius, border);
       }
@@ -4007,20 +4526,27 @@ final class LightTablePage extends LinearLayout {
       Paint titlePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
       titlePaint.setTypeface(AppStyle.typeface(activity, AppStyle.FONT_BOLD));
       titlePaint.setTextSize(s * .036f);
-      titlePaint.setColor(isDark ? 0xfff5f2ee : 0xff18181b);
+      titlePaint.setColor(
+          true
+              ? (isDark ? 0xfff4f5f8 : 0xff16181e)
+              : (isDark ? 0xfff5f2ee : 0xff18181b));
       titlePaint.setTextAlign(Paint.Align.LEFT);
-      String brandName = "SpektraLens";
+      String brandName = activity.getString(R.string.app_name);
       c.drawText(brandName, textX, footCenterY - s * .005f, titlePaint);
 
       Paint subPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
       subPaint.setTypeface(AppStyle.typeface(activity, AppStyle.FONT_REGULAR));
       subPaint.setTextSize(s * .0205f);
-      subPaint.setColor(isDark ? 0xff98909a : 0xff6a6a72);
+      subPaint.setColor(
+          true
+              ? (isDark ? 0xff969aa8 : 0xff626876)
+              : (isDark ? 0xff98909a : 0xff6a6a72));
       subPaint.setTextAlign(Paint.Align.LEFT);
-      c.drawText(POSTER_SLOGAN, textX, footCenterY + s * .026f, subPaint);
+      String sloganText = POSTER_SLOGAN;
+      c.drawText(sloganText, textX, footCenterY + s * .026f, subPaint);
 
       float leftBlockRight =
-          textX + Math.max(titlePaint.measureText(brandName), subPaint.measureText(POSTER_SLOGAN));
+          textX + Math.max(titlePaint.measureText(brandName), subPaint.measureText(sloganText));
 
       // Right: Option 1 contact-sheet film metadata stamp.
       ArrayList<String> filmLabels = new ArrayList<>();
@@ -4051,7 +4577,10 @@ final class LightTablePage extends LinearLayout {
       metaBotPaint.setTypeface(AppStyle.typeface(activity, AppStyle.FONT_MEDIUM));
       metaBotPaint.setFontFeatureSettings("tnum");
       metaBotPaint.setTextSize(s * .0185f);
-      metaBotPaint.setColor(isDark ? 0xff8b838e : 0xff7a7a84);
+      metaBotPaint.setColor(
+          true
+              ? (isDark ? 0xff8a8f9e : 0xff707684)
+              : (isDark ? 0xff8b838e : 0xff7a7a84));
       metaBotPaint.setTextAlign(Paint.Align.RIGHT);
       float botMeasured = metaBotPaint.measureText(botMeta);
       if (botMeasured > maxRightWidth && botMeasured > 0f) {
@@ -4069,6 +4598,23 @@ final class LightTablePage extends LinearLayout {
         boolean landscape,
         boolean isDark,
         int expectedPreviewGen) {
+      if (true) {
+        int topColor = isDark ? 0xff0e0f14 : 0xfff3f4f8;
+        int botColor = isDark ? 0xff08090c : 0xffeaecf0;
+        return bakePlayBackdropBitmap(
+            width,
+            height,
+            cx,
+            cy,
+            scalePpm,
+            landscape,
+            isDark,
+            true,
+            topColor,
+            botColor,
+            exportPreviewGen,
+            expectedPreviewGen);
+      }
       float halfW = halfWMm(landscape);
       float halfH = halfHMm(landscape);
       float outW = outWMm(landscape);
@@ -4230,7 +4776,7 @@ final class LightTablePage extends LinearLayout {
       }
     }
 
-  void release() {
+    void release() {
       finishSnapBackImmediately();
       bakeGeneration.incrementAndGet();
       recyclePrebaked();
@@ -4249,6 +4795,21 @@ final class LightTablePage extends LinearLayout {
         boolean includeRuler,
         Typeface font,
         int expectedGen) {
+      if (true) {
+        return bakePlayBackdropBitmap(
+            width,
+            height,
+            cx,
+            cy,
+            scalePpm,
+            landscape,
+            !palette.lightMode,
+            false,
+            palette.pageBg,
+            palette.pageBg,
+            bakeGeneration,
+            expectedGen);
+      }
       float halfW = halfWMm(landscape);
       float halfH = halfHMm(landscape);
       float outW = outWMm(landscape);
@@ -4421,9 +4982,11 @@ final class LightTablePage extends LinearLayout {
 
       int totalMmX = Math.round(halfW * 2f);
       int totalMmY = Math.round(halfH * 2f);
+      int startMm = UiPolishPolicy.lightTableRulerStartMm(true);
+      int endMarginMm = UiPolishPolicy.lightTableRulerEndMarginMm(true);
 
       // Top edge 1 / 5 / 10 mm etched ticks.
-      for (int mm = 5; mm <= totalMmX - 5; mm++) {
+      for (int mm = startMm; mm <= totalMmX - endMarginMm; mm++) {
         boolean isCm = (mm % 10 == 0);
         boolean isHalf = (mm % 5 == 0);
         float lenMm = isCm ? 4.4f : (isHalf ? 2.7f : 1.55f);
@@ -4434,7 +4997,7 @@ final class LightTablePage extends LinearLayout {
       }
 
       // Left edge 1 / 5 / 10 mm etched ticks.
-      for (int mm = 5; mm <= totalMmY - 5; mm++) {
+      for (int mm = startMm; mm <= totalMmY - endMarginMm; mm++) {
         boolean isCm = (mm % 10 == 0);
         boolean isHalf = (mm % 5 == 0);
         float lenMm = isCm ? 4.4f : (isHalf ? 2.7f : 1.55f);
@@ -4455,13 +5018,256 @@ final class LightTablePage extends LinearLayout {
       Paint.FontMetrics fm = numPaint.getFontMetrics();
       float topBaseline = litTop + 5.2f * scalePpm - fm.ascent;
       numPaint.setTextAlign(Paint.Align.CENTER);
-      for (int cm = 1; cm * 10 <= totalMmX - 5; cm++) {
+      for (int cm = 1; cm * 10 <= totalMmX - endMarginMm; cm++) {
         c.drawText(String.valueOf(cm), litLeft + cm * 10f * scalePpm, topBaseline, numPaint);
       }
 
       float midOffset = -(fm.ascent + fm.descent) * .5f;
       numPaint.setTextAlign(Paint.Align.LEFT);
-      for (int cm = 1; cm * 10 <= totalMmY - 5; cm++) {
+      for (int cm = 1; cm * 10 <= totalMmY - endMarginMm; cm++) {
+        c.drawText(
+            String.valueOf(cm),
+            litLeft + 5.4f * scalePpm,
+            litTop + cm * 10f * scalePpm + .2f * scalePpm + midOffset,
+            numPaint);
+      }
+
+      c.restore();
+    }
+
+    /**
+     * Play Plan A unified optical D50 backdrop baker shared by the live Light Table and Contact
+     * Sheet export posters: crisp 3.0mm porcelain (Studio White) or anodised obsidian (Darkroom)
+     * bezel, pure elliptical D50 diffuser with zero 45° creases or brown edge vignette.
+     */
+    private Bitmap bakePlayBackdropBitmap(
+        int width,
+        int height,
+        float cx,
+        float cy,
+        float scalePpm,
+        boolean landscape,
+        boolean isDark,
+        boolean isPoster,
+        int bgTopColor,
+        int bgBotColor,
+        AtomicInteger genCounter,
+        int expectedGen) {
+      float halfW = halfWMm(landscape);
+      float halfH = halfHMm(landscape);
+      float outW = outWMm(landscape);
+      float outH = outHMm(landscape);
+      float frameW = frameWMm();
+      float innerR = innerRMm();
+      int[] pixels = new int[width * height];
+      float[] diffuserRgb = new float[3];
+      float invPpm = 1f / scalePpm;
+      float pxMm = invPpm;
+      float invH = 1f / Math.max(1, height);
+      float topR = Color.red(bgTopColor) / 255f;
+      float topG = Color.green(bgTopColor) / 255f;
+      float topB = Color.blue(bgTopColor) / 255f;
+      float botR = Color.red(bgBotColor) / 255f;
+      float botG = Color.green(bgBotColor) / 255f;
+      float botB = Color.blue(bgBotColor) / 255f;
+
+      for (int y = 0; y < height; y++) {
+        if (released
+            || Thread.currentThread().isInterrupted()
+            || (expectedGen >= 0 && genCounter.get() != expectedGen)) {
+          return null;
+        }
+        float ty = y * invH;
+        float bgR = isPoster ? mix(topR, botR, ty) : topR;
+        float bgG = isPoster ? mix(topG, botG, ty) : topG;
+        float bgB = isPoster ? mix(topB, botB, ty) : topB;
+        float py = (y + .5f - cy) * invPpm;
+        float absPy = Math.abs(py);
+        float vy = clamp((py + outH) / (2f * outH), 0f, 1f);
+        int rowOffset = y * width;
+
+        for (int x = 0; x < width; x++) {
+          float px = (x + .5f - cx) * invPpm;
+          float absPx = Math.abs(px);
+          float dIn = sdRoundBoxAbs(absPx, absPy, halfW, halfH, innerR);
+
+          float r, g, b;
+          if (dIn < -pxMm) {
+            evalPlayDiffuserRgb(px, py, halfW, halfH, pxMm, -dIn, isDark, x, y, diffuserRgb);
+            r = diffuserRgb[0];
+            g = diffuserRgb[1];
+            b = diffuserRgb[2];
+          } else {
+            float dOut = sdRoundBoxAbs(absPx, absPy, outW, outH, OUTER_R_MM);
+            r = bgR;
+            g = bgG;
+            b = bgB;
+
+            // Crisp soft elevation shadow under Studio White chassis only (Darkroom stays spotless).
+            if (!isDark && dOut > -pxMm) {
+              float dSh = sdRoundBoxAbs(absPx, Math.abs(py - 1.6f), outW, outH, OUTER_R_MM);
+              if (dSh < 6.5f) {
+                float f = 1f - smoothstep(0f, 6.5f, Math.max(0f, dSh));
+                float shAlpha = (isPoster ? .068f : .056f) * f * f;
+                r = mix(r, .063f, shAlpha);
+                g = mix(g, .071f, shAlpha);
+                b = mix(b, .094f, shAlpha);
+              }
+            }
+
+            // Theme-adaptive 3.0mm precision chamfered housing.
+            if (dOut < pxMm && dIn > -pxMm) {
+              float u = clamp(-dOut / frameW, 0f, 1f);
+              float fr, fg, fb;
+              if (!isDark) {
+                fr = mix(.980f, .942f, vy);
+                fg = mix(.984f, .948f, vy);
+                fb = mix(.990f, .960f, vy);
+                float ridgeD = (u - .28f) / .18f;
+                float topGlow = .014f * (float) Math.exp(-ridgeD * ridgeD) * (1f - vy);
+                fr += topGlow;
+                fg += topGlow;
+                fb += topGlow;
+                if (u < .18f) {
+                  float bevel = 1f - smoothstep(0f, .18f, u);
+                  fr = mix(fr, .825f, bevel * .85f);
+                  fg = mix(fg, .839f, bevel * .85f);
+                  fb = mix(fb, .872f, bevel * .85f);
+                }
+                if (u > .84f) {
+                  float innerLip = smoothstep(.84f, 1.0f, u);
+                  fr = mix(fr, .848f, innerLip * .75f);
+                  fg = mix(fg, .860f, innerLip * .75f);
+                  fb = mix(fb, .890f, innerLip * .75f);
+                }
+              } else {
+                fr = mix(.184f, .118f, vy);
+                fg = mix(.196f, .125f, vy);
+                fb = mix(.239f, .157f, vy);
+                if (u < .20f) {
+                  float bevel = 1f - smoothstep(0f, .20f, u);
+                  float topWeight = 1f - .30f * vy;
+                  fr = mix(fr, .282f * topWeight, bevel * .85f);
+                  fg = mix(fg, .298f * topWeight, bevel * .85f);
+                  fb = mix(fb, .360f * topWeight, bevel * .85f);
+                }
+                if (u > .84f) {
+                  float innerGlow = smoothstep(.84f, 1.0f, u) * .032f;
+                  fr += innerGlow;
+                  fg += innerGlow * 1.02f;
+                  fb += innerGlow * 1.08f;
+                }
+              }
+              float frameCov = 1f - smoothstep(-pxMm, pxMm, dOut);
+              r = mix(r, clamp(fr, 0f, 1f), frameCov);
+              g = mix(g, clamp(fg, 0f, 1f), frameCov);
+              b = mix(b, clamp(fb, 0f, 1f), frameCov);
+            }
+
+            if (dIn < pxMm) {
+              evalPlayDiffuserRgb(
+                  px, py, halfW, halfH, pxMm, Math.max(-dIn, 0f), isDark, x, y, diffuserRgb);
+              float litCov = 1f - smoothstep(-pxMm, pxMm, dIn);
+              r = mix(r, diffuserRgb[0], litCov);
+              g = mix(g, diffuserRgb[1], litCov);
+              b = mix(b, diffuserRgb[2], litCov);
+            }
+          }
+
+          int ir = Math.round(clamp(r, 0f, 1f) * 255f);
+          int ig = Math.round(clamp(g, 0f, 1f) * 255f);
+          int ib = Math.round(clamp(b, 0f, 1f) * 255f);
+          pixels[rowOffset + x] = 0xff000000 | (ir << 16) | (ig << 8) | ib;
+        }
+      }
+
+      Bitmap bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+      bmp.setPixels(pixels, 0, width, 0, 0, width, height);
+      return bmp;
+    }
+
+    private void drawPlayEtchedRuler(
+        Canvas c,
+        RectF litRect,
+        float litR,
+        float scalePpm,
+        float halfW,
+        float halfH,
+        float lampLevel,
+        boolean lightMode,
+        Paint tickPaint,
+        Paint numPaint,
+        Path clipPath) {
+      c.save();
+      clipPath.rewind();
+      clipPath.addRoundRect(litRect, litR, litR, Path.Direction.CW);
+      c.clipPath(clipPath);
+
+      int cmColor, halfColor, mmColor, numColor;
+      if (lightMode) {
+        float dimT = clamp(1f - lampLevel, 0f, 1f);
+        cmColor = mixArgb(UiPolishPolicy.PLAY_LT_RULER_CM_LIT, 0xe8363c4c, dimT);
+        halfColor = mixArgb(UiPolishPolicy.PLAY_LT_RULER_HALF_LIT, 0xc6505666, dimT);
+        mmColor = mixArgb(UiPolishPolicy.PLAY_LT_RULER_MM_LIT, 0xa8646a7a, dimT);
+        numColor = mixArgb(UiPolishPolicy.PLAY_LT_RULER_NUM_LIT, 0xf02e3444, dimT);
+      } else if (lampLevel >= .15f) {
+        // Darkroom ON (15%..100%): track diffuser dimming smoothly so all tick tiers stay crisp.
+        float dimT = (float) Math.pow(clamp((1f - lampLevel) / .85f, 0f, 1f), .85f);
+        cmColor = mixArgb(UiPolishPolicy.PLAY_LT_RULER_CM_LIT, 0xeb2e3340, dimT);
+        halfColor = mixArgb(UiPolishPolicy.PLAY_LT_RULER_HALF_LIT, 0xc8444a58, dimT);
+        mmColor = mixArgb(UiPolishPolicy.PLAY_LT_RULER_MM_LIT, 0xaf565c6c, dimT);
+        numColor = mixArgb(UiPolishPolicy.PLAY_LT_RULER_NUM_LIT, 0xf0282c38, dimT);
+      } else {
+        // Darkroom Lamp OFF transition (15% -> 0%): blend to clean frosted silver.
+        float offT = clamp((.15f - lampLevel) / .15f, 0f, 1f);
+        cmColor = mixArgb(0xeb2e3340, UiPolishPolicy.PLAY_LT_RULER_CM_OFF_DARK, offT);
+        halfColor = mixArgb(0xc8444a58, UiPolishPolicy.PLAY_LT_RULER_HALF_OFF_DARK, offT);
+        mmColor = mixArgb(0xaf565c6c, UiPolishPolicy.PLAY_LT_RULER_MM_OFF_DARK, offT);
+        numColor = mixArgb(0xf0282c38, UiPolishPolicy.PLAY_LT_RULER_NUM_OFF_DARK, offT);
+      }
+
+      float litLeft = litRect.left;
+      float litTop = litRect.top;
+      int totalMmX = Math.round(halfW * 2f);
+      int totalMmY = Math.round(halfH * 2f);
+      int startMm = UiPolishPolicy.lightTableRulerStartMm(true);
+      int endMarginMm = UiPolishPolicy.lightTableRulerEndMarginMm(true);
+      float wCm = Math.max(.65f, .28f * scalePpm);
+      float wHalf = Math.max(.65f, .19f * scalePpm);
+      float wMm = Math.max(.65f, .13f * scalePpm);
+
+      for (int mm = startMm; mm <= totalMmX - endMarginMm; mm++) {
+        boolean isCm = (mm % 10 == 0);
+        boolean isHalf = (mm % 5 == 0);
+        float lenMm = isCm ? 4.4f : (isHalf ? 2.7f : 1.55f);
+        tickPaint.setColor(isCm ? cmColor : (isHalf ? halfColor : mmColor));
+        tickPaint.setStrokeWidth(isCm ? wCm : (isHalf ? wHalf : wMm));
+        float x = litLeft + mm * scalePpm;
+        c.drawLine(x, litTop, x, litTop + lenMm * scalePpm, tickPaint);
+      }
+
+      for (int mm = startMm; mm <= totalMmY - endMarginMm; mm++) {
+        boolean isCm = (mm % 10 == 0);
+        boolean isHalf = (mm % 5 == 0);
+        float lenMm = isCm ? 4.4f : (isHalf ? 2.7f : 1.55f);
+        tickPaint.setColor(isCm ? cmColor : (isHalf ? halfColor : mmColor));
+        tickPaint.setStrokeWidth(isCm ? wCm : (isHalf ? wHalf : wMm));
+        float y = litTop + mm * scalePpm;
+        c.drawLine(litLeft, y, litLeft + lenMm * scalePpm, y, tickPaint);
+      }
+
+      numPaint.setTextSize(Math.max(8f, 2.7f * scalePpm));
+      numPaint.setColor(numColor);
+      Paint.FontMetrics fm = numPaint.getFontMetrics();
+      float topBaseline = litTop + 5.2f * scalePpm - fm.ascent;
+      numPaint.setTextAlign(Paint.Align.CENTER);
+      for (int cm = 1; cm * 10 <= totalMmX - endMarginMm; cm++) {
+        c.drawText(String.valueOf(cm), litLeft + cm * 10f * scalePpm, topBaseline, numPaint);
+      }
+
+      float midOffset = -(fm.ascent + fm.descent) * .5f;
+      numPaint.setTextAlign(Paint.Align.LEFT);
+      for (int cm = 1; cm * 10 <= totalMmY - endMarginMm; cm++) {
         c.drawText(
             String.valueOf(cm),
             litLeft + 5.4f * scalePpm,
@@ -4624,6 +5430,44 @@ final class LightTablePage extends LinearLayout {
     return (ia << 24) | (ir << 16) | (ig << 8) | ib;
   }
 
+  private static void evalPlayDiffuserRgb(
+      float px,
+      float py,
+      float halfW,
+      float halfH,
+      float pxMm,
+      float inset,
+      boolean isDark,
+      int x,
+      int y,
+      float[] outRgb) {
+    float nx = px / halfW;
+    float ny = py / halfH;
+    float r2 = nx * nx + ny * ny;
+    float lum = 1.0f - .014f * r2;
+    float edgeT = Math.max(0f, Math.min(1f, r2 * .5f));
+    float seam =
+        inset < 1.6f * pxMm
+            ? (1f - (isDark ? .045f : .032f) * (1f - smoothstep(0f, 1.6f * pxMm, inset)))
+            : 1f;
+    float dither = (hash2(x, y) - .5f) * .0022f;
+    outRgb[0] = clamp(lum * mix(1.000f, .992f, edgeT) * seam + dither, 0f, 1f);
+    outRgb[1] = clamp(lum * mix(1.000f, .996f, edgeT) * seam + dither, 0f, 1f);
+    outRgb[2] = clamp(lum * seam + dither, 0f, 1f);
+  }
+
+  private static int mixRgb(int c0, int c1, float t) {
+    int rr = Math.round(mix((c0 >> 16) & 0xff, (c1 >> 16) & 0xff, t));
+    int gg = Math.round(mix((c0 >> 8) & 0xff, (c1 >> 8) & 0xff, t));
+    int bb = Math.round(mix(c0 & 0xff, c1 & 0xff, t));
+    return (rr << 16) | (gg << 8) | bb;
+  }
+
+  private static int mixArgb(int c0, int c1, float t) {
+    int aa = Math.round(mix((c0 >>> 24) & 0xff, (c1 >>> 24) & 0xff, t));
+    return (aa << 24) | mixRgb(c0, c1, t);
+  }
+
   private static float mix(float a, float b, float t) {
     return a + (b - a) * t;
   }
@@ -4668,6 +5512,8 @@ final class LightTablePage extends LinearLayout {
 
   /** Precision optical power icon button for Option B dimmer capsule. */
   private final class PowerSwitchView extends View {
+    private final Paint bgFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint bgStrokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final RectF arcRect = new RectF();
     private boolean on = true;
@@ -4676,7 +5522,10 @@ final class LightTablePage extends LinearLayout {
       super(context);
       setClickable(true);
       setFocusable(true);
-      setClipToOutline(true);
+      setClipToOutline(!true);
+      bgFillPaint.setStyle(Paint.Style.FILL);
+      bgStrokePaint.setStyle(Paint.Style.STROKE);
+      bgStrokePaint.setStrokeWidth(Math.max(1f, Math.round(dp(1f))));
       strokePaint.setStyle(Paint.Style.STROKE);
       strokePaint.setStrokeCap(Paint.Cap.ROUND);
       strokePaint.setStrokeWidth(dp(1.85f));
@@ -4691,6 +5540,15 @@ final class LightTablePage extends LinearLayout {
     }
 
     private void applyBackground() {
+      if (true) {
+        // Draw the circular fill and crisp 1dp border directly in onDraw() so hardware
+        // clipToOutline never flattens or clips the circular stroke at N/S/E/W edges.
+        GradientDrawable mask = new GradientDrawable();
+        mask.setShape(GradientDrawable.OVAL);
+        mask.setColor(Color.WHITE);
+        setBackground(new RippleDrawable(ColorStateList.valueOf(AppStyle.RIPPLE), null, mask));
+        return;
+      }
       GradientDrawable bg =
           AppStyle.shape(
               getContext(), on ? AppStyle.ACCENT_SOFT : AppStyle.CONTROL, 9f, false);
@@ -4708,6 +5566,16 @@ final class LightTablePage extends LinearLayout {
       super.onDraw(canvas);
       float cx = getWidth() * .5f;
       float cy = getHeight() * .5f;
+      if (true) {
+        float halfStroke = bgStrokePaint.getStrokeWidth() * .5f;
+        float bgR = Math.min(cx, cy) - halfStroke - 0.5f;
+        if (bgR > 0f) {
+          bgFillPaint.setColor(on ? AppStyle.ACCENT_SOFT : AppStyle.CONTROL);
+          canvas.drawCircle(cx, cy, bgR, bgFillPaint);
+          bgStrokePaint.setColor(on ? AppStyle.ACCENT_BORDER : AppStyle.OUTLINE);
+          canvas.drawCircle(cx, cy, bgR, bgStrokePaint);
+        }
+      }
       float r = dp(5.4f);
       strokePaint.setColor(on ? AppStyle.GOLD : AppStyle.MUTED);
       arcRect.set(cx - r, cy - r + dp(.6f), cx + r, cy + r + dp(.6f));
@@ -4745,7 +5613,8 @@ final class LightTablePage extends LinearLayout {
       if (this.on == on && this.brightness == brightness) return;
       this.on = on;
       this.brightness = brightness;
-      setContentDescription(on ? ("观片台亮度 " + brightness + "%") : "观片台灯光已关闭");
+      setContentDescription(
+          on ? ("观片台亮度" + " " + brightness + "%") : "观片台灯光已关闭");
       invalidate();
     }
 
@@ -4782,10 +5651,19 @@ final class LightTablePage extends LinearLayout {
       float midY = h * .5f;
       float tickHalf = dp(5f);
 
-      // Subtle horizontal center baseline
+      // Subtle horizontal center baseline + warm vermilion active segment (Play polish)
       linePaint.setColor(AppStyle.withAlpha(AppStyle.MUTED, .22f));
       linePaint.setStrokeWidth(Math.max(1f, dp(.8f)));
       canvas.drawLine(startX, midY, endX, midY, linePaint);
+
+      float frac = clamp((brightness - MIN_BRIGHTNESS) / (float) (MAX_BRIGHTNESS - MIN_BRIGHTNESS), 0f, 1f);
+      float thumbCx = startX + (endX - startX) * frac;
+      float alphaScale = on ? 1f : .42f;
+      if (true && thumbCx > startX + 1f) {
+        linePaint.setColor(AppStyle.withAlpha(AppStyle.GOLD, on ? .72f : .30f));
+        linePaint.setStrokeWidth(Math.max(1.5f, dp(1.6f)));
+        canvas.drawLine(startX, midY, thumbCx, midY, linePaint);
+      }
 
       // Evenly spaced precision vertical ticks
       linePaint.setColor(AppStyle.withAlpha(AppStyle.MUTED, .44f));
@@ -4796,12 +5674,9 @@ final class LightTablePage extends LinearLayout {
       }
 
       // Precision thumb with central vermilion optical needle
-      float frac = clamp((brightness - MIN_BRIGHTNESS) / (float) (MAX_BRIGHTNESS - MIN_BRIGHTNESS), 0f, 1f);
-      float thumbCx = startX + (endX - startX) * frac;
       float thumbW = dp(14f);
       float thumbH = dp(18f);
       float thumbR = dp(4f);
-      float alphaScale = on ? 1f : .42f;
 
       thumbRect.set(thumbCx - thumbW * .5f, midY - thumbH * .5f, thumbCx + thumbW * .5f, midY + thumbH * .5f);
       thumbFillPaint.setColor(AppStyle.SLIDER_THUMB_BG);

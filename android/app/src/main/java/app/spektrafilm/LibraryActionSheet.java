@@ -7,16 +7,12 @@ import android.app.Dialog;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Rect;
-import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.view.Gravity;
-import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
-import android.view.WindowManager;
 import android.view.accessibility.AccessibilityNodeInfo;
-import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -107,33 +103,52 @@ final class LibraryActionSheet extends Dialog {
   private void build(List<ActionItem> items) {
     root.setTag("library.actions.surface");
     root.setAccessibilityPaneTitle("更多操作");
-    root.setBackground(AppStyle.shape(getContext(), AppStyle.SURFACE, AppStyle.R_LARGE, true));
+    root.setBackground(
+        AppStyle.shape(
+            getContext(),
+            AppStyle.SURFACE,
+            UiPolishPolicy.sheetCornerRadiusDp(true),
+            true));
     root.setClipToOutline(true);
 
     LinearLayout header = new LinearLayout(getContext());
     header.setTag("library.actions.header");
     header.setGravity(Gravity.CENTER_VERTICAL);
     header.setMinimumHeight(dp(62));
-    header.setPadding(dp(18), dp(10), dp(12), dp(8));
+    header.setPadding(
+        dp(18),
+        dp(true ? 24 : 18),
+        true ? dp(14) : dp(12),
+        dp(8));
     TextView title = text("更多操作", AppStyle.TYPE_HEADING, AppStyle.INK);
     title.setGravity(Gravity.CENTER_VERTICAL);
     AppStyle.setTypeface(title, AppStyle.FONT_SEMIBOLD);
     title.setAccessibilityHeading(true);
     header.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
 
-    TextView cancel = text("取消", AppStyle.TYPE_BODY, AppStyle.MUTED);
-    cancel.setTag("library.actions.cancel");
-    cancel.setGravity(Gravity.CENTER);
-    cancel.setMinWidth(dp(54));
-    cancel.setMinHeight(dp(AppStyle.TOUCH_MIN));
-    cancel.setPadding(dp(10), dp(4), dp(10), dp(4));
-    AppStyle.pillAction(cancel, AppStyle.MUTED, Color.TRANSPARENT);
-    AppStyle.setTypeface(cancel, AppStyle.FONT_MEDIUM);
-    buttonSemantics(cancel);
-    cancel.setOnClickListener(view -> dismiss());
-    LinearLayout.LayoutParams cancelParams = new LinearLayout.LayoutParams(-2, -2);
-    cancelParams.leftMargin = dp(8);
-    header.addView(cancel, cancelParams);
+    if (true) {
+      TextView cancel =
+          PlayModalChrome.closeCircleButton(getContext(), "library.actions.cancel", this::dismiss);
+      LinearLayout.LayoutParams cancelParams =
+          new LinearLayout.LayoutParams(
+              dp(UiPolishPolicy.PLAY_TOP_TOUCH_DP), dp(UiPolishPolicy.PLAY_TOP_TOUCH_DP));
+      cancelParams.leftMargin = dp(8);
+      header.addView(cancel, cancelParams);
+    } else {
+      TextView cancel = text("取消", AppStyle.TYPE_BODY, AppStyle.MUTED);
+      cancel.setTag("library.actions.cancel");
+      cancel.setGravity(Gravity.CENTER);
+      cancel.setMinWidth(dp(54));
+      cancel.setMinHeight(dp(AppStyle.TOUCH_MIN));
+      cancel.setPadding(dp(10), dp(4), dp(10), dp(4));
+      AppStyle.pillAction(cancel, AppStyle.MUTED, Color.TRANSPARENT);
+      AppStyle.setTypeface(cancel, AppStyle.FONT_MEDIUM);
+      buttonSemantics(cancel);
+      cancel.setOnClickListener(view -> dismiss());
+      LinearLayout.LayoutParams cancelParams = new LinearLayout.LayoutParams(-2, -2);
+      cancelParams.leftMargin = dp(8);
+      header.addView(cancel, cancelParams);
+    }
     root.addView(header, new ViewGroup.LayoutParams(-1, -2));
 
     ScrollView scroll = new ScrollView(getContext());

@@ -14,6 +14,7 @@ import android.view.animation.LinearInterpolator;
  */
 final class ImportProgressDrawable extends Drawable {
   private final boolean compactTrack;
+  private final PlayImportRail play;
   private final Paint background = new Paint(Paint.ANTI_ALIAS_FLAG);
   private final Paint ticks = new Paint(Paint.ANTI_ALIAS_FLAG);
   private final Paint wash = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -51,6 +52,7 @@ final class ImportProgressDrawable extends Drawable {
 
   private ImportProgressDrawable(Context context, boolean compactTrack) {
     this.compactTrack = compactTrack;
+    play = true && !compactTrack ? new PlayImportRail(context) : null;
     density = context.getResources().getDisplayMetrics().density;
     outline.setStyle(Paint.Style.STROKE);
     outline.setStrokeWidth(Math.max(1f, density * (compactTrack ? .75f : .9f)));
@@ -88,7 +90,15 @@ final class ImportProgressDrawable extends Drawable {
 
   void setFraction(float value) {
     fraction = Math.max(0f, Math.min(1f, value));
+    if (play != null) play.moveTo(this, fraction, animating);
     invalidateSelf();
+  }
+
+  void setPreview(Bitmap thumbnail) {
+    if (play != null) {
+      play.preview = thumbnail;
+      invalidateSelf();
+    }
   }
 
   void setAnimating(boolean running) {
@@ -97,6 +107,10 @@ final class ImportProgressDrawable extends Drawable {
   }
 
   private void updateAnimation() {
+    if (play != null) {
+      if (!animating || !isVisible()) play.moveTo(this, fraction, false);
+      return;
+    }
     boolean motion = animating && isVisible() && ValueAnimator.areAnimatorsEnabled();
     if (motion && animator == null) {
       animator = ValueAnimator.ofFloat(0f, 1f);
@@ -241,6 +255,10 @@ final class ImportProgressDrawable extends Drawable {
   @Override
   public void draw(Canvas canvas) {
     if (bounds.isEmpty()) return;
+    if (play != null) {
+      play.draw(canvas, bounds, cornerRadius(bounds.width(), bounds.height()), masterAlpha);
+      return;
+    }
     syncTheme(false);
     ensureStaticShaders();
 

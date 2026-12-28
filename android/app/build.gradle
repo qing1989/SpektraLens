@@ -38,8 +38,8 @@ android {
         applicationId testBuild ? 'app.spektrafilm.test' : 'app.spektrafilm'
         minSdk 29
         targetSdk 35
-        versionCode 46
-        versionName '0.7.9'
+        versionCode 47
+        versionName '0.8.0'
         if (testBuild) versionNameSuffix '-test'
         manifestPlaceholders = [
             appLabel: testBuild ? 'SpektraLens Test' : '@string/app_name'
@@ -238,6 +238,25 @@ tasks.register('testLibraryPolicy', JavaExec) {
     mainClass = 'app.spektrafilm.LibraryPolicyTest'
 }
 tasks.named('check').configure { dependsOn 'testLibraryPolicy' }
+
+def batchExportTestClasses = layout.buildDirectory.dir('batch-export-tests')
+tasks.register('compileBatchExportTests', JavaCompile) {
+    source 'src/main/java/app/spektrafilm/ExportOptions.java',
+            'src/main/java/app/spektrafilm/BatchExportPolicy.java',
+            'src/main/java/app/spektrafilm/BatchExportQueue.java',
+            'src/test/java/app/spektrafilm/BatchExportTest.java'
+    classpath = files()
+    destinationDirectory = batchExportTestClasses
+    sourceCompatibility = '17'
+    targetCompatibility = '17'
+    options.encoding = 'UTF-8'
+}
+tasks.register('testBatchExport', JavaExec) {
+    dependsOn 'compileBatchExportTests'
+    classpath = files(batchExportTestClasses)
+    mainClass = 'app.spektrafilm.BatchExportTest'
+}
+tasks.named('check').configure { dependsOn 'testBatchExport' }
 
 def galleryPagingTestClasses = layout.buildDirectory.dir('gallery-paging-tests')
 tasks.register('compileGalleryPagingTests', JavaCompile) {

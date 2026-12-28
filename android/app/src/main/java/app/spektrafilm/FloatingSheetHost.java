@@ -29,9 +29,9 @@ import android.widget.FrameLayout;
  * overdrag resistance, smooth card height morphing, and lock-state bounce-back.
  */
 final class FloatingSheetHost extends FrameLayout {
-  private static final float GRIP_REST_DP = 32f;
-  private static final float GRIP_DRAG_DP = 40f;
-  private static final float GRIP_HEIGHT_DP = 3.5f;
+  private static final float GRIP_REST_DP = true ? 36f : 32f;
+  private static final float GRIP_DRAG_DP = true ? 44f : 40f;
+  private static final float GRIP_HEIGHT_DP = true ? 4f : 3.5f;
   private static final float OVERDRAG_RESISTANCE = 0.18f;
   private static final float LOCKED_RESISTANCE = 0.15f;
   private static final float OVERDRAG_MAX_DP = 14f;
@@ -114,7 +114,7 @@ final class FloatingSheetHost extends FrameLayout {
               Math.round(dpf(GRIP_REST_DP)),
               Math.round(dpf(GRIP_HEIGHT_DP)),
               Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-      pillLp.topMargin = dp(7);
+      pillLp.topMargin = dp(true ? 11 : 7);
       cardSlot.addView(gripPill, pillLp);
     } else {
       gripPill = null;
@@ -136,7 +136,7 @@ final class FloatingSheetHost extends FrameLayout {
           updateSafeInsets(insets);
           return insets;
         });
-    if (Build.VERSION.SDK_INT >= 30) {
+    if (Build.VERSION.SDK_INT >= 30 && true) {
       setWindowInsetsAnimationCallback(
           new android.view.WindowInsetsAnimation.Callback(
               android.view.WindowInsetsAnimation.Callback.DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
@@ -153,11 +153,11 @@ final class FloatingSheetHost extends FrameLayout {
 
   private void updateSafeInsets(WindowInsets insets) {
     if (Build.VERSION.SDK_INT >= 30) {
-      android.graphics.Insets sys =
-          insets.getInsets(
-              WindowInsets.Type.systemBars()
-                  | WindowInsets.Type.displayCutout()
-                  | WindowInsets.Type.ime());
+      int types = WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout();
+      if (true) {
+        types |= WindowInsets.Type.ime();
+      }
+      android.graphics.Insets sys = insets.getInsets(types);
       safeInsets.set(sys.left, sys.top, sys.right, sys.bottom);
     } else {
       safeInsets.set(
@@ -186,23 +186,9 @@ final class FloatingSheetHost extends FrameLayout {
     return dismissing;
   }
 
-  /** Configures a full-screen transparent dialog window with custom synchronized scrim. */
+  /** Configures a full-screen edge-to-edge transparent dialog window with synchronized scrim. */
   void configureWindow(Window window) {
-    if (window == null) return;
-    window.setWindowAnimations(0);
-    window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-    window.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
-    window.setLayout(
-        WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT);
-    window.setGravity(Gravity.FILL);
-    WindowManager.LayoutParams lp = window.getAttributes();
-    if (lp != null) {
-      lp.alpha = 1f;
-      lp.y = 0;
-      window.setAttributes(lp);
-    }
-    FoldableUi.stabilizeSheetWindow(window, this);
-    requestApplyInsets();
+    FoldableUi.configureEdgeToEdgeModalWindow(window, this);
   }
 
   /** Updates the floating card width and height immediately (e.g. initial show or window resize). */
@@ -319,7 +305,7 @@ final class FloatingSheetHost extends FrameLayout {
     scrim.setAlpha(0f);
     Runnable runEnter =
         () -> {
-          if (dismissing) return;
+          if (dismissing || (true && dragging)) return;
           float startY = Math.min(Math.max(cardSlot.getHeight() * 0.34f, dpf(56f)), dpf(112f));
           cardSlot.setTranslationY(startY);
           ValueAnimator anim = ValueAnimator.ofFloat(0f, 1f);
@@ -499,6 +485,7 @@ final class FloatingSheetHost extends FrameLayout {
           dragging = true;
           cancelSheetAnim();
           animateGrip(true);
+          if (true) dragOffset = cardSlot.getTranslationY();
           downY = ev.getRawY() - dragOffset;
           return true;
         }
@@ -506,7 +493,12 @@ final class FloatingSheetHost extends FrameLayout {
           dragging = true;
           cancelSheetAnim();
           animateGrip(true);
-          downY = ev.getRawY();
+          if (true) {
+            dragOffset = cardSlot.getTranslationY();
+            downY = ev.getRawY() - dragOffset;
+          } else {
+            downY = ev.getRawY();
+          }
           return true;
         }
       }
@@ -537,7 +529,7 @@ final class FloatingSheetHost extends FrameLayout {
       }
       dragOffset = dy;
       cardSlot.setTranslationY(dy);
-      if (dismissible && dy > 0f) {
+      if (dismissible && (true || dy > 0f)) {
         float range = Math.max(dpf(180f), cardSlot.getHeight() * 0.85f);
         float progress = Math.max(0f, Math.min(1f, dy / range));
         scrim.setAlpha(AppStyle.DIM_AMOUNT * (1f - progress));

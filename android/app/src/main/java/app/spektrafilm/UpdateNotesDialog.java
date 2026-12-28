@@ -46,7 +46,7 @@ final class UpdateNotesDialog extends Dialog {
     setCanceledOnTouchOutside(true);
     root = new BodyAndActions();
     root.setTag("update.dialog");
-    AppStyle.surface(root, AppStyle.SURFACE, AppStyle.R_LARGE, true);
+    AppStyle.surface(root, AppStyle.SURFACE, UiPolishPolicy.PLAY_SHEET_R_DP, true);
 
     ScrollView scroll = new ScrollView(getContext());
     scroll.setTag("update.scroll");
@@ -73,14 +73,11 @@ final class UpdateNotesDialog extends Dialog {
           text(
               String.format(Locale.CHINA, "%.1f MiB", manifest.sizeBytes / 1048576.0),
               AppStyle.TYPE_MICRO,
-              AppStyle.GOLD);
+              AppStyle.playOpticalAccentPillInk());
       AppStyle.setNumericTypeface(sizePill);
       AppStyle.setTypeface(sizePill, AppStyle.FONT_SEMIBOLD);
       sizePill.setPadding(dp(10), dp(4), dp(10), dp(4));
-      android.graphics.drawable.GradientDrawable pillBg =
-          AppStyle.shape(getContext(), AppStyle.ACCENT_SOFT, 7f, false);
-      pillBg.setStroke(Math.max(1, dp(.85f)), AppStyle.ACCENT_BORDER);
-      sizePill.setBackground(pillBg);
+      sizePill.setBackground(AppStyle.playOpticalAccentPill(getContext(), 7f));
       topRow.addView(sizePill, new LinearLayout.LayoutParams(-2, -2));
     }
     body.addView(topRow, new LinearLayout.LayoutParams(-1, -2));

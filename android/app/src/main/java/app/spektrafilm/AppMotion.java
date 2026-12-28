@@ -35,6 +35,9 @@ final class AppMotion {
   static final long DIALOG_ENTER_MS = 180L;
   static final long DIALOG_EXIT_MS = 135L;
 
+  static final long PLAY_TAB_MS = 175L;
+  static final long PLAY_PANEL_MS = 205L;
+  static final long PLAY_STEP_PULSE_MS = 145L;
   static final long TAB_SLIDE_MS = 210L;
   static final long CONTENT_SWAP_MS = 130L;
 

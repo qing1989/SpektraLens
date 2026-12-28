@@ -170,6 +170,7 @@ public final class ImportPipelineInstrumentedTest
 
   private void startSlowImport() throws Exception {
     activity = getActivity();
+    String authority = getInstrumentation().getContext().getPackageName() + ".slow-import";
     getInstrumentation()
         .runOnMainSync(
             () -> {
@@ -177,7 +178,7 @@ public final class ImportPipelineInstrumentedTest
                 call(
                     "importUri",
                     new Class<?>[] {Uri.class},
-                    Uri.parse("content://app.spektrafilm.test.slow-import/photo"));
+                    Uri.parse("content://" + authority + "/photo"));
               } catch (Exception e) {
                 throw new RuntimeException(e);
               }

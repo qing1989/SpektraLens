@@ -2,8 +2,8 @@
 
 **把一间光谱胶片实验室装进口袋。**
 
-[![版本](https://img.shields.io/badge/version-0.7.9-f0523d?style=flat-square)](CHANGELOG.md)
-[![下载](https://img.shields.io/badge/download-APK%20v0.7.9-2ea44f?style=flat-square&logo=android&logoColor=white)](https://github.com/qing1989/SpektraLens/releases/latest)
+[![版本](https://img.shields.io/badge/version-0.8.0-f0523d?style=flat-square)](CHANGELOG.md)
+[![下载](https://img.shields.io/badge/download-APK%20v0.8.0-2ea44f?style=flat-square&logo=android&logoColor=white)](https://github.com/qing1989/SpektraLens/releases/latest)
 [![平台](https://img.shields.io/badge/Android-10%2B-3ddc84?style=flat-square&logo=android&logoColor=white)](#兼容性)
 [![渲染](https://img.shields.io/badge/Vulkan-GPU%20%2B%20CPU%20%E5%9B%9E%E9%80%80-4a90d9?style=flat-square)](#工作原理)
 [![离线](https://img.shields.io/badge/100%25-%E6%9C%AC%E5%9C%B0%E6%98%BE%E5%BD%B1-8a8a8a?style=flat-square)](#为什么不是滤镜)
@@ -107,8 +107,8 @@ RAW 解码、光谱显影、相纸印相、裁切调色、颗粒与光晕合成�
 **照片库与批量操作**
 
 - 极简 1:1 方格画廊（直板 2 列 / 折叠屏 3–4 列），支持「全部 / 收藏」快速筛选；最近导入或确认保存的照片自动置顶，未保存退出保留原位
-- 从系统相册或文件选择器多选导入 JPG / PNG / HEIC / HEIF 及 DNG / ARW / CR2 / CR3 / NEF / RAF / ORF / RW2 等主流相机 RAW，单次最多 20 张；超大相册按 400 行分页加载，不阻塞界面；HEIC / JPEG 动态照片自动提取静态帧
-- 照片管理支持全选 / 取消选择与批量删除，删除先写库、失败整体回滚；收藏状态与编辑记录持久化
+- 从系统相册或文件选择器多选导入 JPG / PNG / HEIC / HEIF 及 DNG / ARW / CR2 / CR3 / NEF / RAF / ORF / RW2 等主流相机 RAW，单次最多 99 张；超大相册按 400 行分页加载，不阻塞界面；HEIC / JPEG 动态照片自动提取静态帧
+- 照片管理支持全选 / 取消选择、批量导出（单批最多 20 张 JPEG，支持 95% / 90% / 85% 三档画质、断点续导与失败重试）与批量删除，删除先写库、失败整体回滚；收藏状态与编辑记录持久化
 - 长按照片打开操作面板：开始 / 再次编辑、复制参数、单张粘贴、批量粘贴（上限 20 张）、收藏、直接导出、删除
 
 **裁切、显影与调色**

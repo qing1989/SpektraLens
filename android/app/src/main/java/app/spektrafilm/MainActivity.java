@@ -52,7 +52,7 @@ public final class MainActivity extends Activity {
     LINE = AppStyle.OUTLINE;
     DISABLED_ICON = AppStyle.DISABLED;
   }
-  private static final int MAX_BATCH_IMPORT = 20;
+  static final int MAX_BATCH_IMPORT = PhotoFormatPolicy.MAX_BATCH_IMPORT;
   private static final int REQUEST_IMPORT_FILES = 42;
   private static final PathInterpolator EDITOR_EASING = new PathInterpolator(.2f, 0f, 0f, 1f);
   private static final int GALLERY_WARM_COUNT = 9;
@@ -99,8 +99,19 @@ public final class MainActivity extends Activity {
   private FrameLayout homeTabHost;
   private FrameLayout homeNav;
   private View homeNavIndicator;
+  private PlayHomeNavRow playHomeNavRow;
   private int homeNavSlotWidth;
+  private int systemBarBottomPx;
+  private int imeBottomPx;
   private View settingsNavDot;
+  private static final int[] HOME_NAV_ICONS = {
+    R.drawable.ic_ui_nav_home, R.drawable.ic_ui_nav_lighttable, R.drawable.ic_ui_nav_settings
+  };
+  private static final int[] HOME_NAV_ACTIVE_ICONS = {
+    R.drawable.ic_ui_nav_home_active,
+    R.drawable.ic_ui_nav_lighttable_active,
+    R.drawable.ic_ui_nav_settings_active
+  };
   private final NavTabSlot[] homeNavSlots = new NavTabSlot[HomeTab.values().length];
   private HomeTab activeHomeTab = HomeTab.HOME;
   private boolean homeNavSuppressedByTab;
@@ -225,7 +236,7 @@ public final class MainActivity extends Activity {
   private final Runnable edgeRefreshRunnable = this::pumpEdgeThumbs;
   private TextView frameCurrentStyleView;
   private View frameWidthSection, frameNumberSection, frameCaptionSection;
-  private TextView gradeColorResetBtn, gradeSharpenResetBtn;
+  private View gradeColorResetBtn, gradeSharpenResetBtn;
   private View vignetteRangeBox, sharpenDetailBox;
   /** Last border-sample batch timing, surfaced in 处理诊断 so it can be read on device. */
   private volatile String edgeTiming = "边框样张：尚无记录";
@@ -312,7 +323,7 @@ public final class MainActivity extends Activity {
   private volatile boolean editorSourceLoading;
   /** One owned, 1024px raster preview from the latest successful import, waiting to be opened. */
   private LoadedPhoto importedEditorPreview;
-  private boolean ready, comparing;
+  private boolean ready, comparing, batchImportKeepAwake;
   private volatile boolean exporting, batchImportRunning;
   private String filename = "胶片边缘 · 示例照片";
   private Runnable pending;
@@ -324,22 +335,23 @@ public final class MainActivity extends Activity {
   private LinearLayout homeScreen, editorScreen, panel, filmCards, historyList;
   private SlidingTabBar tabRow;
   private FrameLayout homeStage, homeHeroBox, homeNavPill, editorMetaRow;
-  private FrameLayout homeEmptyImportHost, homePopulatedImportHost;
-  private LinearLayout homeContent, homeTopActions, homeEmptyWelcome, homePopulatedSection;
-  private LinearLayout homeFilterBar, homeSelectionHeader;
+  private FrameLayout homeFloatingHeader, homeEmptyImportHost, homePopulatedImportHost, homePopulatedImportRow;
+  private LinearLayout homeFloatingHeaderInner, homeHead, homeContent, homeTopActions, homeEmptyWelcome, homePopulatedSection;
+  private LinearLayout homeFilterRow, homeFrameCounterRow, homeFilterBar, homeSelectionHeader;
   private ImageView homeHero;
-  private TextView homeLogo, homeSlogan, homeTopImportButton;
+  private TextView homeTitle, homeSlogan, homeTopImportButton, homeFrameCounter, homeSelectionClose;
   private TextView homeFilterAll, homeFilterFavorites;
   private TextView homeImportCancel, homePrivacyView;
   private ImportButtonLayout homeImportSlot;
   private ImportProgressDrawable homeImportProgress;
   private HomePhotoImages homeImages;
-  private TextView homeImportButton, homeImportHint, batchPasteBar, manageDeleteBar, homeManage;
+  private TextView homeImportButton, homeImportHint, batchPasteBar, manageDeleteBar, manageExportBar, homeManage;
   private View manageActionRow;
   private TextView historyTitle, homeSelectAll, homeClearSelection;
   private LinearLayout manageHeaderActions;
   private final LinkedHashSet<String> manageSelection = new LinkedHashSet<>();
   private boolean manageMode;
+  private BatchExportSession batchExport;
   private boolean homeFavoritesOnly;
   private boolean homeImportProgressVisible;
   private boolean importStartedFromEmpty;
@@ -351,8 +363,36 @@ public final class MainActivity extends Activity {
   private LibraryActionSheet frameActions;
   private ExportSheet exportSheet;
   private int selectedTab;
+  private int lastBuiltPanelTab = -1;
+  private String lastBuiltGradeSection = "";
   private boolean panelCollapsed;
   private boolean holdCompareChromeHidden;
+  private boolean editorExportReadyStyle, editorExportSheetOpen;
+  private TextView scrubHudView;
+  private boolean scrubFocusActive;
+  private View scrubActiveRow;
+  private String scrubActiveLabel = "";
+  private final Map<View, Float> scrubAlphas = new HashMap<>();
+  private final Map<TextView, SliderBadgeState> sliderBadges = new HashMap<>();
+  private String activePresetId;
+
+  private static final class SliderBadgeState {
+    final SeekBar bar;
+    final GradientDrawable bg;
+    final int defaultProgress;
+    final int strokePx;
+    int fillColor;
+    int strokeColor;
+    boolean edited;
+    boolean active;
+
+    SliderBadgeState(SeekBar bar, GradientDrawable bg, int defaultProgress, int strokePx) {
+      this.bar = bar;
+      this.bg = bg;
+      this.defaultProgress = defaultProgress;
+      this.strokePx = strokePx;
+    }
+  }
   private static final String HISTOGRAM_OPEN_PREF = "histogram_open";
   private static final String HDR_EXPORT_PREF = "hdr_export";
   private static final String HDR_HEIC_PREF = "hdr_heic";
@@ -385,8 +425,10 @@ public final class MainActivity extends Activity {
   private ImageButton undoButton, redoButton, cropButton, compareButton;
   private View cropActiveDot;
   private CropPage cropPage;
-  private ImageButton resetButton;
+  private TextView resetButton;
   private View wideDivider;
+  private LinearLayout editorMetaLeftGroup, editorMetaRightGroup;
+  private View editorMetaLeftDiv, editorMetaHistDiv;
   private String gradeLightSub = "明暗";
   private String textureSection = "柔焦滤镜";
   private String textureGrainSub = "颗粒与光晕";
@@ -705,7 +747,7 @@ public final class MainActivity extends Activity {
                     return;
                   }
                   setStatus("显影引擎启动未完成 · 可重试兼容模式", false, true);
-                  exportButton.setText("重启兼容显影");
+                  setEditorExportLabel("重启兼容显影");
                   exportButton.setEnabled(true);
                   exportButton.setOnClickListener(v -> restartRenderer());
                   android.util.Log.e("SpektraLensAndroid", "Renderer initialization", ex);
@@ -760,7 +802,7 @@ public final class MainActivity extends Activity {
             + ((SystemClock.elapsedRealtime() - engineBootStarted) / 1000)
             + " 秒",
         true);
-    exportButton.setText("查看显影诊断");
+    setEditorExportLabel("查看显影诊断");
     exportButton.setEnabled(true);
     exportButton.setOnClickListener(v -> showDiagnostics());
   }
@@ -893,66 +935,74 @@ public final class MainActivity extends Activity {
   }
 
   private void defaults() {
-    putDefault("film_stock", defaultFilmStock());
+    String previous = settings.optString("film_stock");
+    applyRecipeDefaults(settings);
+    String current = settings.optString("film_stock");
+    if (!current.equals(previous)) filmCategory = categoryForStockId(current);
+  }
+
+  // Legacy recipes need the same nonzero slider defaults and paper migration in every export.
+  private void applyRecipeDefaults(JSONObject recipe) {
+    putDefault(recipe, "film_stock", defaultFilmStock());
     // A null or stale stock id survives has() and would become the literal "null" profile.
-    String currentFilm = settings.optString("film_stock");
+    String currentFilm = recipe.optString("film_stock");
     if (!FilmStockPolicy.isNone(currentFilm) && findFilmStock(currentFilm) == null) {
       String retiredFilm = SeasonalFilmPack.retiredFallbackStock(currentFilm);
       if (retiredFilm != null && find(films, retiredFilm) != null) {
-        set("film_stock", retiredFilm);
+        setRecipeValue(recipe, "film_stock", retiredFilm);
         String retiredPrint = SeasonalFilmPack.retiredFallbackPrintStock(currentFilm);
         if (retiredPrint != null && find(papers, retiredPrint) != null) {
-          set("print_stock", retiredPrint);
+          setRecipeValue(recipe, "print_stock", retiredPrint);
         }
       } else {
-        set("film_stock", defaultFilmStock());
+        setRecipeValue(recipe, "film_stock", defaultFilmStock());
       }
     }
-    putDefault("print_stock", "kodak_portra_endura");
-    putDefault("film_strength", 100);
-    putDefault("exposure_compensation_ev", 0);
-    putDefault(SceneLatitudePolicy.KEY_HIGHLIGHT, 0);
-    putDefault(SceneLatitudePolicy.KEY_SHADOW, 0);
-    putDefault("print_brightness", 0);
-    putDefault("m_filter_shift", 0);
-    putDefault("y_filter_shift", 0);
-    putDefault("camera_filter", "");
-    putDefault("paper_grade", FilmStockPolicy.DEFAULT_PAPER_GRADE);
-    putDefault("halation_headroom_ev", 4);
+    putDefault(recipe, "print_stock", "kodak_portra_endura");
+    putDefault(recipe, "film_strength", 100);
+    putDefault(recipe, "exposure_compensation_ev", 0);
+    putDefault(recipe, SceneLatitudePolicy.KEY_HIGHLIGHT, 0);
+    putDefault(recipe, SceneLatitudePolicy.KEY_SHADOW, 0);
+    putDefault(recipe, "print_brightness", 0);
+    putDefault(recipe, "m_filter_shift", 0);
+    putDefault(recipe, "y_filter_shift", 0);
+    putDefault(recipe, "camera_filter", "");
+    putDefault(recipe, "paper_grade", FilmStockPolicy.DEFAULT_PAPER_GRADE);
+    putDefault(recipe, "halation_headroom_ev", 4);
     // 初始化与单项复位共用同一份默认值，非零默认值不能按 0 处理。
     for (String key : new String[] {
       "grain_amount", "halation_amount", "glare_amount", "dir_couplers_amount",
       "halation_scatter_amount", "density_curve_gamma", "grade_vignette_midpoint",
       "halation_headroom_ev", "edge_amount", "edge_frame_number", "date_size", "date_intensity",
       "grade_sharpen_radius", "grade_sharpen_mask"
-    }) putDefault(key, sliderDefault(key));
-    putDefault("soft_filter", "none");
-    putDefault("soft_filter_grade", 1);
-    putDefault("grade_texture", 0);
-    putDefault("grade_sharpen", 0);
-    putDefault("film_format_mm", 36);
-    putDefault("product_defaults", true);
+    }) putDefault(recipe, key, sliderDefault(key));
+    putDefault(recipe, "soft_filter", "none");
+    putDefault(recipe, "soft_filter_grade", 1);
+    putDefault(recipe, "grade_texture", 0);
+    putDefault(recipe, "grade_sharpen", 0);
+    putDefault(recipe, "film_format_mm", 36);
+    putDefault(recipe, "product_defaults", true);
     // Preserve the imported file's exposure until the user explicitly enables the meter.
-    putDefault("auto_exposure", false);
-    putDefault("auto_exposure_method", "balanced");
+    putDefault(recipe, "auto_exposure", false);
+    putDefault(recipe, "auto_exposure_method", "balanced");
     // 旧版三档测光（center_weighted / average / median）已不在面板上出现；开着测光的老会话
     // 迁到上游的均衡档，否则面板上会一个都不选中。
-    if (settings.optBoolean("auto_exposure", false)) {
-      String meter = settings.optString("auto_exposure_method", "balanced");
+    if (recipe.optBoolean("auto_exposure", false)) {
+      String meter = recipe.optString("auto_exposure_method", "balanced");
       if (meter.equals("center_weighted") || meter.equals("average") || meter.equals("median"))
-        set("auto_exposure_method", "balanced");
+        setRecipeValue(recipe, "auto_exposure_method", "balanced");
     }
-    putDefault("geo_w", 1);
-    putDefault("geo_h", 1);
-    putDefault("edge_style", "none");
-    putDefault("date_text", dateImprintText(new Date()));
-    putDefault("date_corner", "bottom_right");
-    putDefault("date_color", "orange");
-    normalizePaper();
+    putDefault(recipe, "geo_w", 1);
+    putDefault(recipe, "geo_h", 1);
+    putDefault(recipe, "edge_style", "none");
+    putDefault(recipe, "date_text", dateImprintText(new Date()));
+    putDefault(recipe, "date_corner", "bottom_right");
+    putDefault(recipe, "date_color", "orange");
+    normalizePaper(recipe);
   }
 
-  private void putDefault(String k, Object v) {
-    if (!settings.has(k) || settings.isNull(k)) set(k, v);
+  private void putDefault(JSONObject recipe, String k, Object v) {
+    if (!recipe.has(k) || recipe.isNull(k)) setRecipeValue(recipe, k, v);
   }
 
   private static double sliderDefault(String key) {
@@ -975,32 +1025,34 @@ public final class MainActivity extends Activity {
   }
 
   private void set(String k, Object v) {
+    setRecipeValue(settings, k, v);
+    if (k.equals("film_stock")) filmCategory = categoryForStockId(String.valueOf(v));
+  }
+
+  private void setRecipeValue(JSONObject recipe, String k, Object v) {
     try {
       if (k.equals("film_stock")) {
         String stockId = String.valueOf(v);
-        if (FilmStockPolicy.isNone(stockId)) {
-          filmCategory = "全部";
-        } else {
+        if (!FilmStockPolicy.isNone(stockId)) {
           Stock stock = findFilmStock(stockId);
-          filmCategory = categoryForStockId(stockId);
           if (stock != null
-              && !stockId.equals(settings.optString(k))
-              && find(papers, stock.target) != null) settings.put("print_stock", stock.target);
+              && !stockId.equals(recipe.optString(k))
+              && find(papers, stock.target) != null) recipe.put("print_stock", stock.target);
         }
       }
       if (k.equals("print_stock")) {
-        String filmId = resolvedFilmStock(settings);
+        String filmId = resolvedFilmStock(recipe);
         if (SeasonalFilmPack.findById(filmId) != null) return;
-        if (!FilmStockPolicy.canPrint(settings.optString("film_stock"), String.valueOf(v))) return;
+        if (!FilmStockPolicy.canPrint(recipe.optString("film_stock"), String.valueOf(v))) return;
       }
       if ((k.startsWith("grade_") || k.startsWith("curve_") || k.startsWith("balance_")
               || k.startsWith("hsl_"))
           && !k.equals("grade_enabled")
-          && !settings.optBoolean("grade_enabled", true)) {
-        settings.put("grade_enabled", true);
+          && !recipe.optBoolean("grade_enabled", true)) {
+        recipe.put("grade_enabled", true);
       }
-      settings.put(k, v);
-      if (k.equals("film_stock") || k.equals("print_stock")) normalizePaper();
+      recipe.put(k, v);
+      if (k.equals("film_stock") || k.equals("print_stock")) normalizePaper(recipe);
     } catch (JSONException ex) {
       throw new IllegalStateException(ex);
     }
@@ -1119,13 +1171,20 @@ public final class MainActivity extends Activity {
         (v, insets) -> {
           if (Build.VERSION.SDK_INT >= 30) {
             android.graphics.Insets bars = insets.getInsets(WindowInsets.Type.systemBars());
-            root.setPadding(bars.left, bars.top, bars.right, bars.bottom);
-          } else
+            android.graphics.Insets ime = insets.getInsets(WindowInsets.Type.ime());
+            systemBarBottomPx = bars.bottom;
+            imeBottomPx = ime.bottom;
+            root.setPadding(bars.left, bars.top, bars.right, 0);
+          } else {
+            systemBarBottomPx = insets.getSystemWindowInsetBottom();
+            imeBottomPx = 0;
             root.setPadding(
                 insets.getSystemWindowInsetLeft(),
                 insets.getSystemWindowInsetTop(),
                 insets.getSystemWindowInsetRight(),
-                insets.getSystemWindowInsetBottom());
+                0);
+          }
+          applyPlayBottomInsets();
           return insets;
         });
     root.requestApplyInsets();
@@ -1137,67 +1196,105 @@ public final class MainActivity extends Activity {
         });
     editorScreen = vertical();
     editorScreen.setBackgroundColor(BG);
+    editorScreen.setClipChildren(false);
+    editorScreen.setClipToPadding(false);
     screens.addView(editorScreen, new FrameLayout.LayoutParams(-1, -1));
     header = horizontal();
-    header.setPadding(dp(8), dp(3), dp(8), dp(3));
+    header.setPadding(dp(12), dp(3), dp(12), dp(3));
+    header.setClipChildren(false);
+    header.setClipToPadding(false);
     FrameLayout toolbar = new FrameLayout(this);
+    toolbar.setClipChildren(false);
+    toolbar.setClipToPadding(false);
     add(header, toolbar, -1, 48);
+
+    int topBtn = dp(UiPolishPolicy.PLAY_EDITOR_TOP_BTN_DP);
+    float topR = UiPolishPolicy.PLAY_EDITOR_TOP_BTN_R_DP;
     ImageButton back = iconButton(R.drawable.ic_ui_back, "返回首页", () -> leaveEditor());
     back.setPadding(dp(8), dp(8), dp(8), dp(8));
-    toolbar.addView(
-        back,
-        new FrameLayout.LayoutParams(dp(44), dp(44), Gravity.START | Gravity.CENTER_VERTICAL));
+    android.graphics.drawable.Drawable backShape = AppStyle.playOpticalCardShell(this, topR);
+    GradientDrawable backMask = AppStyle.shape(this, Color.WHITE, topR, false);
+    back.setBackground(
+        new android.graphics.drawable.RippleDrawable(
+            ColorStateList.valueOf(AppStyle.RIPPLE), backShape, backMask));
+    AppStyle.applyPlayElevation(back, 1.75f, 4f);
 
-    // 纯净顶栏：撤销/重做/重置在左，直方图/对比/导出在右，中间完全留给照片。
-    LinearLayout historyActions = horizontal();
-    historyActions.setGravity(Gravity.CENTER_VERTICAL);
-    FrameLayout.LayoutParams historyLp =
-        new FrameLayout.LayoutParams(-2, dp(40), Gravity.START | Gravity.CENTER_VERTICAL);
-    historyLp.leftMargin = dp(46);
-    toolbar.addView(historyActions, historyLp);
+    LinearLayout leftTop = horizontal();
+    leftTop.setGravity(Gravity.CENTER_VERTICAL);
+    leftTop.setClipChildren(false);
+    leftTop.setClipToPadding(false);
+    leftTop.addView(back, new LinearLayout.LayoutParams(topBtn, topBtn));
+
+    LinearLayout historyActionsTop = horizontal();
+    historyActionsTop.setGravity(Gravity.CENTER_VERTICAL);
+    historyActionsTop.setBackground(AppStyle.groupedCapsuleBg(this, topR));
+    historyActionsTop.setClipToOutline(true);
+    AppStyle.applyPlayElevation(historyActionsTop, 1.75f, 4f);
+    editorMetaLeftGroup = historyActionsTop;
 
     undoButton = iconButton(R.drawable.ic_editor_undo, "撤销", () -> historyStep(false));
-    undoButton.setPadding(dp(6), dp(6), dp(6), dp(6));
+    undoButton.setPadding(dp(8), dp(8), dp(8), dp(8));
     controls.add(undoButton);
-    historyActions.addView(undoButton, new LinearLayout.LayoutParams(dp(36), dp(40)));
+    historyActionsTop.addView(undoButton, new LinearLayout.LayoutParams(dp(33), topBtn));
+
+    editorMetaLeftDiv = metaDivider();
+    historyActionsTop.addView(
+        editorMetaLeftDiv, new LinearLayout.LayoutParams(Math.max(1, dp(.75f)), dp(14)));
+
     redoButton = iconButton(R.drawable.ic_editor_redo, "重做", () -> historyStep(true));
-    redoButton.setPadding(dp(6), dp(6), dp(6), dp(6));
+    redoButton.setPadding(dp(8), dp(8), dp(8), dp(8));
     controls.add(redoButton);
-    LinearLayout.LayoutParams redoParams = new LinearLayout.LayoutParams(dp(36), dp(40));
-    redoParams.leftMargin = dp(2);
-    historyActions.addView(redoButton, redoParams);
-    resetButton =
-        iconButton(
-            R.drawable.ic_ui_reset,
-            "重置显影参数",
-            () -> {
-              if (editorHasChanges()) reset();
-            });
-    resetButton.setPadding(dp(6), dp(6), dp(6), dp(6));
-    resetButton.setImageTintList(ColorStateList.valueOf(AppStyle.INK));
+    historyActionsTop.addView(redoButton, new LinearLayout.LayoutParams(dp(33), topBtn));
+
+    LinearLayout.LayoutParams histTopLp = new LinearLayout.LayoutParams(-2, topBtn);
+    histTopLp.leftMargin = dp(6);
+    leftTop.addView(historyActionsTop, histTopLp);
+
+    resetButton = button("重置", AppStyle.INK, BG);
+    AppStyle.stylePlayOpticalCircleButton(
+        resetButton, R.drawable.ic_ui_reset, 17, topR, AppStyle.INK, 0);
+    AppStyle.applyPlayElevation(resetButton, 1.75f, 4f);
+    resetButton.setContentDescription("重置显影参数");
+    resetButton.setOnClickListener(
+        v -> {
+          if (!editorHasChanges()) return;
+          performAnimatedReset();
+        });
     resetButton.setVisibility(View.GONE);
     controls.add(resetButton);
-    LinearLayout.LayoutParams resetParams = new LinearLayout.LayoutParams(dp(36), dp(40));
-    resetParams.leftMargin = dp(2);
-    historyActions.addView(resetButton, resetParams);
+    LinearLayout.LayoutParams rstTopLp = new LinearLayout.LayoutParams(topBtn, topBtn);
+    rstTopLp.leftMargin = dp(6);
+    leftTop.addView(resetButton, rstTopLp);
 
-    LinearLayout viewActions = horizontal();
-    viewActions.setGravity(Gravity.CENTER_VERTICAL);
-    FrameLayout.LayoutParams viewLp =
-        new FrameLayout.LayoutParams(-2, dp(40), Gravity.END | Gravity.CENTER_VERTICAL);
-    viewLp.rightMargin = dp(96);
-    toolbar.addView(viewActions, viewLp);
+    toolbar.addView(
+        leftTop, new FrameLayout.LayoutParams(-2, -1, Gravity.START | Gravity.CENTER_VERTICAL));
+
+    LinearLayout rightTop = horizontal();
+    rightTop.setGravity(Gravity.CENTER_VERTICAL);
+    rightTop.setClipChildren(false);
+    rightTop.setClipToPadding(false);
+
+    LinearLayout viewActionsTop = horizontal();
+    viewActionsTop.setGravity(Gravity.CENTER_VERTICAL);
+    viewActionsTop.setBackground(AppStyle.groupedCapsuleBg(this, topR));
+    viewActionsTop.setClipToOutline(true);
+    AppStyle.applyPlayElevation(viewActionsTop, 1.75f, 4f);
+    editorMetaRightGroup = viewActionsTop;
 
     histogramPanel = new HistogramPanel(this);
     histogramPanel.setFloatingOverlay(true);
     histogramPanel.setFrame(previewAnalysis);
     histogramButton =
         iconButton(R.drawable.ic_editor_histogram, "直方图", this::toggleHistogram);
-    histogramButton.setPadding(dp(6), dp(6), dp(6), dp(6));
+    histogramButton.setPadding(dp(8), dp(8), dp(8), dp(8));
     histogramButton.setTooltipText("直方图");
     histogramButton.setImageTintList(AppStyle.accentToggleTint());
     controls.add(histogramButton);
-    viewActions.addView(histogramButton, new LinearLayout.LayoutParams(dp(36), dp(40)));
+    viewActionsTop.addView(histogramButton, new LinearLayout.LayoutParams(dp(33), topBtn));
+
+    editorMetaHistDiv = metaDivider();
+    viewActionsTop.addView(
+        editorMetaHistDiv, new LinearLayout.LayoutParams(Math.max(1, dp(.75f)), dp(14)));
 
     compareButton =
         iconButton(
@@ -1208,42 +1305,63 @@ public final class MainActivity extends Activity {
               if (comparing && wbEyedropperActive) setWbEyedropperActive(false);
               updateComparison();
             });
-    compareButton.setPadding(dp(6), dp(6), dp(6), dp(6));
+    compareButton.setPadding(dp(8), dp(8), dp(8), dp(8));
     compareButton.setImageTintList(AppStyle.accentToggleTint());
     controls.add(compareButton);
-    LinearLayout.LayoutParams compareParams = new LinearLayout.LayoutParams(dp(36), dp(40));
-    compareParams.leftMargin = dp(2);
-    viewActions.addView(compareButton, compareParams);
+    viewActionsTop.addView(compareButton, new LinearLayout.LayoutParams(dp(33), topBtn));
 
-    // 裁切改为底部第 5 个 Tab，顶栏不再保留按钮；旧引用保持 null 由各调用点空判。
+    rightTop.addView(viewActionsTop, new LinearLayout.LayoutParams(-2, topBtn));
+
+    // 裁切位于底部第 5 个 Tab，顶栏不再保留按钮；旧引用保持 null 由各调用点空判。
     cropButton = null;
     cropActiveDot = null;
 
-    exportButton = button("显影准备中…", AppStyle.ON_PRIMARY, AppStyle.PRIMARY);
-    exportButton.setTextSize(AppStyle.TYPE_LABEL);
-    exportButton.setPadding(dp(8), 0, dp(8), 0);
+    editorExportReadyStyle = false;
+    editorExportSheetOpen = false;
+    exportButton = text("显影准备中…", AppStyle.TYPE_BODY, AppStyle.ON_PRIMARY);
+    exportButton.setGravity(Gravity.CENTER);
     exportButton.setSingleLine(true);
+    exportButton.setEllipsize(android.text.TextUtils.TruncateAt.END);
+    exportButton.setIncludeFontPadding(false);
+    exportButton.setFocusable(true);
+    exportButton.setClickable(true);
+    exportButton.setMinHeight(topBtn);
+    exportButton.setMinimumHeight(topBtn);
+    exportButton.setMinWidth(dp(68));
+    exportButton.setMaxWidth(dp(118));
     AppStyle.setTypeface(exportButton, AppStyle.FONT_BOLD);
+    controls.add(exportButton);
+    styleExportButtonForSheet(false);
+    setEditorExportLabel("显影准备中…");
     exportButton.setOnClickListener(v -> exportOptions());
     exportButton.setEnabled(false);
+    LinearLayout.LayoutParams expTopLp =
+        new LinearLayout.LayoutParams(-2, dp(UiPolishPolicy.PLAY_TOP_TOUCH_DP));
+    expTopLp.leftMargin = dp(6);
+    rightTop.addView(exportButton, expTopLp);
+
     toolbar.addView(
-        exportButton,
-        new FrameLayout.LayoutParams(dp(88), dp(42), Gravity.END | Gravity.CENTER_VERTICAL));
+        rightTop, new FrameLayout.LayoutParams(-2, -1, Gravity.END | Gravity.CENTER_VERTICAL));
     add(editorScreen, header, -1, -2);
     editorBody = new LinearLayout(this);
+    editorBody.setClipChildren(false);
+    editorBody.setClipToPadding(false);
     editorScreen.addView(editorBody, new LinearLayout.LayoutParams(-1, 0, 1));
     previewColumn = vertical();
     toolsColumn = vertical();
+    toolsColumn.setClipChildren(false);
+    toolsColumn.setClipToPadding(false);
     // 展开时各工具的预览高度一致；主动收起面板时把释放的空间交给照片。
     // 弹性间隔只吸收像素取整余量，保证底部导航贴底。
     panelSpacer = new View(this);
     editorBody.addView(previewColumn);
     editorBody.addView(panelSpacer, new LinearLayout.LayoutParams(-1, 0, 1));
     wideDivider = new View(this);
+    int lineCol = AppStyle.isLight() ? 0x1814161d : 0x1effffff;
     wideDivider.setBackground(
         new GradientDrawable(
             GradientDrawable.Orientation.TOP_BOTTOM,
-            new int[] {0x00000000, 0x1effffff, 0x1effffff, 0x00000000}));
+            new int[] {0x00000000, lineCol, lineCol, 0x00000000}));
     wideDivider.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
     wideDivider.setVisibility(View.GONE);
     LinearLayout.LayoutParams wideDividerLp = new LinearLayout.LayoutParams(Math.max(1, dp(1)), -1);
@@ -1263,28 +1381,44 @@ public final class MainActivity extends Activity {
     photo.setOnHoldCompareChangeListener(this::setHoldCompareChromeHidden);
     photo.setOnEyedropperSampleListener(this::onWbEyedropperSampled);
     photoStage.addView(photo, new FrameLayout.LayoutParams(-1, -1));
+
+    scrubHudView = text("", AppStyle.TYPE_MICRO, Color.WHITE);
+    AppStyle.setNumericTypeface(scrubHudView, AppStyle.FONT_SEMIBOLD);
+    scrubHudView.setGravity(Gravity.CENTER);
+    scrubHudView.setSingleLine(true);
+    scrubHudView.setPadding(dp(12), dp(5), dp(12), dp(5));
+    GradientDrawable hudBg = AppStyle.shape(this, 0xd412141a, 14f, false);
+    hudBg.setStroke(Math.max(1, dp(.75f)), 0x2cffffff);
+    scrubHudView.setBackground(hudBg);
+    scrubHudView.setVisibility(View.GONE);
+    scrubHudView.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+    FrameLayout.LayoutParams hudLp =
+        new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+    hudLp.topMargin = dp(10);
+    photoStage.addView(scrubHudView, hudLp);
+
     wbEyedropperHud = horizontal();
     wbEyedropperHud.setTag("editor.wb_eyedropper.hud");
     wbEyedropperHud.setGravity(Gravity.CENTER_VERTICAL);
-    wbEyedropperHud.setPadding(dp(10), dp(5), dp(12), dp(5));
-    GradientDrawable wbHudBg = AppStyle.shape(this, AppStyle.NOTICE_BG, AppStyle.R_SMALL, false);
-    wbHudBg.setStroke(Math.max(1, dp(.75f)), AppStyle.GOLD);
+    wbEyedropperHud.setPadding(dp(12), dp(6), dp(12), dp(6));
+    GradientDrawable wbHudBg = AppStyle.shape(this, 0xd812141a, 16f, false);
+    wbHudBg.setStroke(Math.max(1, dp(.75f)), 0x33ffffff);
     wbEyedropperHud.setBackground(wbHudBg);
     wbEyedropperHud.setClipToOutline(true);
     wbEyedropperSwatch = new View(this);
-    styleWbSwatch(0xff888888);
-    LinearLayout.LayoutParams swLp = new LinearLayout.LayoutParams(dp(14), dp(14));
+    styleWbSwatch(0xff9ba0ae);
+    LinearLayout.LayoutParams swLp = new LinearLayout.LayoutParams(dp(13), dp(13));
     swLp.rightMargin = dp(8);
     wbEyedropperHud.addView(wbEyedropperSwatch, swLp);
-    wbEyedropperHudLabel = text("点击照片中性灰区域自动校准白平衡", AppStyle.TYPE_MICRO, AppStyle.NOTICE_INK);
+    wbEyedropperHudLabel = text("点击照片中性灰区域自动校准白平衡", AppStyle.TYPE_MICRO, Color.WHITE);
     AppStyle.setTypeface(wbEyedropperHudLabel, AppStyle.FONT_MEDIUM);
     AppStyle.setNumericTypeface(wbEyedropperHudLabel);
     wbEyedropperHudLabel.setSingleLine(true);
     wbEyedropperHudLabel.setEllipsize(android.text.TextUtils.TruncateAt.END);
     wbEyedropperHud.addView(wbEyedropperHudLabel, new LinearLayout.LayoutParams(-2, -2));
     FrameLayout.LayoutParams wbHudLp =
-        new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-    wbHudLp.setMargins(dp(12), dp(10), dp(12), 0);
+        new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+    wbHudLp.setMargins(dp(12), 0, dp(12), dp(12));
     photoStage.addView(wbEyedropperHud, wbHudLp);
     wbEyedropperHud.setVisibility(View.GONE);
     statusRow = horizontal();
@@ -1326,17 +1460,17 @@ public final class MainActivity extends Activity {
             });
     previewColumn.addView(editorStrip, new LinearLayout.LayoutParams(-1, dp(64)));
     editorStrip.setVisibility(View.GONE);
-    // 中腰操作行整体移除：动作全部收进顶栏，照片画布直接接到面板顶部。
     editorMetaRow = null;
     fileLabel = text(filename, AppStyle.TYPE_MICRO, MUTED);
     fileLabel.setSingleLine(true);
     fileLabel.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
-    // Source details stay available to code paths that refresh the label; never shown in the bar.
     fileLabel.setVisibility(View.GONE);
-    // 直方图悬浮在照片右上角，展开/收起不再挤压任何画面或面板高度。
     if (histogramPanel != null) {
       FrameLayout.LayoutParams histLp =
-          new FrameLayout.LayoutParams(dp(126), dp(48), Gravity.TOP | Gravity.END);
+          new FrameLayout.LayoutParams(
+              dp(UiPolishPolicy.PLAY_HISTO_FLOAT_W_DP),
+              dp(UiPolishPolicy.PLAY_HISTO_FLOAT_H_DP),
+              Gravity.TOP | Gravity.END);
       histLp.topMargin = dp(8);
       histLp.rightMargin = dp(12);
       photoStage.addView(histogramPanel, histLp);
@@ -1345,14 +1479,21 @@ public final class MainActivity extends Activity {
     syncHistogramVisibility();
     tabRow = new SlidingTabBar(this, SlidingTabBar.Variant.DOCK);
     panel = vertical();
-    // 去盒化：工作台直接落在页面底色上，不再包一层卡片。
     panel.setBackground(null);
+    panel.setClipToOutline(false);
+    panel.setClipChildren(false);
+    panel.setClipToPadding(false);
+    panel.setElevation(0);
     LinearLayout.LayoutParams panelLayout = new LinearLayout.LayoutParams(-1, dp(panelHeight()));
-    panelLayout.setMargins(0, dp(4), 0, 0);
+    panelLayout.setMargins(0, 0, 0, 0);
     toolsColumn.addView(panel, panelLayout);
     buildPanel();
-    LinearLayout.LayoutParams navigation = new LinearLayout.LayoutParams(-1, dp(52));
-    navigation.setMargins(dp(12), dp(9), dp(12), dp(14));
+    LinearLayout.LayoutParams navigation =
+        new LinearLayout.LayoutParams(
+            dp(UiPolishPolicy.editorDockWidthDp(FoldableUi.windowWidthDp(this))),
+            dp(editorTabBarHeightDp()));
+    navigation.gravity = Gravity.CENTER_HORIZONTAL;
+    navigation.setMargins(0, dp(10), 0, dp(16));
     toolsColumn.addView(tabRow, navigation);
     updateEditorLayout();
     buildHome();
@@ -1393,25 +1534,35 @@ public final class MainActivity extends Activity {
         wideDivider.setVisibility(foldableSplit ? View.VISIBLE : View.GONE);
       }
       if (tabRow != null && tabRow.getLayoutParams() instanceof LinearLayout.LayoutParams tabLp) {
-        if (panelCollapsed && FoldableLayout.isFoldable(windowW)) {
-          // Folded fullscreen immersive viewing: centered 340dp floating 4-Tab dock.
-          tabLp.width = dp(340);
+        if (wide) {
+          int dockW =
+              panelWidthDp > 0
+                  ? UiPolishPolicy.foldableEditorDockWidthDp(panelWidthDp)
+                  : UiPolishPolicy.editorDockWidthDp(windowW);
+          tabLp.width = dp(dockW);
+          tabLp.height = dp(editorTabBarHeightDp());
           tabLp.gravity = Gravity.CENTER_HORIZONTAL;
-          tabLp.setMargins(dp(12), dp(9), dp(12), dp(14));
-          tabRow.setElevation(dp(6));
+          tabLp.setMargins(0, dp(14), 0, dp(18));
+          tabRow.setCompactDock(panelWidthDp > 0 && panelWidthDp < 320);
         } else {
-          tabLp.width = -1;
-          tabLp.gravity = Gravity.NO_GRAVITY;
-          tabLp.setMargins(dp(12), dp(9), dp(12), dp(14));
-          tabRow.setElevation(0);
+          int dockWidth = UiPolishPolicy.editorDockWidthDp(windowW);
+          if (getResources().getConfiguration().fontScale > 1.15f) {
+            dockWidth = Math.max(dockWidth, Math.min(windowW - 24, 356));
+          }
+          tabLp.width = dp(dockWidth);
+          tabLp.height = dp(editorTabBarHeightDp());
+          tabLp.gravity = Gravity.CENTER_HORIZONTAL;
+          tabLp.setMargins(0, dp(10), 0, dp(16));
+          tabRow.setCompactDock(dockWidth < 312);
         }
+        AppStyle.applyPlayElevation(tabRow, 3f, 8f);
         tabRow.setLayoutParams(tabLp);
       }
       if (wide) {
         if (panelWidthDp > 0) {
           // 折叠屏展开态：左侧预览贴齐顶底，右侧锁定 296/336dp 满高，中间只留 1dp 分隔线。
           LinearLayout.LayoutParams stageLp = new LinearLayout.LayoutParams(0, -1, 1f);
-          stageLp.setMargins(dp(12), dp(4), 0, dp(10));
+          stageLp.setMargins(dp(14), dp(4), 0, dp(14));
           previewColumn.setLayoutParams(stageLp);
           LinearLayout.LayoutParams toolLp = new LinearLayout.LayoutParams(dp(panelWidthDp), -1);
           toolLp.leftMargin = 0;
@@ -1431,9 +1582,23 @@ public final class MainActivity extends Activity {
       updatePanelHeight();
       refreshEditorStrip(false);
       updatePhotoStageHeight();
+      if (exportButton != null) {
+        exportButton.setMaxWidth(dp(FoldableLayout.isFoldable(windowW) ? 160 : 124));
+      }
     } finally {
       updatingEditorLayout = false;
     }
+  }
+
+  private int editorTabBarHeightDp() {
+    android.util.DisplayMetrics metrics = getResources().getDisplayMetrics();
+    float labelDp =
+        android.util.TypedValue.applyDimension(
+                android.util.TypedValue.COMPLEX_UNIT_SP,
+                UiPolishPolicy.MIN_DOCK_LABEL_SP,
+                metrics)
+            / metrics.density;
+    return UiPolishPolicy.editorDockHeightDp(labelDp);
   }
 
   /** 只取消时间轴，保留当前帧尺寸和透明度，供快速反向点击接着播放。 */
@@ -1471,7 +1636,8 @@ public final class MainActivity extends Activity {
     final int fromHeight = visible ? Math.max(0, layout.height) : 0;
     final int fromMargin = visible ? layout.topMargin : 0;
     final int toHeight = panelCollapsed ? 0 : dp(panelHeight());
-    final int toMargin = panelCollapsed ? 0 : dp(4);
+    final int toMargin = 0;
+    final int dockMargins = editorDockMarginsPx();
     if (fromHeight == toHeight) {
       updateEditorLayout();
       refillRevealedPanel();
@@ -1489,7 +1655,9 @@ public final class MainActivity extends Activity {
     final boolean animateStageFixed = stageParams != null && stageParams.weight == 0;
     final int fromStageH = animateStageFixed ? photoStage.getHeight() : 0;
     final int strip = editorStrip != null && editorStrip.getVisibility() == View.VISIBLE ? dp(64) : 0;
-    final int toPreviewH = Math.max(0, editorBody.getHeight() - dp(52) - dp(23) - toHeight - toMargin);
+    final int tabBarHeightDp = editorTabBarHeightDp();
+    final int toPreviewH =
+        Math.max(0, editorBody.getHeight() - dp(tabBarHeightDp) - dockMargins - toHeight - toMargin);
     final int toStageAvail = Math.max(0, toPreviewH - strip);
     int targetStageH = toStageAvail;
     if (animateStageFixed && !panelCollapsed && strip > 0 && fullWidth > 0 && fullHeight > 0) {
@@ -1503,26 +1671,40 @@ public final class MainActivity extends Activity {
     final int toStageH = targetStageH;
     ValueAnimator animation = ValueAnimator.ofFloat(0f, 1f);
     panelAnimator = animation;
-    // 反向接续只走剩余路程，不再让短短几像素花满整段时长。
+    int refSpan = Math.max(dp(120), Math.max(fromHeight, toHeight));
     animation.setDuration(
-        Math.max(55, PANEL_MOTION_MS * Math.abs(toHeight - fromHeight) / dp(panelHeight())));
-    animation.setInterpolator(EDITOR_EASING);
+        Math.max(
+            110L,
+            Math.min(
+                AppMotion.PLAY_PANEL_MS,
+                AppMotion.PLAY_PANEL_MS * Math.abs(toHeight - fromHeight) / refSpan)));
+    animation.setInterpolator(AppMotion.PRECISION_OUT);
     animation.addUpdateListener(
         value -> {
           float fraction = (Float) value.getAnimatedValue();
-          layout.height = Math.round(fromHeight + (toHeight - fromHeight) * fraction);
-          layout.topMargin = Math.round(fromMargin + (toMargin - fromMargin) * fraction);
-          panel.setLayoutParams(layout);
+          int height = Math.round(fromHeight + (toHeight - fromHeight) * fraction);
+          int margin = Math.round(fromMargin + (toMargin - fromMargin) * fraction);
+          if (layout.height != height || layout.topMargin != margin) {
+            layout.height = height;
+            layout.topMargin = margin;
+            panel.setLayoutParams(layout);
+          }
           LinearLayout.LayoutParams preview =
               (LinearLayout.LayoutParams) previewColumn.getLayoutParams();
-          // 共用一次空间预算，连 4dp 顶距也一起收放，底部导航不会上下浮动。
-          preview.height =
-              Math.max(0, editorBody.getHeight() - dp(52) - dp(23)
-                  - layout.height - layout.topMargin);
-          previewColumn.setLayoutParams(preview);
+          int previewHeight =
+              Math.max(
+                  0,
+                  editorBody.getHeight() - dp(tabBarHeightDp) - dockMargins - height - margin);
+          if (preview.height != previewHeight) {
+            preview.height = previewHeight;
+            previewColumn.setLayoutParams(preview);
+          }
           if (animateStageFixed) {
-            stageParams.height = Math.round(fromStageH + (toStageH - fromStageH) * fraction);
-            photoStage.setLayoutParams(stageParams);
+            int stageHeight = Math.round(fromStageH + (toStageH - fromStageH) * fraction);
+            if (stageParams.height != stageHeight) {
+              stageParams.height = stageHeight;
+              photoStage.setLayoutParams(stageParams);
+            }
           }
           panel.setAlpha(fromAlpha + (toAlpha - fromAlpha) * fraction);
           panel.setTranslationY(fromShift + (toShift - fromShift) * fraction);
@@ -1566,18 +1748,17 @@ public final class MainActivity extends Activity {
     // Tool dock transitions smoothly via SlidingTabBar's sliding capsule indicator.
   }
 
-  /**
-   * 预览区（照片 + 工具行）高度的像素值：编辑区扣掉导航 58 及其两侧留白 20；
-   * 面板展开时再扣掉顶距 4 与统一面板高度。
-   *
-   * <p>各工具在展开状态尺寸相同，只有用户主动收起面板才扩大照片区。
-   */
+  private int editorDockMarginsPx() {
+    if (tabRow != null && tabRow.getLayoutParams() instanceof ViewGroup.MarginLayoutParams lp) {
+      return lp.topMargin + lp.bottomMargin;
+    }
+    return dp(26);
+  }
+
   private int previewHeightPx() {
     if (editorBody == null || editorBody.getHeight() <= 0) return 0;
-    int tools = dp(52) + dp(23);
-    if (!panelCollapsed) tools += dp(4) + dp(panelHeight());
-    // 不设下限：极小窗口（分屏、悬浮窗）里面板本身已经按 panelLimit 缩过，再把这里垫高
-    // 会把工具列顶出编辑区。宁可让照片区先让位——这和之前 weight=1 时的行为一致。
+    int tools = dp(editorTabBarHeightDp()) + editorDockMarginsPx();
+    if (!panelCollapsed) tools += dp(panelHeight());
     return Math.max(0, editorBody.getHeight() - tools);
   }
 
@@ -1596,11 +1777,10 @@ public final class MainActivity extends Activity {
     if (library.size() <= 1 || findFrame(activeId) == null) return false;
     if (editorBody == null || editorBody.getHeight() <= 0) return true;
     if (wideEditor() && !panelCollapsed) {
-      // Split layout puts the tools column on the right; previewColumn owns the full body height.
       return editorBody.getHeight() >= dp(226);
     }
-    int tools = dp(52) + dp(23);
-    if (!panelCollapsed) tools += dp(4) + dp(panelMaxHeightForStrip(true));
+    int tools = dp(editorTabBarHeightDp()) + dp(26);
+    if (!panelCollapsed) tools += dp(panelMaxHeightForStrip(true));
     return Math.max(0, editorBody.getHeight() - tools) >= dp(226);
   }
 
@@ -1639,38 +1819,38 @@ public final class MainActivity extends Activity {
     if (settings == null) return panelMaxHeight();
     int target;
     if (selectedTab == 0) {
-      target = monochromeFilm() ? 312 : 274;
+      target = monochromeFilm() ? 278 : 244;
     } else if (selectedTab == 1) {
       target = (noFilm() || positiveFilm()) ? 136 : 256;
     } else if (selectedTab == 2) {
       target =
           switch (gradeSection) {
-            case "曲线" -> 356;
-            case "暗角" -> 208;
-            case "颜色" -> 292;
-            case "颜色分级" -> 246;
-            case "颜色混合" -> 258;
-            case "锐化" -> 316;
-            default -> "影调".equals(gradeLightSub) ? 300 : 262;
+            case "曲线" -> 276;
+            case "暗角" -> 160 + UiPolishPolicy.PLAY_EDITOR_SLIDER_ROW_H_DP + 5;
+            case "颜色" -> 230;
+            case "颜色分级" -> 232;
+            case "颜色混合" -> 236;
+            case "锐化" -> 266;
+            default -> "影调".equals(gradeLightSub) ? 268 : 232;
           };
     } else if (selectedTab == 4) {
-      int h = halfFrame() ? 324 : 300;
-      if (dateFineOpen) h += 84;
+      int h = halfFrame() ? 316 : 290;
+      if (dateFineOpen) h += 78;
       if (borderAdjustOpen) {
         FrameStyle st =
             settings == null ? FrameStyle.NONE : FrameStyle.fromId(settings.optString("edge_style"));
-        if (st == FrameStyle.INSTANT) h += 88;
-        else if (st.film()) h += 84;
-        else if (st != FrameStyle.NONE && !st.filmCard()) h += 44;
+        if (st == FrameStyle.INSTANT) h += 84;
+        else if (st.film()) h += 78;
+        else if (st != FrameStyle.NONE && !st.filmCard()) h += 42;
       }
-      target = Math.min(324, h);
+      target = Math.min(340, h);
     } else if (selectedTab == 5) {
       target =
           switch (textureSection) {
-            case "柔焦滤镜" -> 204;
-            case "漏光" -> lightLeakUiMode(settings).isEmpty() ? 146 : 246;
+            case "柔焦滤镜" -> 178;
+            case "漏光" -> lightLeakUiMode(settings).isEmpty() ? 146 : 236;
             case "测光画幅" -> noFilm() ? 270 : 250;
-            default -> noFilm() ? 262 : 246;
+            default -> noFilm() ? 254 : 234;
           };
     } else {
       target = 236;
@@ -1684,7 +1864,7 @@ public final class MainActivity extends Activity {
    */
   private int curveChartHeight() {
     if (wideEditor()) return 180;
-    return Math.min(156, Math.max(114, panelMaxHeight() - 190));
+    return Math.min(136, Math.max(104, panelMaxHeight() - 210));
   }
 
   /**
@@ -1694,13 +1874,15 @@ public final class MainActivity extends Activity {
   private void showCurveHint() {
     if (curveHintShown || photoStage == null) return;
     curveHintShown = true;
-    TextView hint = text("点按添加 · 拖动调整 · 长按删除内部点", AppStyle.TYPE_MICRO, INK);
+    TextView hint = text("点按添加 · 拖动调整 · 长按删除内部点", AppStyle.TYPE_MICRO, 0xfff5f6fa);
     hint.setSingleLine(true);
     hint.setEllipsize(android.text.TextUtils.TruncateAt.END);
     hint.setGravity(Gravity.CENTER);
     hint.setPadding(dp(14), 0, dp(14), 0);
     hint.setAlpha(0f);
-    AppStyle.surface(hint, AppStyle.withAlpha(AppStyle.SURFACE, .95f), AppStyle.R_SMALL);
+    GradientDrawable hintBg = AppStyle.shape(this, 0xeb121318, 999f, false);
+    hintBg.setStroke(Math.max(1, dp(0.75f)), 0x28ffffff);
+    hint.setBackground(hintBg);
     // 停在照片下沿、状态条上方，不压住曲线图，也不占面板的任何一行。
     FrameLayout.LayoutParams layout =
         new FrameLayout.LayoutParams(-2, dp(30), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
@@ -1738,9 +1920,8 @@ public final class MainActivity extends Activity {
     boolean wide = wideEditor() && !panelCollapsed;
     layout.height = wide ? 0 : dp(panelHeight());
     layout.weight = wide ? 1 : 0;
-    layout.topMargin = dp(4);
+    layout.topMargin = 0;
     panel.requestLayout();
-    // 换页、换屏之后可视区可能变，「下面还有没有」得重新判一次。
     panel.post(this::updatePanelFade);
   }
 
@@ -1758,11 +1939,15 @@ public final class MainActivity extends Activity {
     ScrollView scroll = homeScroll = new ScrollView(this);
     scroll.setFillViewport(true);
     scroll.setVerticalScrollBarEnabled(false);
+    scroll.setClipChildren(false);
+    scroll.setClipToPadding(false);
     LinearLayout content = homeContent = vertical();
+    content.setClipChildren(false);
+    content.setClipToPadding(false);
     int homePad = dp(FoldableLayout.homePaddingDp(FoldableUi.windowWidthDp(this)));
-    content.setPadding(homePad, dp(18), homePad, dp(96));
+    content.setPadding(homePad, dp(66), homePad, dp(112));
     scroll.addView(content);
-    homeScrollWrap = AppStyle.wrapScrollFade(this, scroll, AppStyle.BG, 32, 0, false);
+    homeScrollWrap = AppStyle.wrapScrollFade(this, scroll, AppStyle.BG, 0, 0, false);
     homeStage.addView(homeScrollWrap, new FrameLayout.LayoutParams(-1, -1));
     homeTabHost = new FrameLayout(this);
     homeTabHost.setVisibility(View.GONE);
@@ -1774,42 +1959,70 @@ public final class MainActivity extends Activity {
     });
     if (ready) homeImages.setRenderer(renderer);
 
-    // 1. Top bar: brand (+ slogan only in empty state) on left; compact 管理 / + 导入 when populated.
-    LinearLayout head = horizontal();
-    head.setGravity(Gravity.CENTER_VERTICAL);
+    // 1. Floating top bar: app name, with actions when the library has photos.
     LinearLayout branding = vertical();
-    homeLogo = text(getString(R.string.app_name), 24, INK);
-    AppStyle.setTypeface(homeLogo, AppStyle.FONT_BOLD);
-    homeLogo.setLetterSpacing(-.035f);
-    add(branding, homeLogo, -1, -2);
+    homeTitle = text(getString(R.string.app_name), UiPolishPolicy.PLAY_HOME_TITLE_SP, INK);
+    AppStyle.setTypeface(homeTitle, AppStyle.FONT_BOLD);
+    homeTitle.setLetterSpacing(-.03f);
+    homeTitle.setSingleLine(true);
+    homeTitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
+    LinearLayout head = homeHead = playHomeHeader(homeTitle);
+    head.setGravity(Gravity.CENTER_VERTICAL);
+    branding.addView(homeTitle, new LinearLayout.LayoutParams(-2, -2));
     homeSlogan = text("暗房里没有过去，只有正在发生的影像", AppStyle.TYPE_LABEL, MUTED);
     homeSlogan.setLineSpacing(dp(2), 1);
     LinearLayout.LayoutParams sloganParams = new LinearLayout.LayoutParams(-1, -2);
-    sloganParams.topMargin = dp(4);
+    sloganParams.topMargin = dp(7);
     branding.addView(homeSlogan, sloganParams);
     head.addView(branding, new LinearLayout.LayoutParams(0, -2, 1));
 
     homeTopActions = horizontal();
     homeTopActions.setGravity(Gravity.CENTER_VERTICAL);
     homeTopActions.setBaselineAligned(false);
+    int topActionHeight = dp(UiPolishPolicy.PLAY_TOP_TOUCH_DP);
     homeManage = text("管理", AppStyle.TYPE_LABEL, AppStyle.INK);
     styleHomeTopButton(homeManage, false);
-    homeManage.setContentDescription("照片管理，选择并删除照片");
+    homeManage.setContentDescription("照片管理，选择、导出或删除照片");
     homeManage.setOnClickListener(v -> enterManageMode());
-    homeTopActions.addView(homeManage, new LinearLayout.LayoutParams(-2, dp(AppStyle.TOUCH_MIN)));
+    homeTopActions.addView(
+        homeManage, new LinearLayout.LayoutParams(dp(UiPolishPolicy.PLAY_TOP_TOUCH_DP), topActionHeight));
 
     homeTopImportButton = text("导入", AppStyle.TYPE_LABEL, AppStyle.ON_PRIMARY);
     styleHomeTopButton(homeTopImportButton, true);
     homeTopImportButton.setContentDescription("导入照片");
     homeTopImportButton.setOnClickListener(v -> importPhoto());
-    LinearLayout.LayoutParams topImpLp = new LinearLayout.LayoutParams(-2, dp(AppStyle.TOUCH_MIN));
-    topImpLp.leftMargin = dp(8);
+    LinearLayout.LayoutParams topImpLp = new LinearLayout.LayoutParams(-2, topActionHeight);
+    topImpLp.leftMargin = dp(6);
     homeTopActions.addView(homeTopImportButton, topImpLp);
     head.addView(homeTopActions, new LinearLayout.LayoutParams(-2, -2));
-    add(content, head, -1, -2);
+
+    homeFloatingHeaderInner = vertical();
+    homeFloatingHeaderInner.setClipChildren(false);
+    homeFloatingHeaderInner.setClipToPadding(false);
+    homeFloatingHeaderInner.setPadding(homePad, dp(12), homePad, dp(8));
+    homeFloatingHeaderInner.addView(head, new LinearLayout.LayoutParams(-1, -2));
+    homeFloatingHeader =
+        AppStyle.wrapPlayFloatingHeader(this, homeFloatingHeaderInner, AppStyle.BG);
+    homeFloatingHeaderInner.addOnLayoutChangeListener(
+        (v, l, t, r, b, ol, ot, or, ob) -> {
+          int hdrH = b - t;
+          if (hdrH <= 0 || homeContent == null) return;
+          int targetTop = Math.max(dp(14), hdrH);
+          if (homeContent.getPaddingTop() != targetTop) {
+            homeContent.setPadding(
+                homeContent.getPaddingLeft(),
+                targetTop,
+                homeContent.getPaddingRight(),
+                homeContent.getPaddingBottom());
+          }
+        });
+    homeStage.addView(
+        homeFloatingHeader, new FrameLayout.LayoutParams(-1, -2, Gravity.TOP));
 
     // Shared import button & vernier progress slot (moves seamlessly between empty card & top banner).
     homeImportButton = button("开始导入照片", AppStyle.ON_PRIMARY, AppStyle.PRIMARY);
+    AppStyle.action(
+        homeImportButton, AppStyle.ON_PRIMARY, AppStyle.PRIMARY, UiPolishPolicy.PLAY_WELCOME_R_DP);
     homeImportButton.setTextSize(AppStyle.TYPE_TITLE);
     AppStyle.setTypeface(homeImportButton, AppStyle.FONT_BOLD);
     homeImportButton.setOnClickListener(v -> importPhoto());
@@ -1823,7 +2036,7 @@ public final class MainActivity extends Activity {
     homeImportCancel.setFocusable(true);
     homeImportCancel.setClickable(true);
     styleHomeImportCancel(homeImportCancel);
-    homeImportCancel.setContentDescription("取消照片导入");
+    homeImportCancel.setContentDescription("停止导入，保留已导入的照片");
     homeImportCancel.setOnClickListener(v -> cancelBatchImport());
     homeImportCancel.setVisibility(View.GONE);
     homeImportSlot = new ImportButtonLayout(this, homeImportButton, homeImportCancel);
@@ -1832,8 +2045,10 @@ public final class MainActivity extends Activity {
     homePopulatedImportHost = new FrameLayout(this);
     homePopulatedImportHost.setVisibility(View.GONE);
     FrameLayout popImpWrapped =
-        FoldableUi.wrapCenteredMaxWidth(
-            this, homePopulatedImportHost, FoldableLayout::homeConstrainedMaxDp);
+        homePopulatedImportRow =
+            FoldableUi.wrapCenteredMaxWidth(
+                this, homePopulatedImportHost, FoldableLayout::homeConstrainedMaxDp);
+    popImpWrapped.setVisibility(View.GONE);
     LinearLayout.LayoutParams popImpLp = new LinearLayout.LayoutParams(-1, -2);
     popImpLp.topMargin = dp(10);
     popImpLp.bottomMargin = dp(4);
@@ -1846,18 +2061,26 @@ public final class MainActivity extends Activity {
     hintParams.topMargin = dp(6);
     content.addView(homeImportHint, hintParams);
 
-    // 3. Empty state (方案二 · 暗房迎宾卡): single complete hero welcome card centered vertically.
+    // 3. Empty state: optical glass hero welcome card centered vertically.
     homeEmptyWelcome = vertical();
     homeEmptyWelcome.setGravity(Gravity.CENTER_VERTICAL);
     homeEmptyWelcome.setPadding(0, dp(18), 0, dp(12));
+    homeEmptyWelcome.setClipChildren(false);
+    homeEmptyWelcome.setClipToPadding(false);
     LinearLayout.LayoutParams welcomeWrapLp = new LinearLayout.LayoutParams(-1, -2, 1f);
     LinearLayout welcomeCard = vertical();
-    GradientDrawable welcomeBg = AppStyle.shape(this, AppStyle.SURFACE, 16f, false);
-    welcomeBg.setStroke(Math.max(1, dp(.9f)), AppStyle.OUTLINE);
-    welcomeCard.setBackground(welcomeBg);
+    welcomeCard.setBackground(
+        AppStyle.playOpticalWelcomeSurface(this, UiPolishPolicy.PLAY_WELCOME_R_DP));
     welcomeCard.setClipToOutline(true);
+    AppStyle.applyPlayElevation(welcomeCard, 2.5f, 6f);
     FrameLayout hero = homeHeroBox = new FrameLayout(this);
-    hero.setBackgroundColor(AppStyle.CONTROL);
+    hero.setBackground(
+        AppStyle.shape(this, AppStyle.CONTROL, UiPolishPolicy.PLAY_WELCOME_INNER_R_DP, false));
+    hero.setClipToOutline(true);
+    GradientDrawable heroRim =
+        AppStyle.shape(this, Color.TRANSPARENT, UiPolishPolicy.PLAY_WELCOME_INNER_R_DP, false);
+    heroRim.setStroke(Math.max(1, dp(.75f)), AppStyle.isLight() ? 0x16000000 : 0x20ffffff);
+    hero.setForeground(heroRim);
     homeHero = new ImageView(this);
     homeHero.setScaleType(ImageView.ScaleType.CENTER_CROP);
     homeHero.setAdjustViewBounds(false);
@@ -1865,10 +2088,35 @@ public final class MainActivity extends Activity {
     if (source != null && library.isEmpty()) homeHero.setImageBitmap(source);
     hero.addView(homeHero, new FrameLayout.LayoutParams(-1, -1));
     bindHomeHeroToRecent();
-    add(welcomeCard, hero, -1, 224);
+    TextView specimenTag = text("81-λ 光谱显影", 10, 0xfff6f6fa);
+    specimenTag.setTextSize(10.5f);
+    AppStyle.setTypeface(specimenTag, AppStyle.FONT_SEMIBOLD);
+    specimenTag.setSingleLine(true);
+    specimenTag.setIncludeFontPadding(false);
+    GradientDrawable tagDot = new GradientDrawable();
+    tagDot.setShape(GradientDrawable.OVAL);
+    tagDot.setColor(0xfff0523d);
+    int tagDotPx = dp(4.5f);
+    tagDot.setBounds(0, 0, tagDotPx, tagDotPx);
+    specimenTag.setCompoundDrawablesRelative(tagDot, null, null, null);
+    specimenTag.setCompoundDrawablePadding(dp(5));
+    specimenTag.setPadding(dp(9), dp(4), dp(9), dp(4));
+    GradientDrawable tagBg = AppStyle.shape(this, 0xbd0e0e12, 12f, false);
+    tagBg.setStroke(Math.max(1, dp(.75f)), 0x38ffffff);
+    specimenTag.setBackground(tagBg);
+    specimenTag.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+    FrameLayout.LayoutParams tagLp =
+        new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.START);
+    tagLp.leftMargin = dp(9);
+    tagLp.bottomMargin = dp(9);
+    hero.addView(specimenTag, tagLp);
+    LinearLayout.LayoutParams heroLp = new LinearLayout.LayoutParams(-1, dp(208));
+    int insetPx = dp(UiPolishPolicy.PLAY_WELCOME_INSET_DP);
+    heroLp.setMargins(insetPx, insetPx, insetPx, 0);
+    welcomeCard.addView(hero, heroLp);
 
     LinearLayout welcomeBody = vertical();
-    welcomeBody.setPadding(dp(16), dp(18), dp(16), dp(16));
+    welcomeBody.setPadding(dp(16), dp(16), dp(16), dp(16));
     TextView welcomeTitle = text("暗房已就绪", 17, INK);
     AppStyle.setTypeface(welcomeTitle, AppStyle.FONT_BOLD);
     welcomeTitle.setLetterSpacing(-.02f);
@@ -1886,29 +2134,41 @@ public final class MainActivity extends Activity {
     add(welcomeCard, welcomeBody, -1, -2);
     FrameLayout welcomeCentered =
         FoldableUi.wrapCenteredMaxWidth(this, welcomeCard, FoldableLayout::homeConstrainedMaxDp);
+    welcomeCentered.setClipChildren(false);
+    welcomeCentered.setClipToPadding(false);
     add(homeEmptyWelcome, welcomeCentered, -1, -2);
 
     TextView privacy =
         homePrivacyView =
             text("JPG · PNG · HEIC · HEIF · DNG", AppStyle.TYPE_MICRO, MUTED);
+    AppStyle.setNumericTypeface(privacy, AppStyle.FONT_SEMIBOLD);
+    privacy.setLetterSpacing(.05f);
     privacy.setGravity(Gravity.CENTER);
     LinearLayout.LayoutParams privLp = new LinearLayout.LayoutParams(-1, -2);
     privLp.topMargin = dp(14);
     homeEmptyWelcome.addView(privacy, privLp);
     content.addView(homeEmptyWelcome, welcomeWrapLp);
 
-    // 4. Populated state (方案一 · 极简画廊): 全部/收藏 filter bar + tall 2-col photo wall.
+    // 4. Populated state: optical glass filter capsule + frame counter + virtualized photo wall.
     homePopulatedSection = vertical();
+    homePopulatedSection.setClipChildren(false);
+    homePopulatedSection.setClipToPadding(false);
     LinearLayout.LayoutParams popSecLp = new LinearLayout.LayoutParams(-1, -2);
     popSecLp.topMargin = dp(8);
     homeFilterBar = horizontal();
     homeFilterBar.setGravity(Gravity.CENTER_VERTICAL);
-    homeFilterAll = text("全部", AppStyle.TYPE_LABEL, INK);
+    int fInset = dp(UiPolishPolicy.PLAY_FILTER_INSET_DP);
+    homeFilterBar.setPadding(fInset, fInset, fInset, fInset);
+    homeFilterBar.setBackground(
+        AppStyle.playNavDockShell(this, UiPolishPolicy.PLAY_FILTER_OUTER_R_DP));
+    homeFilterBar.setClipToOutline(true);
+    AppStyle.applyPlayElevation(homeFilterBar, 1.25f, 3f);
+    homeFilterAll = text("全部", AppStyle.TYPE_BODY, INK);
     AppStyle.setNumericTypeface(homeFilterAll);
     homeFilterAll.setGravity(Gravity.CENTER);
     homeFilterAll.setSingleLine(true);
-    homeFilterAll.setMinHeight(dp(34));
-    homeFilterAll.setPadding(dp(12), 0, dp(12), 0);
+    homeFilterAll.setMinHeight(dp(30));
+    homeFilterAll.setPadding(dp(11), 0, dp(11), 0);
     homeFilterAll.setOnClickListener(
         v -> {
           if (homeFavoritesOnly) {
@@ -1917,14 +2177,14 @@ public final class MainActivity extends Activity {
             refreshHistory();
           }
         });
-    homeFilterBar.addView(homeFilterAll, new LinearLayout.LayoutParams(-2, dp(34)));
+    homeFilterBar.addView(homeFilterAll, new LinearLayout.LayoutParams(-2, -1));
 
-    homeFilterFavorites = text("收藏", AppStyle.TYPE_LABEL, MUTED);
+    homeFilterFavorites = text("收藏", AppStyle.TYPE_BODY, MUTED);
     AppStyle.setNumericTypeface(homeFilterFavorites);
     homeFilterFavorites.setGravity(Gravity.CENTER);
     homeFilterFavorites.setSingleLine(true);
-    homeFilterFavorites.setMinHeight(dp(34));
-    homeFilterFavorites.setPadding(dp(12), 0, dp(12), 0);
+    homeFilterFavorites.setMinHeight(dp(30));
+    homeFilterFavorites.setPadding(dp(11), 0, dp(11), 0);
     homeFilterFavorites.setOnClickListener(
         v -> {
           if (!homeFavoritesOnly) {
@@ -1933,46 +2193,107 @@ public final class MainActivity extends Activity {
             refreshHistory();
           }
         });
-    LinearLayout.LayoutParams favFilterLp = new LinearLayout.LayoutParams(-2, dp(34));
-    favFilterLp.leftMargin = dp(8);
+    LinearLayout.LayoutParams favFilterLp = new LinearLayout.LayoutParams(-2, -1);
+    favFilterLp.leftMargin = dp(2);
     homeFilterBar.addView(homeFilterFavorites, favFilterLp);
-    LinearLayout.LayoutParams filterBarLp = new LinearLayout.LayoutParams(-1, -2);
-    filterBarLp.bottomMargin = dp(12);
-    homePopulatedSection.addView(homeFilterBar, filterBarLp);
+
+    homeFilterRow = playHomeFilterRow();
+    homeFilterRow.setGravity(Gravity.CENTER_VERTICAL);
+    homeFilterRow.setClipChildren(false);
+    homeFilterRow.setClipToPadding(false);
+    homeFilterRow.addView(
+        homeFilterBar, new LinearLayout.LayoutParams(-2, dp(UiPolishPolicy.PLAY_FILTER_H_DP)));
+    homeFilterRow.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
+    homeFrameCounterRow = horizontal();
+    homeFrameCounterRow.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+    View dot = new View(this);
+    dot.setBackground(AppStyle.shape(this, AppStyle.GOLD, 3f, false));
+    int dotPx = dp(UiPolishPolicy.PLAY_STATUS_DOT_DP);
+    homeFrameCounterRow.addView(dot, new LinearLayout.LayoutParams(dotPx, dotPx));
+    homeFrameCounter = new TextView(this);
+    homeFrameCounter.setTextSize(AppStyle.TYPE_MICRO);
+    AppStyle.setNumericTypeface(homeFrameCounter, AppStyle.FONT_SEMIBOLD);
+    homeFrameCounter.setTextColor(MUTED);
+    homeFrameCounter.setLetterSpacing(.04f);
+    homeFrameCounter.setSingleLine(true);
+    homeFrameCounter.setEllipsize(android.text.TextUtils.TruncateAt.END);
+    homeFrameCounter.setIncludeFontPadding(false);
+    LinearLayout.LayoutParams counterTxtLp = new LinearLayout.LayoutParams(-2, -2);
+    counterTxtLp.leftMargin = dp(5);
+    homeFrameCounterRow.addView(homeFrameCounter, counterTxtLp);
+    LinearLayout.LayoutParams counterRowLp = new LinearLayout.LayoutParams(-2, -2);
+    counterRowLp.leftMargin = dp(8);
+    counterRowLp.gravity = Gravity.END | Gravity.CENTER_VERTICAL;
+    homeFilterRow.addView(homeFrameCounterRow, counterRowLp);
+    LinearLayout.LayoutParams filterRowLp = new LinearLayout.LayoutParams(-1, -2);
+    filterRowLp.bottomMargin = dp(12);
+    homePopulatedSection.addView(homeFilterRow, filterRowLp);
 
     homeSelectionHeader = horizontal();
     homeSelectionHeader.setGravity(Gravity.CENTER_VERTICAL);
+    homeSelectionClose = text("", AppStyle.TYPE_LABEL, AppStyle.INK);
+    AppStyle.stylePlayOpticalCircleButton(
+        homeSelectionClose,
+        R.drawable.ic_ui_close,
+        UiPolishPolicy.ICON_CLOSE_DP,
+        AppStyle.INK,
+        3);
+    homeSelectionClose.setContentDescription("退出选择");
+    homeSelectionClose.setOnClickListener(
+        v -> {
+          if (manageMode) exitManageMode();
+          else if (batchPasteMode) exitBatchPaste();
+        });
+    LinearLayout.LayoutParams closeLp =
+        new LinearLayout.LayoutParams(
+            dp(UiPolishPolicy.PLAY_TOP_TOUCH_DP), dp(UiPolishPolicy.PLAY_TOP_TOUCH_DP));
+    closeLp.rightMargin = dp(6);
+    homeSelectionHeader.addView(homeSelectionClose, closeLp);
+
     historyTitle = text("最近照片", AppStyle.TYPE_HEADING, INK);
     AppStyle.setNumericTypeface(historyTitle);
     AppStyle.setTypeface(historyTitle, AppStyle.FONT_BOLD);
+    historyTitle.setTextSize(16);
+    historyTitle.setSingleLine(true);
     historyTitle.setMaxLines(1);
-    homeSelectionHeader.addView(historyTitle, new LinearLayout.LayoutParams(0, dp(40), 1));
+    historyTitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
+    historyTitle.setGravity(Gravity.CENTER_VERTICAL);
+    historyTitle.setIncludeFontPadding(false);
+    homeSelectionHeader.addView(historyTitle, new LinearLayout.LayoutParams(0, dp(44), 1));
     manageHeaderActions = horizontal();
     manageHeaderActions.setGravity(Gravity.CENTER_VERTICAL | Gravity.END);
-    homeSelectAll = text("全选", AppStyle.TYPE_BODY, GOLD);
-    AppStyle.setTypeface(homeSelectAll, AppStyle.FONT_MEDIUM);
+    homeSelectAll = text("全选", AppStyle.TYPE_BODY, AppStyle.INK);
+    AppStyle.setTypeface(homeSelectAll, AppStyle.FONT_SEMIBOLD);
     homeSelectAll.setGravity(Gravity.CENTER);
-    homeSelectAll.setPadding(dp(14), 0, 0, 0);
+    homeSelectAll.setTextSize(12);
+    homeSelectAll.setSingleLine(true);
+    homeSelectAll.setIncludeFontPadding(false);
+    homeSelectAll.setBackground(AppStyle.playOpticalCapsuleAction(this, 18f, 4));
+    homeSelectAll.setPadding(dp(12), dp(4), dp(12), dp(4));
     homeSelectAll.setMinHeight(dp(44));
     homeSelectAll.setContentDescription("全选照片");
     homeSelectAll.setOnClickListener(v -> selectAllPhotos());
     manageHeaderActions.addView(homeSelectAll, new LinearLayout.LayoutParams(-2, dp(44)));
     homeClearSelection = text("取消选择", AppStyle.TYPE_BODY, MUTED);
-    AppStyle.setTypeface(homeClearSelection, AppStyle.FONT_MEDIUM);
+    AppStyle.setTypeface(homeClearSelection, AppStyle.FONT_SEMIBOLD);
     homeClearSelection.setGravity(Gravity.CENTER);
-    homeClearSelection.setPadding(dp(16), 0, 0, 0);
+    homeClearSelection.setTextSize(12);
+    homeClearSelection.setSingleLine(true);
+    homeClearSelection.setIncludeFontPadding(false);
+    homeClearSelection.setBackground(AppStyle.playOpticalCapsuleAction(this, 18f, 4));
+    homeClearSelection.setPadding(dp(11), dp(4), dp(11), dp(4));
     homeClearSelection.setMinHeight(dp(44));
     homeClearSelection.setContentDescription("取消选择全部照片");
     homeClearSelection.setOnClickListener(v -> clearManageSelection());
-    manageHeaderActions.addView(homeClearSelection, new LinearLayout.LayoutParams(-2, dp(44)));
+    LinearLayout.LayoutParams clearLp = new LinearLayout.LayoutParams(-2, dp(44));
+    clearLp.leftMargin = dp(6);
+    manageHeaderActions.addView(homeClearSelection, clearLp);
     manageHeaderActions.setVisibility(View.GONE);
     homeSelectionHeader.addView(manageHeaderActions, new LinearLayout.LayoutParams(-2, dp(44)));
     homeSelectionHeader.setVisibility(View.GONE);
-    LinearLayout.LayoutParams selHdrLp = new LinearLayout.LayoutParams(-1, -2);
-    selHdrLp.bottomMargin = dp(10);
-    homePopulatedSection.addView(homeSelectionHeader, selHdrLp);
+    homeFloatingHeaderInner.addView(homeSelectionHeader, new LinearLayout.LayoutParams(-1, -2));
 
-    historyList = vertical();
+    historyList = new PlayLibraryRows(this);
     add(homePopulatedSection, historyList, -1, -2);
     content.addView(homePopulatedSection, popSecLp);
     syncHomeModeChrome();
@@ -1982,21 +2303,26 @@ public final class MainActivity extends Activity {
     batchPasteBar.setEnabled(false);
     batchPasteBar.setOnClickListener(v -> pasteToBatch());
     manageDeleteBar = button("删除", AppStyle.ON_PRIMARY, AppStyle.PRIMARY);
+    manageDeleteBar.setTag("home.manage.delete");
     manageDeleteBar.setTextSize(AppStyle.TYPE_BODY);
     AppStyle.setTypeface(manageDeleteBar, AppStyle.FONT_BOLD);
     manageDeleteBar.setEnabled(false);
     manageDeleteBar.setOnClickListener(v -> confirmManageDelete());
+    manageExportBar = button("导出", AppStyle.ON_PRIMARY, AppStyle.PRIMARY);
+    manageExportBar.setTag("home.manage.export");
+    manageExportBar.setTextSize(AppStyle.TYPE_BODY);
+    AppStyle.setTypeface(manageExportBar, AppStyle.FONT_BOLD);
+    manageExportBar.setEnabled(false);
+    manageExportBar.setOnClickListener(v -> confirmBatchExport());
     batchPasteShell = new FrameLayout(this);
-    batchPasteShell.setBackgroundColor(AppStyle.SURFACE);
-    View topDivider = new View(this);
-    topDivider.setBackgroundColor(AppStyle.OUTLINE);
-    batchPasteShell.addView(
-        topDivider, new FrameLayout.LayoutParams(-1, Math.max(1, dp(.75f)), Gravity.TOP));
+    batchPasteShell.setBackground(null);
+    batchPasteShell.setClipChildren(false);
+    batchPasteShell.setClipToPadding(false);
     FrameLayout barStack = new FrameLayout(this);
     LinearLayout batchActions = new LinearLayout(this);
     batchActions.setOrientation(LinearLayout.HORIZONTAL);
     batchActions.setGravity(Gravity.CENTER_VERTICAL);
-    batchActions.setPadding(dp(18), dp(12), dp(18), dp(18));
+    batchActions.setPadding(0, 0, 0, 0);
     TextView batchCancel = button("取消", INK, AppStyle.CONTROL);
     batchCancel.setGravity(Gravity.CENTER);
     batchCancel.setPadding(dp(12), 0, dp(12), 0);
@@ -2006,12 +2332,12 @@ public final class MainActivity extends Activity {
     batchPasteBar.setPadding(dp(12), 0, dp(12), 0);
     LinearLayout.LayoutParams pasteParams =
         new LinearLayout.LayoutParams(0, dp(AppStyle.TOUCH_PRIMARY), 1);
-    pasteParams.leftMargin = dp(12);
+    pasteParams.leftMargin = dp(6);
     batchActions.addView(batchPasteBar, pasteParams);
     LinearLayout manageActions = new LinearLayout(this);
     manageActions.setOrientation(LinearLayout.HORIZONTAL);
     manageActions.setGravity(Gravity.CENTER_VERTICAL);
-    manageActions.setPadding(dp(18), dp(12), dp(18), dp(18));
+    manageActions.setPadding(0, 0, 0, 0);
     TextView manageCancel = button("取消", INK, AppStyle.CONTROL);
     manageCancel.setGravity(Gravity.CENTER);
     manageCancel.setPadding(dp(12), 0, dp(12), 0);
@@ -2021,15 +2347,42 @@ public final class MainActivity extends Activity {
     manageDeleteBar.setPadding(dp(12), 0, dp(12), 0);
     LinearLayout.LayoutParams deleteParams =
         new LinearLayout.LayoutParams(0, dp(AppStyle.TOUCH_PRIMARY), 1);
-    deleteParams.leftMargin = dp(12);
+    deleteParams.leftMargin = dp(6);
     manageActions.addView(manageDeleteBar, deleteParams);
+    LinearLayout.LayoutParams exportParams =
+        new LinearLayout.LayoutParams(0, dp(AppStyle.TOUCH_PRIMARY), 1);
+    exportParams.leftMargin = dp(6);
+    manageActions.addView(manageExportBar, exportParams);
     manageActions.setVisibility(View.GONE);
     manageActionRow = manageActions;
+    AppStyle.playDockActionButton(batchCancel, false, false);
+    AppStyle.playDockActionButton(batchPasteBar, true, false);
+    AppStyle.playDockActionButton(manageCancel, false, false);
+    AppStyle.playDockSoftDangerButton(manageDeleteBar);
+    AppStyle.playDockActionButton(manageExportBar, true, false);
+    for (TextView action : new TextView[] {manageDeleteBar, manageExportBar}) {
+      action.setPadding(dp(3), 0, dp(3), 0);
+      action.setAutoSizeTextTypeUniformWithConfiguration(
+          10, 14, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
+    }
     barStack.addView(batchActions, new FrameLayout.LayoutParams(-1, -2));
     barStack.addView(manageActions, new FrameLayout.LayoutParams(-1, -2));
-    FrameLayout centeredBar =
-        FoldableUi.wrapCenteredMaxWidth(this, barStack, FoldableLayout::homeConstrainedMaxDp);
-    batchPasteShell.addView(centeredBar, new FrameLayout.LayoutParams(-1, -2));
+    FrameLayout actionDock = new FrameLayout(this);
+    int dockPad = dp(UiPolishPolicy.PLAY_DOCK_INSET_DP);
+    actionDock.setPadding(dockPad, dockPad, dockPad, dockPad);
+    actionDock.setBackground(
+        AppStyle.playNavDockShell(this, UiPolishPolicy.PLAY_DOCK_OUTER_R_DP));
+    actionDock.setClipToOutline(true);
+    AppStyle.applyPlayElevation(actionDock, 4f, 9f);
+    actionDock.setClickable(true);
+    actionDock.addView(barStack, new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER_VERTICAL));
+    int dockW = dp(UiPolishPolicy.homeDockWidthDp(FoldableUi.windowWidthDp(this)));
+    FrameLayout.LayoutParams dockLp =
+        new FrameLayout.LayoutParams(
+            dockW, dp(UiPolishPolicy.PLAY_DOCK_H_DP), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+    dockLp.topMargin = dp(16);
+    dockLp.bottomMargin = dp(14);
+    batchPasteShell.addView(actionDock, dockLp);
     batchPasteShell.addOnLayoutChangeListener(
         (view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
           if (bottom - top != oldBottom - oldTop) updateBatchPasteInsets();
@@ -2045,46 +2398,39 @@ public final class MainActivity extends Activity {
   private void buildHomeNav() {
     homeNav = new FrameLayout(this);
     homeNav.setTag("home.nav");
-    homeNav.setBackground(AppStyle.easedScrim(AppStyle.BG, false, .98f));
+    homeNav.setClipChildren(false);
+    homeNav.setClipToPadding(false);
+    homeNav.setBackground(null);
     FrameLayout pill = new FrameLayout(this);
     pill.setPadding(dp(4), dp(4), dp(4), dp(4));
-    GradientDrawable navBg =
-        AppStyle.shape(this, AppStyle.withAlpha(AppStyle.SURFACE, .96f), AppStyle.R_DOCK, true);
-    pill.setBackground(navBg);
+    float dockOuterR = UiPolishPolicy.PLAY_DOCK_OUTER_R_DP;
+    float dockInnerR = UiPolishPolicy.PLAY_DOCK_INNER_R_DP;
+    int dockHeight = dp(UiPolishPolicy.PLAY_DOCK_H_DP);
+    int innerHeight = dp(UiPolishPolicy.PLAY_DOCK_INNER_H_DP);
+    pill.setBackground(AppStyle.playNavDockShell(this, dockOuterR));
     pill.setClipToOutline(true);
-    pill.setElevation(dp(8));
+    AppStyle.applyPlayElevation(pill, 4f, 9f);
     pill.setClickable(true);
     homeNavPill = pill;
     HomeTab[] tabs = HomeTab.values();
-    int maxNavDp = tabs.length <= 3 ? 276 : 336;
-    int availW = FoldableUi.visibleWindowWidthPx(this);
-    if (availW <= 0) availW = getResources().getDisplayMetrics().widthPixels;
-    int navWidth = Math.min(dp(maxNavDp), Math.max(dp(180), availW - dp(32)));
-    int innerWidth = Math.max(1, navWidth - dp(8));
-    homeNavSlotWidth = innerWidth / tabs.length;
+    int navWidth = dp(UiPolishPolicy.homeDockWidthDp(FoldableUi.windowWidthDp(this)));
+    playHomeNavRow = new PlayHomeNavRow(this);
+    homeNavIndicator = null;
+    LinearLayout tabsRow = playHomeNavRow;
 
-    homeNavIndicator = new View(this);
-    homeNavIndicator.setBackground(AppStyle.selectedShape(this, AppStyle.R_DOCK_INNER));
-    homeNavIndicator.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-    pill.addView(
-        homeNavIndicator,
-        new FrameLayout.LayoutParams(homeNavSlotWidth, dp(50), Gravity.START | Gravity.CENTER_VERTICAL));
-
-    LinearLayout tabsRow = horizontal();
     String[] labels = {"首页", "观片台", "设置"};
     String[] tags = {"home.nav.home", "home.nav.lighttable", "home.nav.settings"};
-    int[] icons = {
-      R.drawable.ic_ui_nav_home,
-      R.drawable.ic_ui_nav_lighttable,
-      R.drawable.ic_ui_nav_settings
-    };
+    int inactiveColor =
+        AppStyle.isLight()
+            ? UiPolishPolicy.PLAY_DOCK_INACTIVE_LIGHT
+            : UiPolishPolicy.PLAY_DOCK_INACTIVE_DARK;
+    int iconDp = UiPolishPolicy.ICON_DOCK_DP;
     for (int i = 0; i < tabs.length; i++) {
       final HomeTab target = tabs[i];
       LinearLayout item = vertical();
       item.setGravity(Gravity.CENTER);
       item.setClickable(true);
       item.setFocusable(true);
-      item.setContentDescription(labels[i]);
       item.setTag(tags[i]);
       // Trigger feedback from the accepted click, including keyboard and accessibility clicks.
       item.setTag(R.id.haptic_on_click, Boolean.TRUE);
@@ -2092,13 +2438,13 @@ public final class MainActivity extends Activity {
           new android.graphics.drawable.RippleDrawable(
               ColorStateList.valueOf(AppStyle.RIPPLE),
               null,
-              AppStyle.shape(this, Color.WHITE, AppStyle.R_DOCK_INNER, false)));
+              AppStyle.shape(this, Color.WHITE, dockInnerR, false)));
       FrameLayout iconBox = new FrameLayout(this);
       ImageView icon = new ImageView(this);
-      icon.setImageResource(icons[i]);
+      icon.setImageResource(HOME_NAV_ICONS[i]);
       icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
       icon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-      iconBox.addView(icon, new FrameLayout.LayoutParams(dp(19), dp(19), Gravity.CENTER));
+      iconBox.addView(icon, new FrameLayout.LayoutParams(dp(iconDp), dp(iconDp), Gravity.CENTER));
       if (target == HomeTab.SETTINGS) {
         settingsNavDot = navDot();
         settingsNavDot.setTag("home.nav.dot");
@@ -2108,13 +2454,34 @@ public final class MainActivity extends Activity {
         iconBox.addView(settingsNavDot, dotParams);
       }
       item.addView(iconBox, new LinearLayout.LayoutParams(dp(32), dp(22)));
-      TextView label = text(labels[i], AppStyle.TYPE_MICRO, MUTED);
+      TextView label = text(labels[i], AppStyle.TYPE_MICRO, inactiveColor);
+      item.setContentDescription(labels[i]);
       label.setGravity(Gravity.CENTER);
       label.setSingleLine(true);
+      label.setHorizontallyScrolling(false);
       label.setEllipsize(android.text.TextUtils.TruncateAt.END);
+      label.setPadding(dp(6), 0, dp(6), 0);
+      int minPx =
+          Math.max(
+              1,
+              Math.round(
+                  android.util.TypedValue.applyDimension(
+                      android.util.TypedValue.COMPLEX_UNIT_SP,
+                      UiPolishPolicy.MIN_DOCK_AUTOSIZE_SP,
+                      getResources().getDisplayMetrics())));
+      int maxPx =
+          Math.max(
+              minPx + 1,
+              Math.round(
+                  android.util.TypedValue.applyDimension(
+                      android.util.TypedValue.COMPLEX_UNIT_SP,
+                      UiPolishPolicy.MIN_DOCK_LABEL_SP,
+                      getResources().getDisplayMetrics())));
+      label.setAutoSizeTextTypeUniformWithConfiguration(
+          Math.min(minPx, dp(12)), maxPx, 1, android.util.TypedValue.COMPLEX_UNIT_PX);
       label.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-      LinearLayout.LayoutParams labelParams = new LinearLayout.LayoutParams(-2, -2);
-      labelParams.topMargin = dp(2);
+      LinearLayout.LayoutParams labelParams = new LinearLayout.LayoutParams(-1, -2);
+      labelParams.topMargin = dp(1);
       item.addView(label, labelParams);
       item.setOnClickListener(
           v -> {
@@ -2124,29 +2491,17 @@ public final class MainActivity extends Activity {
             selectHomeTab(target);
           });
       homeNavSlots[i] = new NavTabSlot(item, icon, label);
-      tabsRow.addView(item, new LinearLayout.LayoutParams(0, dp(50), 1));
+      playHomeNavRow.addTab(item, label, innerHeight);
     }
-    pill.addView(tabsRow, new FrameLayout.LayoutParams(-1, dp(50)));
-    tabsRow.addOnLayoutChangeListener(
-        (v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
-          int w = right - left;
-          if (w <= 0 || homeNavIndicator == null) return;
-          int slotW = w / tabs.length;
-          if (slotW != homeNavSlotWidth) {
-            homeNavSlotWidth = slotW;
-            ViewGroup.LayoutParams lp = homeNavIndicator.getLayoutParams();
-            lp.width = slotW;
-            homeNavIndicator.setLayoutParams(lp);
-            positionHomeNavIndicator(activeHomeTab.ordinal(), false);
-          }
-        });
+    pill.addView(tabsRow, new FrameLayout.LayoutParams(-1, innerHeight));
     FrameLayout.LayoutParams pillParams =
         new FrameLayout.LayoutParams(
-            navWidth, dp(58), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-    pillParams.bottomMargin = dp(16);
+            navWidth, dockHeight, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+    pillParams.bottomMargin = dp(14);
     homeNav.addView(pill, pillParams);
     homeStage.addView(
-        homeNav, new FrameLayout.LayoutParams(-1, dp(96), Gravity.BOTTOM));
+        homeNav, new FrameLayout.LayoutParams(-1, dp(86), Gravity.BOTTOM));
+    applyPlayBottomInsets();
     updateHomeNavSelection(false);
     syncHomeNavVisibility();
     if (settingsNavDot != null)
@@ -2154,6 +2509,10 @@ public final class MainActivity extends Activity {
   }
 
   private void positionHomeNavIndicator(int index, boolean animate) {
+    if (playHomeNavRow != null) {
+      playHomeNavRow.select(index, animate);
+      return;
+    }
     if (homeNavIndicator == null) return;
     float targetX = index * homeNavSlotWidth;
     homeNavIndicator.animate().cancel();
@@ -2172,24 +2531,29 @@ public final class MainActivity extends Activity {
   private void updateHomeNavSelection(boolean animate) {
     HomeTab[] tabs = HomeTab.values();
     positionHomeNavIndicator(activeHomeTab.ordinal(), animate);
+    int inactiveTint =
+        AppStyle.isLight()
+            ? UiPolishPolicy.PLAY_DOCK_INACTIVE_LIGHT
+            : UiPolishPolicy.PLAY_DOCK_INACTIVE_DARK;
     for (int i = 0; i < tabs.length && i < homeNavSlots.length; i++) {
       NavTabSlot slot = homeNavSlots[i];
       if (slot == null) continue;
       boolean selected = tabs[i] == activeHomeTab;
       slot.container.setSelected(selected);
-      slot.icon.setImageTintList(ColorStateList.valueOf(selected ? GOLD : MUTED));
-      slot.label.setTextColor(selected ? INK : MUTED);
+      slot.icon.setImageResource(selected ? HOME_NAV_ACTIVE_ICONS[i] : HOME_NAV_ICONS[i]);
+      slot.icon.setImageTintList(ColorStateList.valueOf(selected ? GOLD : inactiveTint));
+      slot.label.setTextColor(selected ? INK : inactiveTint);
       AppStyle.setTypeface(slot.label, selected ? AppStyle.FONT_SEMIBOLD : AppStyle.FONT_MEDIUM);
       slot.icon.animate().cancel();
       if (animate && selected && ValueAnimator.areAnimatorsEnabled()) {
-        slot.icon.setScaleX(.84f);
-        slot.icon.setScaleY(.84f);
+        slot.icon.setScaleX(.86f);
+        slot.icon.setScaleY(.86f);
         slot.icon
             .animate()
             .scaleX(1f)
             .scaleY(1f)
-            .setDuration(220)
-            .setInterpolator(new android.view.animation.OvershootInterpolator(2.0f))
+            .setDuration(210)
+            .setInterpolator(new android.view.animation.OvershootInterpolator(1.6f))
             .start();
       } else {
         slot.icon.setScaleX(1f);
@@ -2228,15 +2592,18 @@ public final class MainActivity extends Activity {
     if (target == HomeTab.HOME) {
       homeTabHost.setVisibility(View.GONE);
       homeContainer.setVisibility(View.VISIBLE);
+      if (homeFloatingHeader != null) homeFloatingHeader.setVisibility(View.VISIBLE);
       if (homeImages != null) homeImages.loadVisible();
       incoming = homeContainer;
     } else if (target == HomeTab.LIGHT_TABLE) {
       homeContainer.setVisibility(View.GONE);
+      if (homeFloatingHeader != null) homeFloatingHeader.setVisibility(View.GONE);
       homeTabHost.setVisibility(View.VISIBLE);
       attachLightTable();
       incoming = homeTabHost;
     } else {
       homeContainer.setVisibility(View.GONE);
+      if (homeFloatingHeader != null) homeFloatingHeader.setVisibility(View.GONE);
       homeTabHost.setVisibility(View.VISIBLE);
       attachSettings();
       incoming = homeTabHost;
@@ -2474,6 +2841,13 @@ public final class MainActivity extends Activity {
 
       @Override
       public void dismiss() {
+        View focused = getCurrentFocus();
+        if (focused != null) {
+          android.view.inputmethod.InputMethodManager imm =
+              (android.view.inputmethod.InputMethodManager)
+                  MainActivity.this.getSystemService(INPUT_METHOD_SERVICE);
+          if (imm != null) imm.hideSoftInputFromWindow(focused.getWindowToken(), 0);
+        }
         if (hostRef[0] != null && isShowing() && !hostRef[0].isDismissing()) {
           hostRef[0].dismissAnimated();
           return;
@@ -2496,19 +2870,19 @@ public final class MainActivity extends Activity {
     dialog.setCanceledOnTouchOutside(true);
 
     LinearLayout card = vertical();
-    AppStyle.surface(card, AppStyle.SURFACE, AppStyle.R_LARGE, true);
+    AppStyle.surface(card, AppStyle.SURFACE, UiPolishPolicy.PLAY_SHEET_R_DP, true);
     card.setClipToOutline(true);
-    card.setPadding(dp(20), dp(24), dp(20), dp(16));
+    card.setPadding(dp(20), dp(22), dp(20), dp(16));
     boolean inLibrary = findFrame(editorBaselineId) != null;
     TextView title =
         text(inLibrary ? "保留这次编辑？" : "要放弃当前修改吗？", AppStyle.TYPE_HEADING, AppStyle.INK);
-    title.setGravity(Gravity.CENTER);
     AppStyle.setTypeface(title, AppStyle.FONT_BOLD);
+    title.setAccessibilityHeading(true);
     card.addView(title, new LinearLayout.LayoutParams(-1, -2));
 
     if (inLibrary) {
       TextView sub = text("保存后可在观片台与最近照片中直接使用本次效果", AppStyle.TYPE_MICRO, AppStyle.MUTED);
-      sub.setGravity(Gravity.CENTER);
+      sub.setGravity(Gravity.START);
       LinearLayout.LayoutParams subP = new LinearLayout.LayoutParams(-1, -2);
       subP.topMargin = dp(6);
       card.addView(sub, subP);
@@ -2941,13 +3315,26 @@ public final class MainActivity extends Activity {
         break;
       }
     }
+    boolean showSelected = !panelCollapsed;
     if (tabRow.getTabCount() != labels.length) {
       controls.removeIf(v -> descendant(v, tabRow));
+      tabRow.setItemIcons(
+          new int[] {
+            R.drawable.ic_ui_tool_film,
+            R.drawable.ic_ui_tool_adjust,
+            R.drawable.ic_ui_tool_border,
+            R.drawable.ic_ui_tool_texture,
+            R.drawable.ic_editor_crop
+          });
       tabRow.setItems(labels, currentIdx, idx -> selectEditorTool(tools[idx]));
-      for (int i = 0; i < tabRow.getTabCount(); i++) controls.add(tabRow.getTabView(i));
+      for (int i = 0; i < tabRow.getTabCount(); i++) {
+        TextView tv = tabRow.getTabView(i);
+        controls.add(tv);
+        if (tools[i] == 3) tv.setTag("editor.crop");
+      }
     }
     boolean animate = editorScreen != null && editorScreen.isShown();
-    tabRow.setIndicatorVisible(true, animate);
+    tabRow.setIndicatorVisible(showSelected, animate);
     tabRow.select(currentIdx, animate);
     int[] modDots = new int[labels.length];
     modDots[4] = hasGeometryEdits() ? GOLD : 0;
@@ -3017,10 +3404,12 @@ public final class MainActivity extends Activity {
     ImageView badge = filmBadges.get(stockId);
     if (favorite && badge == null) {
       badge = favoriteBadgeView();
+      int margin = dp(5f);
+      int badgeSz = dp(14);
       FrameLayout.LayoutParams params =
-          new FrameLayout.LayoutParams(dp(14), dp(14), Gravity.TOP | Gravity.END);
-      params.topMargin = dp(5);
-      params.rightMargin = dp(5);
+          new FrameLayout.LayoutParams(badgeSz, badgeSz, Gravity.TOP | Gravity.START);
+      params.topMargin = margin;
+      params.leftMargin = margin;
       frame.addView(badge, params);
       filmBadges.put(stockId, badge);
     } else if (!favorite && badge != null) {
@@ -3029,18 +3418,39 @@ public final class MainActivity extends Activity {
     }
   }
 
-  /**
-   * Draws the selected-film stroke in the 3dp gutter around the thumbnail, so it never covers
-   * image pixels. A plain foreground stroke is centred on the frame edge and half of it gets
-   * clipped; keeping {@code inset = max(0, dp(3) - dp(2))} prevents 1px bleed on fractional
-   * densities (1.75x / 2.75x).
-   */
   private void setFilmSelectionRing(FrameLayout frame, boolean selected) {
-    GradientDrawable ring = box(Color.TRANSPARENT, 12f);
-    int stroke = selected ? dp(2) : Math.max(1, dp(.75f));
-    ring.setStroke(stroke, selected ? GOLD : AppStyle.OUTLINE);
-    int inset = Math.max(0, dp(3) - stroke);
-    frame.setForeground(new InsetDrawable(ring, inset, inset, inset, inset));
+    frame.setBackground(AppStyle.playSpecimenMat(this, selected));
+    frame.setForeground(null);
+  }
+
+  private void styleFilmThumbContainer(
+      FrameLayout frame, ImageView thumb, Stock stock, boolean selected) {
+    int pad = dp(UiPolishPolicy.PLAY_FILM_TILE_INSET_DP);
+    frame.setPadding(pad, pad, pad, pad);
+    setFilmSelectionRing(frame, selected);
+    thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
+    thumb.setTag(stock.id);
+    float innerR = UiPolishPolicy.PLAY_FILM_TILE_INNER_R_DP;
+    thumb.setBackground(box(AppStyle.CONTROL, innerR));
+    thumb.setClipToOutline(true);
+    GradientDrawable rim = box(Color.TRANSPARENT, innerR);
+    rim.setStroke(Math.max(1, dp(.5f)), AppStyle.isLight() ? 0x14111113 : 0x20ffffff);
+    thumb.setForeground(rim);
+    Bitmap cachedThumb =
+        FilmStockPolicy.isNone(stock.id) ? originalFilmThumb() : filmThumbs.get(stock.id);
+    if (cachedThumb != null && !cachedThumb.isRecycled()) {
+      thumb.setImageBitmap(cachedThumb);
+    }
+    frame.addView(thumb, new FrameLayout.LayoutParams(-1, -1));
+  }
+
+  private void styleFilmTileLabel(TextView name, boolean selected) {
+    name.setTextSize(UiPolishPolicy.PLAY_FILM_CODE_SP);
+    name.setTextColor(selected ? GOLD : (AppStyle.isLight() ? 0xff4c4c55 : 0xffaeaeb8));
+    AppStyle.setNumericTypeface(name, selected ? AppStyle.FONT_SEMIBOLD : AppStyle.FONT_MEDIUM);
+    name.setSingleLine(true);
+    name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+    name.setGravity(Gravity.CENTER);
   }
 
   private void buildPanel() {
@@ -3053,17 +3463,25 @@ public final class MainActivity extends Activity {
 
   private void buildPanel(boolean preserveTransition, boolean preserveCollapsed) {
     if (panel == null) return;
-    // Keep the deferred crop tool's ID reserved without exposing its panel.
     if (selectedTab == 3) selectedTab = 0;
-    // 换照片从「全部」开头展示；未编辑照片默认选「无」，已编辑照片保留参数。
     String sessionKey = sourceFile == null ? "internal" : sourceFile.getAbsolutePath();
-    if (!sessionKey.equals(filmSessionKey)) {
+    boolean samePhoto = sessionKey.equals(filmSessionKey);
+    int restoreScrollY =
+        samePhoto
+                && panelScroll != null
+                && selectedTab == lastBuiltPanelTab
+                && (selectedTab != 2 || gradeSection.equals(lastBuiltGradeSection))
+            ? panelScroll.getScrollY()
+            : 0;
+    lastBuiltPanelTab = selectedTab;
+    lastBuiltGradeSection = gradeSection;
+    if (!samePhoto) {
       filmSessionKey = sessionKey;
       if (!preserveCollapsed) panelCollapsed = false;
       preserveTransition = false;
       categoryScrollX.clear();
       filmCategory = "全部";
-      pendingFilmScrollX = 0;
+      pendingFilmScrollX = -1;
       frameStyleScrollX = 0;
       ++halfFrameTicket;
       choosingHalfFrame = false;
@@ -3089,14 +3507,20 @@ public final class MainActivity extends Activity {
     thumbStocksRef = new ArrayList<>();
     sliders.clear();
     values.clear();
+    sliderBadges.clear();
+    if (selectedTab == 1) {
+      SeasonalFilmPack.Entry seasonalPaperCheck =
+          SeasonalFilmPack.findById(resolvedFilmStock(settings));
+      if (noFilm() || (seasonalPaperCheck == null && positiveFilm())) {
+        selectedTab = 0;
+        prevFilmModeIndex = -1;
+      }
+    }
     buildToolNavigation();
     ScrollView scroll = new ScrollView(this);
     panelScroll = scroll;
     scroll.setFillViewport(true);
     AppStyle.hideScrollBars(scroll);
-    // 面板底部原来是一条硬切口：内容滚到一半时最后一行被齐着切掉，看起来像「被裁」而不是
-    // 「还能往下滚」——曲线页当初被当成 bug 报上来，就是这个观感。盖一层从透明到面板色的
-    // 渐隐，只在下面确实还有内容时出现，滚到底就消失。它不吃触摸，只是提示层。
     FrameLayout body = new FrameLayout(this);
     body.addView(scroll, new FrameLayout.LayoutParams(-1, -1));
     panelFade = new View(this);
@@ -3105,26 +3529,25 @@ public final class MainActivity extends Activity {
     panelFade.setFocusable(false);
     panelFade.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
     panelFade.setAlpha(0f);
-    body.addView(panelFade, new FrameLayout.LayoutParams(-1, dp(FADE_ROW_DP + 6), Gravity.BOTTOM));
+    body.addView(panelFade, new FrameLayout.LayoutParams(-1, dp(14), Gravity.BOTTOM));
     panelTopFade = new View(this);
     panelTopFade.setBackground(AppStyle.easedScrim(AppStyle.BG, true));
     panelTopFade.setClickable(false);
     panelTopFade.setFocusable(false);
     panelTopFade.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
     panelTopFade.setAlpha(0f);
-    body.addView(panelTopFade, new FrameLayout.LayoutParams(-1, dp(26), Gravity.TOP));
+    body.addView(panelTopFade, new FrameLayout.LayoutParams(-1, dp(12), Gravity.TOP));
     scroll.setOnScrollChangeListener((v, x, y, oldX, oldY) -> updatePanelFade());
     panelBody = body;
     panel.addView(body, new LinearLayout.LayoutParams(-1, 0, 1));
     editor = vertical();
-    // 外层面板顶圆角 20dp，顶部和左右留 16dp 同心呼吸空间，避免首行控件撞圆角或顶边发挤。
+    editor.setClipChildren(false);
     if (wideEditor() && !panelCollapsed) {
-      editor.setPadding(dp(18), dp(14), dp(18), dp(12));
+      editor.setPadding(dp(16), dp(14), dp(16), dp(12));
     } else {
-      editor.setPadding(dp(16), dp(10), dp(16), dp(12));
+      editor.setPadding(dp(14), dp(10), dp(14), dp(8));
     }
     editor.setClipToPadding(false);
-    // 内容增减会改变「能不能滚」，渐隐跟着重判一次。
     editor.addOnLayoutChangeListener(
         (v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) ->
             panel.post(this::updatePanelFade));
@@ -3133,39 +3556,10 @@ public final class MainActivity extends Activity {
     syncHistogramVisibility();
     if (!preserveTransition) updateEditorLayout();
     boolean wideFilmHeader = wideEditor() && !panelCollapsed;
-    if (selectedTab == 0) {
-      LinearLayout filmHdr = horizontal();
-      TextView filmHeading = text("胶片型号", wideFilmHeader ? AppStyle.TYPE_BODY : AppStyle.TYPE_LABEL, INK);
-      AppStyle.setTypeface(filmHeading, AppStyle.FONT_BOLD);
-      filmHdr.addView(filmHeading, new LinearLayout.LayoutParams(0, -2, 1));
-      SeasonalFilmPack.Entry seasonalPaperEntry =
-          SeasonalFilmPack.findById(resolvedFilmStock(settings));
-      boolean showPaperEntry = !noFilm() && (seasonalPaperEntry != null || !positiveFilm());
-      if (showPaperEntry) {
-        TextView paperEntry = button("相纸印相 ›", GOLD, AppStyle.CONTROL);
-        paperEntry.setTextSize(AppStyle.TYPE_LABEL);
-        paperEntry.setMinHeight(0);
-        paperEntry.setPadding(dp(12), 0, dp(12), 0);
-        paperEntry.setSingleLine(true);
-        paperEntry.setOnClickListener(
-            v -> {
-              prevFilmModeIndex = 0;
-              selectedTab = 1;
-              buildPanel(true);
-              animatePanel();
-            });
-        controls.add(paperEntry);
-        add(filmHdr, paperEntry, -2, wideFilmHeader ? 30 : 28);
-      }
-      add(editor, filmHdr, -1, wideFilmHeader ? 34 : 32);
-      gap(editor, wideFilmHeader ? 12 : 8);
-    } else if (selectedTab == 1) {
+    if (selectedTab == 1) {
       LinearLayout paperHdr = horizontal();
-      TextView backFilm = button("‹ 胶片", MUTED, AppStyle.CONTROL);
-      backFilm.setTextSize(AppStyle.TYPE_LABEL);
-      backFilm.setMinHeight(0);
-      backFilm.setPadding(dp(10), 0, dp(10), 0);
-      backFilm.setSingleLine(true);
+      paperHdr.setGravity(Gravity.CENTER_VERTICAL);
+      TextView backFilm = buildPlayCeramicActionPill("‹ 胶片", false);
       backFilm.setOnClickListener(
           v -> {
             prevFilmModeIndex = 1;
@@ -3174,7 +3568,7 @@ public final class MainActivity extends Activity {
             animatePanel();
           });
       controls.add(backFilm);
-      add(paperHdr, backFilm, -2, wideFilmHeader ? 30 : 28);
+      add(paperHdr, backFilm, -2, wideFilmHeader ? 32 : 30);
       TextView paperHeading =
           text("相纸与印相", wideFilmHeader ? AppStyle.TYPE_BODY : AppStyle.TYPE_LABEL, INK);
       AppStyle.setTypeface(paperHeading, AppStyle.FONT_BOLD);
@@ -3188,7 +3582,8 @@ public final class MainActivity extends Activity {
       HorizontalScrollView categoryScroll = new HorizontalScrollView(this);
       categoryScroll.setTag("editor.film.categories");
       AppStyle.hideScrollBars(categoryScroll);
-      categoryScroll.setClipToPadding(false);
+      categoryScroll.setClipChildren(true);
+      categoryScroll.setClipToPadding(true);
       List<String> tabs = new ArrayList<>(Arrays.asList(SeasonalFilmPack.categories()));
       tabs.add(2, "预设");
       String[] categories = tabs.toArray(new String[0]);
@@ -3202,6 +3597,13 @@ public final class MainActivity extends Activity {
       }
       final int currentCatIndex = selectedCatIndex;
       SlidingTabBar categoryRow = new SlidingTabBar(this, SlidingTabBar.Variant.SCROLL_PILLS);
+      categoryRow.setIconOnlyItem(
+          1,
+          R.drawable.ic_ui_film_favorite_add,
+          R.drawable.ic_ui_film_favorite_remove,
+          15,
+          "editor.film.cat.fav",
+          "收藏");
       categoryRow.setItems(
           categories,
           currentCatIndex,
@@ -3211,7 +3613,8 @@ public final class MainActivity extends Activity {
             clearFavoriteMenu();
             prevFilmCategoryIndex = currentCatIndex;
             filmCategory = category;
-            pendingFilmScrollX = categoryScrollX.getOrDefault(category, 0);
+            pendingFilmScrollX =
+                categoryScrollX.containsKey(category) ? categoryScrollX.get(category) : -1;
             buildPanel();
           });
       if (prevFilmCategoryIndex >= 0 && prevFilmCategoryIndex != currentCatIndex) {
@@ -3222,16 +3625,38 @@ public final class MainActivity extends Activity {
       }
       categoryScroll.addView(categoryRow, new FrameLayout.LayoutParams(-2, -2));
       categoryScroll.setOnScrollChangeListener((v, x, y, oldX, oldY) -> filmCategoryBarScrollX = x);
+      SeasonalFilmPack.Entry seasonalPaperEntry =
+          SeasonalFilmPack.findById(resolvedFilmStock(settings));
+      boolean showPaperEntry = !noFilm() && (seasonalPaperEntry != null || !positiveFilm());
       if (wideFilmHeader) {
+        LinearLayout filmHdr = horizontal();
+        filmHdr.setGravity(Gravity.CENTER_VERTICAL);
+        TextView filmTitle = text("胶片型号", AppStyle.TYPE_BODY, INK);
+        AppStyle.setTypeface(filmTitle, AppStyle.FONT_BOLD);
+        filmHdr.addView(filmTitle, new LinearLayout.LayoutParams(0, -2, 1f));
+        if (showPaperEntry) {
+          TextView paperBtn = buildPlayCeramicActionPill("相纸印相 ›", false);
+          paperBtn.setOnClickListener(
+              v -> {
+                prevFilmModeIndex = 0;
+                selectedTab = 1;
+                buildPanel(true);
+                animatePanel();
+              });
+          controls.add(paperBtn);
+          filmHdr.addView(paperBtn, new LinearLayout.LayoutParams(-2, dp(32)));
+        }
+        add(editor, filmHdr, -1, 34);
+        gap(editor, 12);
         add(editor, categoryScroll, -1, 36);
       } else {
-        // 分类条按硬件边界裁切 + 右缘渐隐，绝不越过「相纸印相 ›」或滑出面板。
         FrameLayout catWrap = new FrameLayout(this);
         catWrap.setClipChildren(true);
         catWrap.setClipToPadding(true);
         catWrap.setOutlineProvider(android.view.ViewOutlineProvider.BOUNDS);
         catWrap.setClipToOutline(true);
         categoryScroll.setPadding(0, 0, dp(14), 0);
+        categoryScroll.setClipToPadding(false);
         catWrap.addView(categoryScroll, new FrameLayout.LayoutParams(-1, -1));
         View catFade = new View(this);
         catFade.setBackground(
@@ -3240,7 +3665,27 @@ public final class MainActivity extends Activity {
                 new int[] {Color.TRANSPARENT, AppStyle.BG}));
         catFade.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         catWrap.addView(catFade, new FrameLayout.LayoutParams(dp(18), -1, Gravity.END));
-        add(editor, catWrap, -1, 36);
+
+        LinearLayout catAndPaper = horizontal();
+        catAndPaper.setGravity(Gravity.CENTER_VERTICAL);
+        catAndPaper.setClipChildren(true);
+        catAndPaper.setClipToPadding(true);
+        catAndPaper.addView(catWrap, new LinearLayout.LayoutParams(0, dp(36), 1f));
+        if (showPaperEntry) {
+          TextView paperBtn = buildPlayCeramicActionPill("相纸印相 ›", false);
+          paperBtn.setOnClickListener(
+              v -> {
+                prevFilmModeIndex = 0;
+                selectedTab = 1;
+                buildPanel(true);
+                animatePanel();
+              });
+          controls.add(paperBtn);
+          LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(-2, dp(30));
+          pLp.setMarginStart(dp(6));
+          catAndPaper.addView(paperBtn, pLp);
+        }
+        add(editor, catAndPaper, -1, 38);
       }
       if (SeasonalFilmPack.CATEGORY.equals(filmCategory)
           && SeasonalFilmPack.isAvailableForPick()) {
@@ -3250,7 +3695,7 @@ public final class MainActivity extends Activity {
         add(editor, seasonalHint, -1, -2);
         gap(editor, 8);
       } else {
-        gap(editor, 12);
+        gap(editor, wideFilmHeader ? 14 : 10);
       }
       final TextView keepSelectedChip = categoryRow.getTabView(currentCatIndex);
       categoryScroll.post(
@@ -3270,15 +3715,15 @@ public final class MainActivity extends Activity {
             categoryScroll.scrollTo(target, 0);
           });
 
-      // 画廊式胶片选择：方形缩略图就是「当前这张照片用这卷胶片显影后的样子」，标签在下方，
-      // 选中用 2dp 金色描边。缩略图仍逐卷独立 open，显影进程只解码一次源图。
-      final int thumbSize = wideEditor() ? 88 : 68, thumbGap = wideEditor() ? 10 : 8,
-          labelHeight = 22;
+      boolean compactPlayPanel = !wideEditor();
+      final int thumbSize = compactPlayPanel ? 68 : 88,
+          thumbGap = compactPlayPanel ? 9 : 10,
+          labelHeight = compactPlayPanel ? 18 : 22,
+          nameTopMargin = compactPlayPanel ? 5 : 7;
       final int stride = thumbSize + thumbGap;
-      final int cardHeight = thumbSize + 7 + labelHeight + 4;
+      final int cardHeight =
+          thumbSize + nameTopMargin + labelHeight + (compactPlayPanel ? 2 : 4);
       syncThumbCache();
-      // The active card is the one the user is looking at: give it a fresh render chance even
-      // if an earlier transient failure (renderer restart, OOM) had marked it unavailable.
       thumbFailed.remove(settings.optString("film_stock"));
       thumbTargets.clear();
       filmBadges.clear();
@@ -3309,8 +3754,6 @@ public final class MainActivity extends Activity {
             visibleStocks.add(stock);
       }
       if (!visibleStocks.isEmpty()) {
-        // Fill the active card and the first screen from this session's exact neutral files
-        // before the first frame; the remaining cards continue to render in the background.
         List<String> hydrate = new ArrayList<>();
         String selectedStock = settings.optString("film_stock");
         for (Stock stock : visibleStocks)
@@ -3326,16 +3769,13 @@ public final class MainActivity extends Activity {
       }
       if ("预设".equals(filmCategory)) {
         pendingFilmScrollX = -1;
-        filmScrollRef = null;
-        filmGridRef = null;
-        thumbViewsRef = new ArrayList<>();
-        thumbStocksRef = new ArrayList<>();
-        buildPresetGallery(thumbSize, cardHeight);
+        buildPresetGallery(thumbSize, thumbGap, labelHeight, nameTopMargin, cardHeight);
       } else if (filmCategory.equals("收藏") && visibleStocks.isEmpty()) {
         TextView empty = text("长按胶片可收藏", AppStyle.TYPE_BODY, MUTED);
         empty.setGravity(Gravity.CENTER);
         empty.setTag("film.favorite.empty");
-        add(editor, empty, -1, Math.max(cardHeight, 160));
+        empty.setMinimumHeight(dp(Math.max(cardHeight, 120)));
+        editor.addView(empty, new LinearLayout.LayoutParams(-1, 0, 1f));
         pendingFilmScrollX = -1;
         filmScrollRef = null;
         filmGridRef = null;
@@ -3348,8 +3788,8 @@ public final class MainActivity extends Activity {
           && FoldableLayout.editorFilmGridColumns(FoldableUi.windowWidthDp(this)) > 0) {
         int gridCols = FoldableLayout.editorFilmGridColumns(FoldableUi.windowWidthDp(this));
         int panelInnerDp =
-            Math.max(240, FoldableLayout.editorPanelWidthDp(FoldableUi.windowWidthDp(this)) - 28);
-        int cellGapDp = 8;
+            Math.max(240, FoldableLayout.editorPanelWidthDp(FoldableUi.windowWidthDp(this)) - 32);
+        int cellGapDp = 10;
         int gridThumbDp = Math.max(72, (panelInnerDp - cellGapDp * (gridCols - 1)) / gridCols);
         LinearLayout grid = vertical();
         for (int rowStart = 0; rowStart < visibleStocks.size(); rowStart += gridCols) {
@@ -3371,18 +3811,8 @@ public final class MainActivity extends Activity {
             card.setGravity(Gravity.CENTER_HORIZONTAL);
 
             SquareFrameLayout frame = new SquareFrameLayout(this);
-            frame.setPadding(dp(3), dp(3), dp(3), dp(3));
-            setFilmSelectionRing(frame, selected);
             ImageView thumb = new ImageView(this);
-            thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
-            thumb.setTag(stock.id);
-            thumb.setBackground(box(AppStyle.CONTROL, 9f));
-            thumb.setClipToOutline(true);
-            Bitmap cachedThumb =
-                FilmStockPolicy.isNone(stock.id) ? originalFilmThumb() : filmThumbs.get(stock.id);
-            if (cachedThumb != null && !cachedThumb.isRecycled())
-              thumb.setImageBitmap(cachedThumb);
-            frame.addView(thumb, new FrameLayout.LayoutParams(-1, -1));
+            styleFilmThumbContainer(frame, thumb, stock, selected);
             card.addView(frame, new LinearLayout.LayoutParams(-1, -2));
 
             if (!FilmStockPolicy.isNone(stock.id)
@@ -3390,9 +3820,9 @@ public final class MainActivity extends Activity {
                 && !filmCategory.equals("收藏")) {
               ImageView badge = favoriteBadgeView();
               FrameLayout.LayoutParams badgeParams =
-                  new FrameLayout.LayoutParams(dp(14), dp(14), Gravity.TOP | Gravity.END);
+                  new FrameLayout.LayoutParams(dp(14), dp(14), Gravity.TOP | Gravity.START);
               badgeParams.topMargin = dp(5);
-              badgeParams.rightMargin = dp(5);
+              badgeParams.leftMargin = dp(5);
               frame.addView(badge, badgeParams);
               filmBadges.put(stock.id, badge);
             }
@@ -3400,15 +3830,10 @@ public final class MainActivity extends Activity {
 
             TextView name =
                 text(filmCardLabel(stock), AppStyle.TYPE_MICRO, selected ? GOLD : MUTED);
-            AppStyle.setTypeface(
-                name, selected ? AppStyle.FONT_SEMIBOLD : AppStyle.FONT_REGULAR);
-            name.setSingleLine(true);
-            name.setEllipsize(android.text.TextUtils.TruncateAt.END);
-            name.setGravity(Gravity.CENTER);
+            styleFilmTileLabel(name, selected);
             name.setPadding(dp(2), 0, dp(2), 0);
-            LinearLayout.LayoutParams nameLayout =
-                new LinearLayout.LayoutParams(-1, dp(labelHeight));
-            nameLayout.topMargin = dp(5);
+            LinearLayout.LayoutParams nameLayout = new LinearLayout.LayoutParams(-1, dp(20));
+            nameLayout.topMargin = dp(6);
             card.addView(name, nameLayout);
 
             card.setContentDescription(
@@ -3447,7 +3872,7 @@ public final class MainActivity extends Activity {
             thumbTargets.put(stock.id, thumb);
           }
           LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(-1, -2);
-          if (rowStart > 0) rowLp.topMargin = dp(8);
+          if (rowStart > 0) rowLp.topMargin = dp(12);
           grid.addView(row, rowLp);
         }
         add(editor, grid, -1, -2);
@@ -3475,26 +3900,18 @@ public final class MainActivity extends Activity {
         filmScroll.addView(filmCards);
 
         int position = 0;
+        int selectedPos = -1;
         for (Stock stock : visibleStocks) {
           boolean selected = stock.id.equals(settings.optString("film_stock"));
           final int index = position++;
+          if (selected) selectedPos = index;
           LinearLayout card = vertical();
           card.setSelected(selected);
           card.setFocusable(true);
 
           FrameLayout frame = new FrameLayout(this);
-          frame.setPadding(dp(3), dp(3), dp(3), dp(3));
-          setFilmSelectionRing(frame, selected);
           ImageView thumb = new ImageView(this);
-          thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
-          thumb.setTag(stock.id);
-          thumb.setBackground(box(AppStyle.CONTROL, 9f));
-          thumb.setClipToOutline(true);
-          Bitmap cachedThumb =
-              FilmStockPolicy.isNone(stock.id) ? originalFilmThumb() : filmThumbs.get(stock.id);
-          if (cachedThumb != null && !cachedThumb.isRecycled())
-            thumb.setImageBitmap(cachedThumb);
-          frame.addView(thumb, new FrameLayout.LayoutParams(-1, -1));
+          styleFilmThumbContainer(frame, thumb, stock, selected);
           add(card, frame, thumbSize, thumbSize);
 
           if (!FilmStockPolicy.isNone(stock.id)
@@ -3502,9 +3919,9 @@ public final class MainActivity extends Activity {
               && !filmCategory.equals("收藏")) {
             ImageView badge = favoriteBadgeView();
             FrameLayout.LayoutParams badgeParams =
-                new FrameLayout.LayoutParams(dp(14), dp(14), Gravity.TOP | Gravity.END);
+                new FrameLayout.LayoutParams(dp(14), dp(14), Gravity.TOP | Gravity.START);
             badgeParams.topMargin = dp(5);
-            badgeParams.rightMargin = dp(5);
+            badgeParams.leftMargin = dp(5);
             frame.addView(badge, badgeParams);
             filmBadges.put(stock.id, badge);
           }
@@ -3512,14 +3929,10 @@ public final class MainActivity extends Activity {
 
           TextView name =
               text(filmCardLabel(stock), AppStyle.TYPE_MICRO, selected ? GOLD : MUTED);
-          AppStyle.setTypeface(
-              name, selected ? AppStyle.FONT_SEMIBOLD : AppStyle.FONT_REGULAR);
-          name.setSingleLine(true);
-          name.setEllipsize(android.text.TextUtils.TruncateAt.END);
-          name.setGravity(Gravity.CENTER);
-          name.setPadding(dp(6), 0, dp(6), 0);
+          styleFilmTileLabel(name, selected);
+          name.setPadding(dp(2), 0, dp(2), 0);
           LinearLayout.LayoutParams nameLayout = new LinearLayout.LayoutParams(-1, dp(labelHeight));
-          nameLayout.topMargin = dp(7);
+          nameLayout.topMargin = dp(nameTopMargin);
           card.addView(name, nameLayout);
 
           card.setContentDescription(
@@ -3534,8 +3947,6 @@ public final class MainActivity extends Activity {
           card.setOnClickListener(
               v -> {
                 clearFavoriteMenu();
-                // 点中间那张一律不动；只有点当前视口最左 / 最右那张、且外侧还有胶片时，
-                // 才跟着滑一格，把外面的胶片带进来。
                 int base = filmScroll.getScrollX();
                 int target = base;
                 int total = filmCards.getChildCount();
@@ -3584,6 +3995,9 @@ public final class MainActivity extends Activity {
           thumbTargets.put(stock.id, thumb);
         }
         add(editor, filmScroll, -1, cardHeight);
+        final int activeFilmIndex = selectedPos;
+        final boolean hasSavedScroll =
+            pendingFilmScrollX >= 0 || categoryScrollX.containsKey(filmCategory);
         final int targetScroll =
             pendingFilmScrollX >= 0
                 ? pendingFilmScrollX
@@ -3595,7 +4009,12 @@ public final class MainActivity extends Activity {
                 new android.view.ViewTreeObserver.OnGlobalLayoutListener() {
                   public void onGlobalLayout() {
                     if (filmScroll.getWidth() > 0) {
-                      filmScroll.scrollTo(targetScroll, 0);
+                      int scrollX = targetScroll;
+                      if (!hasSavedScroll && activeFilmIndex > 0) {
+                        int itemCenter = activeFilmIndex * dp(stride) + dp(thumbSize) / 2;
+                        scrollX = Math.max(0, itemCenter - filmScroll.getWidth() / 2);
+                      }
+                      filmScroll.scrollTo(scrollX, 0);
                       filmScroll.getViewTreeObserver().removeOnGlobalLayoutListener(this);
                       fillVisibleThumbs(
                           filmScroll, thumbViews, thumbStocks, dp(stride), dp(thumbSize));
@@ -3616,9 +4035,7 @@ public final class MainActivity extends Activity {
 
       boolean emptyFavorites = filmCategory.equals("收藏") && visibleStocks.isEmpty();
       boolean emptyPresets = "预设".equals(filmCategory) && userPresets.isEmpty();
-      // 原图模式、空收藏或空预设下隐藏底部无效胶片滑杆（含宽屏固定底栏）。
       if (!noFilm() && !emptyFavorites && !emptyPresets) {
-        // 短窗口让四根滑块跟随画廊滚动，避免固定底栏挤掉胶片网格。
         LinearLayout filmSliderHost = editor;
         if (wideFilmHeader && editorHeightDp() >= 640) {
           LinearLayout filmFooter = vertical();
@@ -3626,7 +4043,7 @@ public final class MainActivity extends Activity {
           panel.addView(filmFooter, new LinearLayout.LayoutParams(-1, -2));
           filmSliderHost = filmFooter;
         } else {
-          gap(editor, 12);
+          gap(editor, 8);
         }
         LinearLayout filmControls = vertical();
         slider(filmControls, "film_strength", "胶片强度", 0, 100, 1, " %");
@@ -3635,6 +4052,9 @@ public final class MainActivity extends Activity {
         slider(filmControls, SceneLatitudePolicy.KEY_HIGHLIGHT, "高光宽容度", 0, 100, 1, " %");
         slider(filmControls, SceneLatitudePolicy.KEY_SHADOW, "暗部宽容度", 0, 100, 1, " %");
         add(filmSliderHost, filmControls, -1, -2);
+      }
+      if (restoreScrollY > 0) {
+        scroll.post(() -> scroll.scrollTo(0, restoreScrollY));
       }
 
     } else if (selectedTab == 1) {
@@ -3649,25 +4069,20 @@ public final class MainActivity extends Activity {
         return;
       }
       LinearLayout heading = horizontal();
+      heading.setGravity(Gravity.CENTER_VERTICAL);
       TextView title = text("印相材料", AppStyle.TYPE_BODY, INK);
       AppStyle.setTypeface(title, AppStyle.FONT_BOLD);
       heading.addView(title, new LinearLayout.LayoutParams(0, dp(34), 1));
       int paperCount = seasonalPaper != null ? 1 : availablePapers().size();
-      TextView pick = button("全部 " + paperCount + " 款", GOLD, AppStyle.CONTROL);
-      pick.setPadding(dp(16), 0, dp(16), 0);
-      pick.setMinHeight(0);
-      pick.setTextSize(AppStyle.TYPE_LABEL);
-      // 宽度跟着文字走：一旦被挤就整行折成两行，药丸里塞两行很难看，所以锁死单行。
-      pick.setSingleLine(true);
-      pick.setEllipsize(android.text.TextUtils.TruncateAt.END);
+      TextView pick = buildPlayCeramicActionPill("全部 " + paperCount + " 款", false);
       pick.setOnClickListener(v -> chooseStock(v, false));
-      if (paperCount > 1) add(heading, pick, -2, 32);
+      if (paperCount > 1) add(heading, pick, -2, 30);
       add(editor, heading, -1, 34);
       gap(editor, 8);
       Stock stock = find(papers, settings.optString("print_stock"));
       LinearLayout material = horizontal();
       material.setPadding(dp(14), dp(10), dp(14), dp(10));
-      material.setBackground(box(AppStyle.CONTROL, AppStyle.R_MEDIUM));
+      material.setBackground(AppStyle.playOpticalPanelWell(this, UiPolishPolicy.PLAY_BORDER_TRAY_R_DP));
       LinearLayout names = vertical();
       paperTitle =
           text(
@@ -3858,14 +4273,28 @@ public final class MainActivity extends Activity {
         String activeMeter = meterState();
         for (int i = 0; i < meterNames.length; i++) {
           boolean on = meterIds[i].equals(activeMeter);
-          TextView chip = button(meterNames[i], on ? GOLD : MUTED, on ? AppStyle.CONTROL : BG);
-          chip.setTextSize(AppStyle.TYPE_LABEL);
+          TextView chip = text(meterNames[i], AppStyle.TYPE_LABEL, on ? GOLD : MUTED);
+          chip.setGravity(Gravity.CENTER);
           chip.setPadding(dp(4), 0, dp(4), 0);
           chip.setMinHeight(0);
+          chip.setSingleLine(true);
           chip.setSelected(on);
-          AppStyle.setTypeface(chip, on ? AppStyle.FONT_BOLD : AppStyle.FONT_REGULAR);
+          AppStyle.setTypeface(chip, on ? AppStyle.FONT_BOLD : AppStyle.FONT_MEDIUM);
           chip.setAutoSizeTextTypeUniformWithConfiguration(
               9, 11, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
+          android.graphics.drawable.Drawable baseBg;
+          if (on) {
+            GradientDrawable activeBg = AppStyle.shape(this, AppStyle.ACCENT_SOFT, 10f, false);
+            activeBg.setStroke(Math.max(1, dp(1f)), AppStyle.ACCENT_BORDER);
+            baseBg = activeBg;
+          } else {
+            baseBg = AppStyle.playOpticalPanelWell(this, 10f);
+          }
+          chip.setBackground(
+              new android.graphics.drawable.RippleDrawable(
+                  ColorStateList.valueOf(AppStyle.RIPPLE),
+                  baseBg,
+                  AppStyle.shape(this, Color.WHITE, 10f, false)));
           final String meter = meterIds[i];
           chip.setOnClickListener(
               v -> {
@@ -3874,12 +4303,13 @@ public final class MainActivity extends Activity {
                 scheduleRender();
                 buildPanel();
               });
-          LinearLayout.LayoutParams chipLayout = new LinearLayout.LayoutParams(0, dp(38), 1);
-          if (i > 0) chipLayout.leftMargin = dp(4);
+          controls.add(chip);
+          LinearLayout.LayoutParams chipLayout = new LinearLayout.LayoutParams(0, dp(36), 1);
+          if (i > 0) chipLayout.leftMargin = dp(5);
           meters.addView(chip, chipLayout);
         }
-        add(editor, meters, -1, 38);
-        gap(editor, wideRail ? 20 : 16);
+        add(editor, meters, -1, 36);
+        gap(editor, wideRail ? 18 : 14);
 
         TextView formatLabel = text("胶片画幅", AppStyle.TYPE_LABEL, MUTED);
         add(editor, formatLabel, -1, 22);
@@ -3891,15 +4321,28 @@ public final class MainActivity extends Activity {
         int curMm = settings.optInt("film_format_mm", 36);
         for (int i = 0; i < formatNames.length; i++) {
           boolean on = formatMm[i] == curMm;
-          TextView chip = button(formatNames[i], on ? GOLD : MUTED, on ? AppStyle.CONTROL : BG);
-          chip.setTextSize(AppStyle.TYPE_LABEL);
+          TextView chip = text(formatNames[i], AppStyle.TYPE_LABEL, on ? GOLD : MUTED);
+          chip.setGravity(Gravity.CENTER);
           chip.setMinHeight(0);
           chip.setPadding(dp(6), 0, dp(6), 0);
           chip.setSingleLine(true);
           chip.setSelected(on);
-          AppStyle.setTypeface(chip, on ? AppStyle.FONT_BOLD : AppStyle.FONT_REGULAR);
+          AppStyle.setNumericTypeface(chip, on ? AppStyle.FONT_BOLD : AppStyle.FONT_MEDIUM);
           chip.setAutoSizeTextTypeUniformWithConfiguration(
               9, 11, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
+          android.graphics.drawable.Drawable baseBg;
+          if (on) {
+            GradientDrawable activeBg = AppStyle.shape(this, AppStyle.ACCENT_SOFT, 10f, false);
+            activeBg.setStroke(Math.max(1, dp(1f)), AppStyle.ACCENT_BORDER);
+            baseBg = activeBg;
+          } else {
+            baseBg = AppStyle.playOpticalPanelWell(this, 10f);
+          }
+          chip.setBackground(
+              new android.graphics.drawable.RippleDrawable(
+                  ColorStateList.valueOf(AppStyle.RIPPLE),
+                  baseBg,
+                  AppStyle.shape(this, Color.WHITE, 10f, false)));
           final int mm = formatMm[i];
           chip.setOnClickListener(
               v -> {
@@ -3907,8 +4350,9 @@ public final class MainActivity extends Activity {
                 scheduleRender();
                 buildPanel();
               });
+          controls.add(chip);
           LinearLayout.LayoutParams chipLayout = new LinearLayout.LayoutParams(0, dp(36), 1);
-          if (i > 0) chipLayout.leftMargin = dp(4);
+          if (i > 0) chipLayout.leftMargin = dp(5);
           formatRow.addView(chip, chipLayout);
         }
         add(editor, formatRow, -1, 36);
@@ -3916,15 +4360,21 @@ public final class MainActivity extends Activity {
         rule(editor);
         gap(editor, 12);
         TextView reset = button("恢复默认显影参数", MUTED, AppStyle.CONTROL);
+        stylePlayOpticalActionRow(reset);
         reset.setOnClickListener(
             v ->
-                new Haptics.DialogBuilder(this)
-                    .setTitle("恢复默认显影？")
-                    .setMessage("保留当前照片，将胶片、相纸与调整恢复为默认值。可用撤销返回。")
-                    .setPositiveButton("恢复", (d, n) -> reset())
-                    .setNegativeButton("取消", null)
-                    .show());
-        add(editor, reset, -1, 39);
+                PlayAlerts.confirm(
+                    this,
+                    R.drawable.ic_ui_reset,
+                    false,
+                    "恢复默认显影？",
+                    null,
+                    "保留当前照片，将胶片、相纸与调整恢复为默认值。",
+                    "可用撤销返回。",
+                    "取消",
+                    "恢复",
+                    this::reset));
+        add(editor, reset, -1, 40);
       }
     }
     // 新页从顶部开始，滚动事件不一定触发，渐隐要自己重算一次。
@@ -4189,18 +4639,27 @@ public final class MainActivity extends Activity {
     return v;
   }
 
-  /** 色环：未选中是彩色细环，选中是实心色点 + 金色外圈，颜色本身说明色域。 */
   private void styleColorRing(View v, int color, boolean active) {
-    GradientDrawable ring = new GradientDrawable();
-    ring.setShape(GradientDrawable.OVAL);
     if (active) {
-      ring.setColor(color);
-      ring.setStroke(Math.max(1, dp(1.5f)), AppStyle.GOLD);
+      GradientDrawable outer = new GradientDrawable();
+      outer.setShape(GradientDrawable.OVAL);
+      outer.setColor(color);
+      GradientDrawable inner = new GradientDrawable();
+      inner.setShape(GradientDrawable.OVAL);
+      inner.setColor(Color.WHITE);
+      android.graphics.drawable.LayerDrawable ld =
+          new android.graphics.drawable.LayerDrawable(
+              new android.graphics.drawable.Drawable[] {outer, inner});
+      int ins = dp(8);
+      ld.setLayerInset(1, ins, ins, ins, ins);
+      v.setBackground(ld);
     } else {
+      GradientDrawable ring = new GradientDrawable();
+      ring.setShape(GradientDrawable.OVAL);
       ring.setColor(Color.TRANSPARENT);
-      ring.setStroke(Math.max(1, dp(2.5f)), color);
+      ring.setStroke(dp(2.5f), color);
+      v.setBackground(ring);
     }
-    v.setBackground(ring);
   }
 
   /** 混色页底部的一行摘要：只列出真正动过的色域，没调就明说。 */
@@ -4269,15 +4728,19 @@ public final class MainActivity extends Activity {
         chip.setSelected(on);
         AppStyle.setNumericTypeface(chip);
         AppStyle.setTypeface(chip, on ? AppStyle.FONT_BOLD : AppStyle.FONT_MEDIUM);
-        GradientDrawable bg =
-            AppStyle.shape(
-                this, on ? AppStyle.ACCENT_SOFT : AppStyle.CONTROL, AppStyle.R_SMALL, false);
-        bg.setStroke(Math.max(1, dp(on ? 1f : .65f)), on ? GOLD : AppStyle.OUTLINE);
+        android.graphics.drawable.Drawable baseBg;
+        if (on) {
+          GradientDrawable activeBg = AppStyle.shape(this, AppStyle.ACCENT_SOFT, 10f, false);
+          activeBg.setStroke(Math.max(1, dp(1f)), AppStyle.ACCENT_BORDER);
+          baseBg = activeBg;
+        } else {
+          baseBg = AppStyle.playOpticalPanelWell(this, 10f);
+        }
         chip.setBackground(
             new android.graphics.drawable.RippleDrawable(
                 ColorStateList.valueOf(AppStyle.RIPPLE),
-                bg,
-                AppStyle.shape(this, Color.WHITE, AppStyle.R_SMALL, false)));
+                baseBg,
+                AppStyle.shape(this, Color.WHITE, 10f, false)));
         chip.setContentDescription("滤镜档位 " + gradeNames[i]);
         chip.setOnClickListener(
             v -> {
@@ -4473,43 +4936,13 @@ public final class MainActivity extends Activity {
       } else if (gradeSection.equals("颜色")) {
         LinearLayout wbRow = horizontal();
         wbRow.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout pickerBtn = horizontal();
-        pickerBtn.setTag("editor.grade.wb_eyedropper");
-        pickerBtn.setGravity(Gravity.CENTER_VERTICAL);
-        pickerBtn.setPadding(dp(12), dp(6), dp(14), dp(6));
-        pickerBtn.setClickable(true);
-        pickerBtn.setFocusable(true);
-        pickerBtn.setSelected(wbEyedropperActive);
-        GradientDrawable pickerBg =
-            AppStyle.shape(
-                this,
-                wbEyedropperActive ? AppStyle.ACCENT_SOFT : AppStyle.CONTROL,
-                AppStyle.R_SMALL,
-                false);
-        pickerBg.setStroke(
-            Math.max(1, dp(wbEyedropperActive ? 1f : .65f)),
-            wbEyedropperActive ? GOLD : AppStyle.OUTLINE);
-        pickerBtn.setBackground(
-            new android.graphics.drawable.RippleDrawable(
-                ColorStateList.valueOf(AppStyle.RIPPLE),
-                pickerBg,
-                AppStyle.shape(this, Color.WHITE, AppStyle.R_SMALL, false)));
-        ImageView pickerIcon = new ImageView(this);
-        pickerIcon.setImageResource(R.drawable.ic_ui_eyedropper);
-        pickerIcon.setImageTintList(ColorStateList.valueOf(wbEyedropperActive ? GOLD : INK));
-        pickerIcon.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(16), dp(16));
-        iconLp.rightMargin = dp(6);
-        pickerBtn.addView(pickerIcon, iconLp);
-        TextView pickerLabel =
-            text(
+        LinearLayout pickerBtn =
+            buildPlayCeramicIconPill(
+                R.drawable.ic_ui_eyedropper,
                 wbEyedropperActive ? "取样中 · 点击灰区" : "中性灰吸管",
-                AppStyle.TYPE_LABEL,
-                wbEyedropperActive ? GOLD : INK);
-        AppStyle.setTypeface(
-            pickerLabel, wbEyedropperActive ? AppStyle.FONT_BOLD : AppStyle.FONT_MEDIUM);
-        pickerLabel.setSingleLine(true);
-        pickerBtn.addView(pickerLabel, new LinearLayout.LayoutParams(-2, -2));
+                wbEyedropperActive);
+        pickerBtn.setTag("editor.grade.wb_eyedropper");
+        pickerBtn.setSelected(wbEyedropperActive);
         pickerBtn.setContentDescription(wbEyedropperActive ? "结束白平衡取样" : "中性灰白平衡吸管");
         pickerBtn.setOnClickListener(
             v -> {
@@ -4517,20 +4950,10 @@ public final class MainActivity extends Activity {
               buildPanel(true);
             });
         controls.add(pickerBtn);
-        wbRow.addView(pickerBtn, new LinearLayout.LayoutParams(-2, dp(34)));
+        wbRow.addView(pickerBtn, new LinearLayout.LayoutParams(-2, dp(30)));
         wbRow.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
 
-        TextView resetWb = text("重置", AppStyle.TYPE_LABEL, INK);
-        AppStyle.setTypeface(resetWb, AppStyle.FONT_MEDIUM);
-        resetWb.setGravity(Gravity.CENTER);
-        resetWb.setPadding(dp(12), 0, dp(12), 0);
-        GradientDrawable resetWbBg = AppStyle.shape(this, AppStyle.CONTROL, AppStyle.R_SMALL, false);
-        resetWbBg.setStroke(Math.max(1, dp(.65f)), AppStyle.OUTLINE);
-        resetWb.setBackground(
-            new android.graphics.drawable.RippleDrawable(
-                ColorStateList.valueOf(AppStyle.RIPPLE),
-                resetWbBg,
-                AppStyle.shape(this, Color.WHITE, AppStyle.R_SMALL, false)));
+        LinearLayout resetWb = buildPlayCeramicIconPill(R.drawable.ic_ui_reset, "重置", false);
         resetWb.setOnClickListener(
             v -> {
               boolean editedNow =
@@ -4547,8 +4970,8 @@ public final class MainActivity extends Activity {
             });
         controls.add(resetWb);
         gradeColorResetBtn = resetWb;
-        wbRow.addView(resetWb, new LinearLayout.LayoutParams(-2, dp(34)));
-        add(editor, wbRow, -1, 34);
+        wbRow.addView(resetWb, new LinearLayout.LayoutParams(-2, dp(30)));
+        add(editor, wbRow, -1, 32);
         gap(editor, 10);
         slider("grade_temperature", "色温", -100, 100, 1, "");
         slider("grade_tint", "色调", -100, 100, 1, "");
@@ -4642,18 +5065,7 @@ public final class MainActivity extends Activity {
         TextView sharpTitle = text("锐化与纹理", AppStyle.TYPE_BODY, INK);
         AppStyle.setTypeface(sharpTitle, AppStyle.FONT_BOLD);
         sharpHead.addView(sharpTitle, new LinearLayout.LayoutParams(0, -2, 1f));
-        TextView resetSharp = text("重置", AppStyle.TYPE_LABEL, INK);
-        AppStyle.setTypeface(resetSharp, AppStyle.FONT_MEDIUM);
-        resetSharp.setGravity(Gravity.CENTER);
-        resetSharp.setPadding(dp(12), 0, dp(12), 0);
-        GradientDrawable resetSharpBg =
-            AppStyle.shape(this, AppStyle.CONTROL, AppStyle.R_SMALL, false);
-        resetSharpBg.setStroke(Math.max(1, dp(.65f)), AppStyle.OUTLINE);
-        resetSharp.setBackground(
-            new android.graphics.drawable.RippleDrawable(
-                ColorStateList.valueOf(AppStyle.RIPPLE),
-                resetSharpBg,
-                AppStyle.shape(this, Color.WHITE, AppStyle.R_SMALL, false)));
+        LinearLayout resetSharp = buildPlayCeramicIconPill(R.drawable.ic_ui_reset, "重置", false);
         resetSharp.setOnClickListener(
             v -> {
               boolean editedNow =
@@ -4672,8 +5084,8 @@ public final class MainActivity extends Activity {
         controls.add(resetSharp);
         gradeSharpenResetBtn = resetSharp;
         sharpHead.addView(resetSharp, new LinearLayout.LayoutParams(-2, dp(30)));
-        add(editor, sharpHead, -1, 30);
-        gap(editor, 10);
+        add(editor, sharpHead, -1, 32);
+        gap(editor, 8);
         slider("grade_texture", "纹理", -100, 100, 1, "");
         slider("grade_sharpen", "锐化数量", 0, 100, 1, "");
         LinearLayout detailBox = vertical();
@@ -4776,25 +5188,22 @@ public final class MainActivity extends Activity {
 
     final CurveEditor[] holder = new CurveEditor[1];
     String key = "curve_" + curveChannel;
-    TextView sBtn = text("S", 12, INK);
-    AppStyle.setTypeface(sBtn, AppStyle.FONT_BOLD);
-    sBtn.setGravity(Gravity.CENTER);
+    TextView sBtn = buildPlayCeramicActionPill("S", false);
+    sBtn.setPadding(0, 0, 0, 0);
     sBtn.setContentDescription("S 曲线预设");
-    GradientDrawable sBg = AppStyle.pill(this, AppStyle.CONTROL, false);
-    sBg.setStroke(Math.max(1, dp(.75f)), AppStyle.OUTLINE);
-    sBtn.setBackground(sBg);
     controls.add(sBtn);
     LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(dp(28), dp(28));
-    sLp.leftMargin = dp(10);
+    sLp.leftMargin = dp(8);
     channelRow.addView(sBtn, sLp);
 
-    ImageButton curveReset =
-        iconButton(R.drawable.ic_ui_reset, "重置当前曲线", () -> {});
-    curveReset.setPadding(dp(4), dp(4), dp(4), dp(4));
-    curveReset.setImageTintList(ColorStateList.valueOf(INK));
+    TextView curveReset = text("", 11, INK);
+    AppStyle.stylePlayOpticalCircleButton(
+        curveReset, R.drawable.ic_ui_reset, 14, 14f, AppStyle.INK, 0);
+    AppStyle.applyPlayElevation(curveReset, 1f, 2f);
+    curveReset.setContentDescription("重置当前曲线");
     controls.add(curveReset);
     LinearLayout.LayoutParams curveResetLp = new LinearLayout.LayoutParams(dp(28), dp(28));
-    curveResetLp.leftMargin = dp(4);
+    curveResetLp.leftMargin = dp(6);
     channelRow.addView(curveReset, curveResetLp);
     add(editor, channelRow, -1, 30);
     gap(editor, 10);
@@ -4813,12 +5222,14 @@ public final class MainActivity extends Activity {
           curveReset.setVisibility(active ? View.VISIBLE : View.GONE);
           boolean isSCurve = holder[0] != null && holder[0].isFilmSCurve();
           sBtn.setSelected(isSCurve);
-          sBtn.setTextColor(isSCurve ? GOLD : INK);
-          GradientDrawable nextSBg =
-              AppStyle.pill(this, isSCurve ? AppStyle.ACCENT_SOFT : AppStyle.CONTROL, false);
-          nextSBg.setStroke(
-              Math.max(1, dp(isSCurve ? 1f : .75f)), isSCurve ? GOLD : AppStyle.OUTLINE);
-          sBtn.setBackground(nextSBg);
+          sBtn.setTextColor(isSCurve ? GOLD : (AppStyle.isLight() ? 0xff4a505f : 0xffb8c0d0));
+          if (isSCurve) {
+            GradientDrawable nextSBg = AppStyle.shape(this, AppStyle.ACCENT_SOFT, 999f, false);
+            nextSBg.setStroke(Math.max(1, dp(0.9f)), AppStyle.ACCENT_BORDER);
+            sBtn.setBackground(nextSBg);
+          } else {
+            sBtn.setBackground(AppStyle.playOpticalCardShell(this, 999f));
+          }
         };
 
     Runnable syncSlidersFromCurve =
@@ -4831,6 +5242,7 @@ public final class MainActivity extends Activity {
             zoneBars[i].setProgress(v - CurveMath.SLIDER_MIN);
             String formatted = CurveMath.formatSliderValue(v);
             zoneValues[i].setText(formatted);
+            updatePlaySliderBadge(zoneValues[i], v != 0);
             if (Build.VERSION.SDK_INT >= 30) zoneBars[i].setStateDescription(formatted);
           }
           syncing[0] = false;
@@ -4884,43 +5296,56 @@ public final class MainActivity extends Activity {
       }
     }
     controls.add(holder[0]);
-    gap(editor, 14);
+    gap(editor, 10);
 
     int[] neutralTrack = new int[] {AppStyle.SLIDER_TRACK, AppStyle.SLIDER_TRACK};
     int span = CurveMath.SLIDER_MAX - CurveMath.SLIDER_MIN;
     int zeroProgress = -CurveMath.SLIDER_MIN;
+    boolean wideCurve = wideEditor();
+    int winDpCurve = FoldableUi.windowWidthDp(this);
+    int curvePanelW = wideCurve ? FoldableLayout.editorPanelWidthDp(winDpCurve) : winDpCurve;
+    int curveLabelW = UiPolishPolicy.sliderLabelWidthDp(curvePanelW);
     for (int i = 0; i < 3; i++) {
       final int idx = i;
       final float anchorX = anchors[i];
-      LinearLayout row = vertical();
-      LinearLayout header = horizontal();
-      header.setMinimumHeight(dp(16));
-      TextView name = text(sliderLabels[i], AppStyle.TYPE_BODY, INK);
+      LinearLayout row = horizontal();
+      row.setGravity(Gravity.CENTER_VERTICAL);
+      row.setClipChildren(false);
+      row.setClipToPadding(false);
+      TextView name = text(sliderLabels[i], AppStyle.TYPE_LABEL, INK);
       AppStyle.setTypeface(name, AppStyle.FONT_MEDIUM);
-      name.setMaxLines(1);
+      name.setMaxLines(2);
       name.setEllipsize(android.text.TextUtils.TruncateAt.END);
-      LinearLayout.LayoutParams nameLp = new LinearLayout.LayoutParams(0, -2, 1);
-      nameLp.setMarginEnd(dp(8));
-      header.addView(name, nameLp);
-      TextView valView = text("0", AppStyle.TYPE_LABEL, AppStyle.VALUE);
-      AppStyle.setNumericTypeface(valView);
-      AppStyle.setTypeface(valView, AppStyle.FONT_SEMIBOLD);
-      valView.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
-      valView.setSingleLine(true);
-      add(header, valView, -2, -2);
-      add(row, header, -1, -2);
+      name.setIncludeFontPadding(false);
+      name.setAutoSizeTextTypeUniformWithConfiguration(
+          10, AppStyle.TYPE_LABEL, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
+      name.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+      LinearLayout.LayoutParams nameLp =
+          new LinearLayout.LayoutParams(
+              dp(curveLabelW), dp(UiPolishPolicy.PLAY_EDITOR_SLIDER_ROW_H_DP));
+      nameLp.setMarginEnd(dp(4));
+      row.addView(name, nameLp);
 
       AdjustmentSeekBar bar = new AdjustmentSeekBar(this, neutralTrack);
       bar.setMax(span);
       bar.setDetentProgress(zeroProgress);
       bar.setContentDescription(sliderLabels[i]);
-      attachSliderValueHighlight(bar, valView);
+      row.addView(
+          bar, new LinearLayout.LayoutParams(0, dp(UiPolishPolicy.PLAY_EDITOR_SLIDER_ROW_H_DP), 1f));
+
+      TextView valView = text("0", 11, AppStyle.VALUE);
+      valView.setTextSize(10.5f);
+      LinearLayout.LayoutParams valLp = new LinearLayout.LayoutParams(-2, -2);
+      valLp.setMarginStart(dp(4));
+      row.addView(valView, valLp);
+
+      initPlaySliderBadge(bar, valView, zeroProgress, false);
+      attachSliderValueHighlight(bar, valView, row, sliderLabels[i]);
       zoneBars[i] = bar;
       zoneValues[i] = valView;
       controls.add(bar);
-      add(row, bar, -1, AppStyle.TOUCH_PRIMARY);
       LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(-1, -2);
-      if (i < 2) rowLp.bottomMargin = dp(8);
+      if (i < 2) rowLp.bottomMargin = dp(wideCurve ? 8 : 5);
       editor.addView(row, rowLp);
 
       bar.setOnResetListener(
@@ -4935,6 +5360,7 @@ public final class MainActivity extends Activity {
               zoneBars[j].setProgressAnimated(v - CurveMath.SLIDER_MIN, AppMotion.SLIDER_RESET_MS);
               String formatted = CurveMath.formatSliderValue(v);
               zoneValues[j].setText(formatted);
+              updatePlaySliderBadge(zoneValues[j], v != 0);
               if (Build.VERSION.SDK_INT >= 30) zoneBars[j].setStateDescription(formatted);
             }
             syncing[0] = false;
@@ -4958,6 +5384,8 @@ public final class MainActivity extends Activity {
               holder[0].applyAnchorSlider(anchorX, v);
               String formatted = CurveMath.formatSliderValue(v);
               valView.setText(formatted);
+              updatePlaySliderBadge(valView, v != 0);
+              updatePlayScrubHud(formatted);
               if (Build.VERSION.SDK_INT >= 30) b.setStateDescription(formatted);
               syncing[0] = true;
               for (int j = 0; j < 3; j++) {
@@ -4966,6 +5394,7 @@ public final class MainActivity extends Activity {
                 zoneBars[j].setProgress(otherVal - CurveMath.SLIDER_MIN);
                 String otherFmt = CurveMath.formatSliderValue(otherVal);
                 zoneValues[j].setText(otherFmt);
+                updatePlaySliderBadge(zoneValues[j], otherVal != 0);
                 if (Build.VERSION.SDK_INT >= 30) zoneBars[j].setStateDescription(otherFmt);
               }
               syncing[0] = false;
@@ -5010,6 +5439,7 @@ public final class MainActivity extends Activity {
             zoneBars[j].setProgressAnimated(zeroProgress, AppMotion.SLIDER_RESET_MS);
             String formatted = CurveMath.formatSliderValue(0);
             zoneValues[j].setText(formatted);
+            updatePlaySliderBadge(zoneValues[j], false);
             if (Build.VERSION.SDK_INT >= 30) zoneBars[j].setStateDescription(formatted);
           }
           syncing[0] = false;
@@ -5037,12 +5467,20 @@ public final class MainActivity extends Activity {
 
   private void editTextValue(View anchor, String key, String title, int limit, String allowed) {
     boolean dateKey = key.equals("date_text");
+    Bitmap snap =
+        dateKey
+            ? PlayModalChrome.safeThumbnailSnapshot(developed != null ? developed : source, 320)
+            : null;
+    long ts = dateKey ? sourceMetadata.optLong("timestamp") : 0L;
+    String exifDate = ts > 0L ? dateImprintText(new Date(ts)) : null;
     PickerDialogs.editText(
         this,
         anchor,
         dateKey,
         settings.optString(key),
-        dateKey && "white".equals(settings.optString("date_color", "orange")),
+        snap,
+        settings.optString("date_color", "orange"),
+        exifDate,
         value -> {
           set(key, value);
           scheduleRender();
@@ -5057,136 +5495,733 @@ public final class MainActivity extends Activity {
     return new File(getFilesDir(), "user_presets.json");
   }
 
-  private void buildPresetGallery(int size, int height) {
+  private LinearLayout buildPlayCeramicIconPill(int iconRes, String label, boolean active) {
+    int fg = active ? GOLD : (AppStyle.isLight() ? 0xff4a505f : 0xffb8c0d0);
+    LinearLayout pill = horizontal();
+    pill.setGravity(Gravity.CENTER);
+    pill.setPadding(dp(8), 0, dp(9), 0);
+    pill.setClickable(true);
+    pill.setFocusable(true);
+    pill.setContentDescription(label);
+    if (active) {
+      GradientDrawable bg = AppStyle.shape(this, AppStyle.ACCENT_SOFT, 999f, false);
+      bg.setStroke(Math.max(1, dp(0.9f)), AppStyle.ACCENT_BORDER);
+      pill.setBackground(bg);
+    } else {
+      pill.setBackground(AppStyle.playOpticalCardShell(this, 999f));
+      AppStyle.applyPlayElevation(pill, 1f, 2f);
+    }
+    ImageView ic = new ImageView(this);
+    ic.setImageResource(iconRes);
+    ic.setColorFilter(fg);
+    ic.setScaleType(ImageView.ScaleType.FIT_CENTER);
+    LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(dp(12.5f), dp(12.5f));
+    ilp.setMarginEnd(dp(4));
+    pill.addView(ic, ilp);
+
+    TextView tv = text(label, 11, fg);
+    AppStyle.setTypeface(tv, AppStyle.FONT_SEMIBOLD);
+    tv.setSingleLine(true);
+    pill.addView(tv, new LinearLayout.LayoutParams(-2, -2));
+    AppMotion.attachCardPress(pill, 0.95f);
+    return pill;
+  }
+
+  private TextView buildPlayCeramicActionPill(String label, boolean active) {
+    TextView tv = text(label, 11, active ? GOLD : (AppStyle.isLight() ? 0xff4a505f : 0xffb8c0d0));
+    AppStyle.setTypeface(tv, AppStyle.FONT_SEMIBOLD);
+    tv.setGravity(Gravity.CENTER);
+    tv.setSingleLine(true);
+    tv.setPadding(dp(10), 0, dp(10), 0);
+    if (active) {
+      GradientDrawable bg = AppStyle.shape(this, AppStyle.ACCENT_SOFT, 999f, false);
+      bg.setStroke(Math.max(1, dp(0.9f)), AppStyle.ACCENT_BORDER);
+      tv.setBackground(bg);
+    } else {
+      tv.setBackground(AppStyle.playOpticalCardShell(this, 999f));
+      AppStyle.applyPlayElevation(tv, 1f, 2f);
+    }
+    return tv;
+  }
+
+  private void stylePlayOpticalActionRow(TextView btn) {
+    float r = UiPolishPolicy.PLAY_BORDER_TRAY_R_DP;
+    btn.setBackground(
+        new android.graphics.drawable.RippleDrawable(
+            ColorStateList.valueOf(AppStyle.RIPPLE),
+            AppStyle.playOpticalPanelWell(this, r),
+            AppStyle.shape(this, Color.WHITE, r, false)));
+    btn.setPadding(dp(14), 0, dp(14), 0);
+  }
+
+  private final class PlayBottomSheet {
+    final Dialog dialog;
+    final LinearLayout body;
+    private final FloatingSheetHost[] hostRef;
+    private final Runnable finishDismiss;
+    private final boolean adjustResize;
+
+    PlayBottomSheet(
+        Dialog dialog,
+        LinearLayout body,
+        FloatingSheetHost[] hostRef,
+        Runnable finishDismiss,
+        boolean adjustResize) {
+      this.dialog = dialog;
+      this.body = body;
+      this.hostRef = hostRef;
+      this.finishDismiss = finishDismiss;
+      this.adjustResize = adjustResize;
+    }
+
+    void show() {
+      show(null);
+    }
+
+    void show(EditText initialFocus) {
+      View sheetCard = body;
+      if (adjustResize || initialFocus != null) {
+        ScrollView scroll = new ScrollView(MainActivity.this);
+        AppStyle.hideScrollBars(scroll);
+        scroll.setFillViewport(false);
+        AppStyle.surface(scroll, AppStyle.SURFACE, UiPolishPolicy.PLAY_SHEET_R_DP, true);
+        scroll.setClipToOutline(true);
+        body.setBackground(null);
+        body.setElevation(0f);
+        body.setClipToOutline(false);
+        scroll.addView(body, new FrameLayout.LayoutParams(-1, -2));
+        sheetCard = scroll;
+      }
+      FloatingSheetHost sheetHost = FloatingSheetHost.wrap(dialog, sheetCard, true, finishDismiss);
+      hostRef[0] = sheetHost;
+      dialog.setContentView(sheetHost);
+      dialog.setOnDismissListener(d -> sheetHost.cancelAnimations());
+      if (dialog.getWindow() != null) {
+        if (initialFocus != null) {
+          dialog
+              .getWindow()
+              .setSoftInputMode(
+                  android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE
+                      | android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        } else if (adjustResize) {
+          dialog
+              .getWindow()
+              .setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        }
+      }
+      dialog.show();
+      sheetHost.configureWindow(dialog.getWindow());
+      sheetHost.applyDefaultSize(
+          MainActivity.this,
+          FoldableLayout.exitConfirmMaxDp(FoldableUi.windowWidthDp(MainActivity.this)));
+      sheetHost.animateEnter();
+      if (initialFocus != null) {
+        initialFocus.requestFocus();
+        initialFocus.setSelection(initialFocus.getText().length());
+        initialFocus.postDelayed(
+            () -> {
+              android.view.inputmethod.InputMethodManager imm =
+                  (android.view.inputmethod.InputMethodManager)
+                      getSystemService(INPUT_METHOD_SERVICE);
+              if (imm != null) {
+                imm.showSoftInput(
+                    initialFocus, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT);
+              }
+            },
+            80L);
+      }
+    }
+  }
+
+  private PlayBottomSheet createPlayBottomSheet(
+      String titleText, String closeTag, int topPadDp, boolean adjustResize, boolean showClose) {
+    final FloatingSheetHost[] hostRef = new FloatingSheetHost[1];
+    class SheetDialog extends Dialog {
+      SheetDialog() {
+        super(MainActivity.this);
+      }
+
+      @Override
+      public void dismiss() {
+        View focused = getCurrentFocus();
+        if (focused != null) {
+          android.view.inputmethod.InputMethodManager imm =
+              (android.view.inputmethod.InputMethodManager)
+                  MainActivity.this.getSystemService(INPUT_METHOD_SERVICE);
+          if (imm != null) imm.hideSoftInputFromWindow(focused.getWindowToken(), 0);
+        }
+        if (hostRef[0] != null && isShowing() && !hostRef[0].isDismissing()) {
+          hostRef[0].dismissAnimated();
+          return;
+        }
+        super.dismiss();
+      }
+
+      @Override
+      public void cancel() {
+        dismiss();
+      }
+
+      void finishDismissNow() {
+        super.dismiss();
+      }
+    }
+    SheetDialog dialog = new SheetDialog();
+    dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+    Haptics.install(dialog.getWindow());
+    dialog.setCanceledOnTouchOutside(true);
+
+    LinearLayout body = vertical();
+    AppStyle.surface(body, AppStyle.SURFACE, UiPolishPolicy.PLAY_SHEET_R_DP, true);
+    body.setClipToOutline(true);
+    body.setPadding(dp(20), dp(topPadDp), dp(20), dp(20));
+
+    LinearLayout hdr = horizontal();
+    hdr.setGravity(Gravity.CENTER_VERTICAL);
+    TextView title = text(titleText, AppStyle.TYPE_HEADING, INK);
+    title.setSingleLine(true);
+    title.setEllipsize(android.text.TextUtils.TruncateAt.END);
+    AppStyle.setTypeface(title, AppStyle.FONT_BOLD);
+    title.setAccessibilityHeading(true);
+    hdr.addView(title, new LinearLayout.LayoutParams(0, -2, 1f));
+    if (showClose) {
+      TextView closeBtn = PlayModalChrome.closeCircleButton(this, closeTag, dialog::dismiss);
+      LinearLayout.LayoutParams closeLp =
+          new LinearLayout.LayoutParams(
+              dp(UiPolishPolicy.PLAY_TOP_TOUCH_DP), dp(UiPolishPolicy.PLAY_TOP_TOUCH_DP));
+      closeLp.setMarginStart(dp(8));
+      hdr.addView(closeBtn, closeLp);
+    }
+    body.addView(hdr, new LinearLayout.LayoutParams(-1, -2));
+    return new PlayBottomSheet(dialog, body, hostRef, dialog::finishDismissNow, adjustResize);
+  }
+
+  private void buildPresetGallery(
+      int thumbSize, int thumbGap, int labelHeight, int nameTopMargin, int cardHeight) {
     if (!presetsLoaded) {
       try {
         userPresets.addAll(PresetStore.load(presetsFile()));
         presetsLoaded = true;
       } catch (IOException | JSONException error) {
-        add(editor, text("预设读取失败，已保留原文件", AppStyle.TYPE_MICRO, MUTED), -1, height);
+        add(editor, text("预设读取失败，已保留原文件", AppStyle.TYPE_MICRO, MUTED), -1, cardHeight);
+        filmScrollRef = null;
+        filmGridRef = null;
+        thumbViewsRef = new ArrayList<>();
+        thumbStocksRef = new ArrayList<>();
         return;
       }
     }
-    HorizontalScrollView scroll = new HorizontalScrollView(this);
-    AppStyle.hideScrollBars(scroll);
-    LinearLayout row = horizontal();
-    scroll.addView(row);
-    for (int i = -1; i < userPresets.size(); ++i) {
-      PresetStore.Preset preset = i < 0 ? null : userPresets.get(i);
-      String name = preset == null ? "存为预设" : preset.name;
-      LinearLayout card = vertical();
-      TextView tile = text(preset == null ? "＋" : stockLabelForPreset(preset), preset == null ? 24 : 11, GOLD);
-      tile.setGravity(Gravity.CENTER);
-      tile.setBackground(AppStyle.shape(this, AppStyle.CONTROL, 10, true));
-      tile.setMaxLines(3);
-      tile.setEllipsize(android.text.TextUtils.TruncateAt.END);
-      add(card, tile, size, size);
-      TextView caption = text(name, AppStyle.TYPE_MICRO, INK);
-      caption.setGravity(Gravity.CENTER);
-      caption.setSingleLine();
-      caption.setEllipsize(android.text.TextUtils.TruncateAt.END);
-      add(card, caption, size, height - size);
-      card.setContentDescription(name);
-      AppMotion.attachCardPress(card, .965f);
-      card.setOnClickListener(v -> {
-        if (preset == null) {
-          editPresetName(null);
-        } else {
+    boolean useGrid =
+        wideEditor()
+            && !panelCollapsed
+            && FoldableLayout.editorFilmGridColumns(FoldableUi.windowWidthDp(this)) > 0;
+    final List<ImageView> thumbViews = new ArrayList<>();
+    final List<String> thumbStocks = new ArrayList<>();
+    if (useGrid) {
+      int gridCols = FoldableLayout.editorFilmGridColumns(FoldableUi.windowWidthDp(this));
+      int panelInnerDp =
+          Math.max(240, FoldableLayout.editorPanelWidthDp(FoldableUi.windowWidthDp(this)) - 32);
+      int cellGapDp = 10;
+      int gridThumbDp = Math.max(72, (panelInnerDp - cellGapDp * (gridCols - 1)) / gridCols);
+      int totalItems = 1 + userPresets.size();
+      LinearLayout grid = vertical();
+      for (int rowStart = 0; rowStart < totalItems; rowStart += gridCols) {
+        LinearLayout row = horizontal();
+        row.setGravity(Gravity.TOP);
+        for (int c = 0; c < gridCols; c++) {
+          int idx = rowStart + c;
+          if (idx >= totalItems) {
+            LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(0, 1, 1f);
+            if (c > 0) sp.leftMargin = dp(cellGapDp);
+            row.addView(new View(this), sp);
+            continue;
+          }
+          LinearLayout card =
+              idx == 0
+                  ? buildSavePresetCard(true, thumbSize, labelHeight, nameTopMargin)
+                  : buildUserPresetCard(
+                      userPresets.get(idx - 1),
+                      true,
+                      thumbSize,
+                      labelHeight,
+                      nameTopMargin,
+                      thumbViews,
+                      thumbStocks);
+          LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -2, 1f);
+          if (c > 0) lp.leftMargin = dp(cellGapDp);
+          row.addView(card, lp);
+        }
+        LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(-1, -2);
+        if (rowStart > 0) rowLp.topMargin = dp(12);
+        grid.addView(row, rowLp);
+      }
+      add(editor, grid, -1, -2);
+      filmScrollRef = null;
+      filmGridRef = grid;
+      filmGridScrollRef = findAncestorScrollView(grid);
+      thumbViewsRef = thumbViews;
+      thumbStocksRef = thumbStocks;
+      thumbStridePx = dp(gridThumbDp + cellGapDp);
+      thumbSizePx = dp(gridThumbDp);
+      if (!thumbViews.isEmpty()) grid.post(() -> fillGridThumbs(thumbViews, thumbStocks));
+    } else {
+      HorizontalScrollView rail = new HorizontalScrollView(this);
+      AppStyle.hideScrollBars(rail);
+      rail.setClipToPadding(false);
+      LinearLayout cards = horizontal();
+      cards.setPadding(0, 0, dp(12), 0);
+      rail.addView(cards);
+
+      LinearLayout addCard = buildSavePresetCard(false, thumbSize, labelHeight, nameTopMargin);
+      LinearLayout.LayoutParams addLp =
+          new LinearLayout.LayoutParams(dp(thumbSize), dp(cardHeight));
+      addLp.rightMargin = dp(thumbGap);
+      cards.addView(addCard, addLp);
+
+      for (PresetStore.Preset p : userPresets) {
+        LinearLayout card =
+            buildUserPresetCard(
+                p, false, thumbSize, labelHeight, nameTopMargin, thumbViews, thumbStocks);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(thumbSize), dp(cardHeight));
+        lp.rightMargin = dp(thumbGap);
+        cards.addView(card, lp);
+      }
+      add(editor, rail, -1, cardHeight);
+      rail.setOnScrollChangeListener((v, x, y, ox, oy) -> categoryScrollX.put("预设", x));
+      rail.post(
+          () -> {
+            rail.scrollTo(categoryScrollX.getOrDefault("预设", 0), 0);
+            if (!thumbViews.isEmpty()) {
+              fillVisibleThumbs(rail, thumbViews, thumbStocks, dp(thumbSize + thumbGap), dp(thumbSize));
+            }
+          });
+      filmScrollRef = rail;
+      filmGridRef = null;
+      thumbViewsRef = thumbViews;
+      thumbStocksRef = thumbStocks;
+      thumbStridePx = dp(thumbSize + thumbGap);
+      thumbSizePx = dp(thumbSize);
+    }
+  }
+
+  private LinearLayout buildSavePresetCard(
+      boolean squareGrid, int thumbSize, int labelHeight, int nameTopMargin) {
+    LinearLayout card = vertical();
+    card.setFocusable(true);
+    card.setClickable(true);
+    card.setGravity(Gravity.CENTER_HORIZONTAL);
+    card.setTag("editor.preset.add");
+
+    FrameLayout frame = squareGrid ? new SquareFrameLayout(this) : new FrameLayout(this);
+    GradientDrawable dashed = new GradientDrawable();
+    dashed.setCornerRadius(dp(14));
+    dashed.setColor(AppStyle.isLight() ? 0xf0ffffff : 0xd8181b24);
+    dashed.setStroke(dp(1.5f), AppStyle.isLight() ? 0x4414161d : 0x48ffffff, dp(5), dp(4));
+    frame.setBackground(dashed);
+
+    TextView plus = text("+", 22, GOLD);
+    AppStyle.setTypeface(plus, AppStyle.FONT_MEDIUM);
+    plus.setGravity(Gravity.CENTER);
+    frame.addView(plus, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
+    if (squareGrid) card.addView(frame, new LinearLayout.LayoutParams(-1, -2));
+    else add(card, frame, thumbSize, thumbSize);
+
+    TextView lbl = text("存为预设", AppStyle.TYPE_MICRO, GOLD);
+    AppStyle.setTypeface(lbl, AppStyle.FONT_SEMIBOLD);
+    lbl.setGravity(Gravity.CENTER);
+    lbl.setSingleLine(true);
+    lbl.setEllipsize(android.text.TextUtils.TruncateAt.END);
+    LinearLayout.LayoutParams nlp =
+        new LinearLayout.LayoutParams(-1, dp(squareGrid ? 20 : labelHeight));
+    nlp.topMargin = dp(squareGrid ? 6 : nameTopMargin);
+    card.addView(lbl, nlp);
+
+    AppMotion.attachCardPress(card, 0.965f);
+    card.setOnClickListener(v -> openSavePresetSheet());
+    controls.add(card);
+    return card;
+  }
+
+  private LinearLayout buildUserPresetCard(
+      PresetStore.Preset preset,
+      boolean squareGrid,
+      int thumbSize,
+      int labelHeight,
+      int nameTopMargin,
+      List<ImageView> thumbViews,
+      List<String> thumbStocks) {
+    boolean selected = preset.id.equals(activePresetId);
+    String stockId = preset.filmStockId();
+    Stock stock = FilmStockPolicy.isNone(stockId) ? NO_FILM_STOCK : findFilmStock(stockId);
+    if (stock == null) stock = NO_FILM_STOCK;
+
+    LinearLayout card = vertical();
+    card.setSelected(selected);
+    card.setFocusable(true);
+    card.setClickable(true);
+    card.setGravity(Gravity.CENTER_HORIZONTAL);
+
+    FrameLayout frame = squareGrid ? new SquareFrameLayout(this) : new FrameLayout(this);
+    ImageView thumb = new ImageView(this);
+    styleFilmThumbContainer(frame, thumb, stock, selected);
+    if (squareGrid) card.addView(frame, new LinearLayout.LayoutParams(-1, -2));
+    else add(card, frame, thumbSize, thumbSize);
+
+    TextView name = text(preset.name, AppStyle.TYPE_MICRO, selected ? GOLD : MUTED);
+    styleFilmTileLabel(name, selected);
+    name.setPadding(dp(2), 0, dp(2), 0);
+    LinearLayout.LayoutParams nlp =
+        new LinearLayout.LayoutParams(-1, dp(squareGrid ? 20 : labelHeight));
+    nlp.topMargin = dp(squareGrid ? 6 : nameTopMargin);
+    card.addView(name, nlp);
+
+    AppMotion.attachCardPress(card, 0.965f);
+    card.setOnClickListener(
+        v -> {
+          if (exporting || activeImport != null || destroyed) return;
           PresetStore.applyTo(preset, settings);
           defaults();
+          activePresetId = preset.id;
           updateStockLabels();
           filmCategory = "预设";
           scheduleRender();
-          buildPanel();
-          showNotice("已应用「" + name + "」");
-        }
-      });
-      if (preset != null) card.setOnLongClickListener(v -> {
-        Haptics.longPress(v);
-        new Haptics.DialogBuilder(this).setTitle(name)
-            .setItems(new String[] {"重命名", "删除预设"}, (dialog, index) -> {
-              if (index == 0) editPresetName(preset);
-              else new Haptics.DialogBuilder(this).setTitle("删除「" + name + "」？")
-                  .setPositiveButton("删除", (d, n) -> updatePresets(preset, null))
-                  .setNegativeButton("取消", null).show();
-            }).show();
-        return true;
-      });
-      controls.add(card);
-      LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(size), dp(height));
-      lp.rightMargin = dp(8);
-      row.addView(card, lp);
-    }
-    add(editor, scroll, -1, height);
-    scroll.setOnScrollChangeListener((v,x,y,ox,oy) -> categoryScrollX.put("预设", x));
-    scroll.post(() -> scroll.scrollTo(categoryScrollX.getOrDefault("预设", 0), 0));
-  }
-
-  private String stockLabelForPreset(PresetStore.Preset preset) {
-    Stock stock = findFilmStock(preset.filmStockId());
-    return stock == null ? "原图" : shortName(stock.name);
-  }
-
-  private void editPresetName(PresetStore.Preset old) {
-    LinearLayout form = vertical();
-    form.setPadding(dp(22), dp(6), dp(22), 0);
-    EditText input = new EditText(this);
-    input.setHint("预设名称");
-    input.setTextColor(INK);
-    input.setHintTextColor(MUTED);
-    input.setSingleLine();
-    input.setFilters(new android.text.InputFilter[] {new android.text.InputFilter.LengthFilter(28)});
-    if (old != null) input.setText(old.name);
-    add(form, input, -1, 48);
-    Switch border = new Switch(this);
-    if (old == null) {
-      border.setText("包含边框与日期样式");
-      border.setTextColor(INK);
-      AppStyle.styleSwitch(border);
-      add(form, border, -1, 48);
-    }
-    AlertDialog dialog = new Haptics.DialogBuilder(this)
-        .setTitle(old == null ? "存为预设" : "重命名预设").setView(form)
-        .setPositiveButton("保存", null).setNegativeButton("取消", null).create();
-    if (dialog.getWindow() != null) {
-      dialog
-          .getWindow()
-          .setSoftInputMode(
-              android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
-                  | android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
-    }
-    dialog.setOnDismissListener(
-        d -> {
-          android.view.inputmethod.InputMethodManager imm =
-              (android.view.inputmethod.InputMethodManager)
-                  getSystemService(INPUT_METHOD_SERVICE);
-          if (imm != null) imm.hideSoftInputFromWindow(input.getWindowToken(), 0);
+          buildPanel(true);
+          showNotice("已应用预设 · " + preset.name);
         });
-    dialog.show();
-    input.requestFocus();
-    input.setSelection(input.length());
-    input.post(
-        () -> {
-          android.view.inputmethod.InputMethodManager imm =
-              (android.view.inputmethod.InputMethodManager)
-                  getSystemService(INPUT_METHOD_SERVICE);
-          if (imm != null) {
-            imm.showSoftInput(input, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT);
+    card.setOnLongClickListener(
+        v -> {
+          Haptics.longPress(card);
+          openPresetManageDialog(preset);
+          return true;
+        });
+    controls.add(card);
+    thumbViews.add(thumb);
+    thumbStocks.add(stock.id);
+    thumbTargets.put(stock.id, thumb);
+    return card;
+  }
+
+  private TextView buildPlaySheetSummaryChip(String label, boolean accent) {
+    TextView chip = text("", 11, accent ? GOLD : MUTED);
+    chip.setText(label);
+    AppStyle.setTypeface(chip, accent ? AppStyle.FONT_SEMIBOLD : AppStyle.FONT_MEDIUM);
+    chip.setSingleLine(true);
+    chip.setGravity(Gravity.CENTER);
+    chip.setPadding(dp(10), dp(4), dp(10), dp(4));
+    if (accent) {
+      GradientDrawable bg =
+          AppStyle.shape(this, !AppStyle.isLight() ? 0x26E8533A : 0x12D9381E, 10f, false);
+      bg.setStroke(Math.max(1, dp(0.8f)), AppStyle.ACCENT_BORDER);
+      chip.setBackground(bg);
+    } else {
+      chip.setBackground(AppStyle.shape(this, AppStyle.CONTROL, 10f, false));
+    }
+    return chip;
+  }
+
+  private LinearLayout buildPlayPresetRecipeChips(JSONObject src, boolean showBorderFlag) {
+    LinearLayout row = horizontal();
+    row.setGravity(Gravity.CENTER_VERTICAL);
+    String filmId = src.optString("film_stock", FilmStockPolicy.NONE);
+    int strength = (int) Math.round(src.optDouble("film_strength", 100.0));
+    String display = filmDisplayName(filmId);
+    String filmTag =
+        FilmStockPolicy.isNone(filmId) || display.isEmpty()
+            ? "原图"
+            : (display + " · " + strength + "%");
+    row.addView(buildPlaySheetSummaryChip(filmTag, true), new LinearLayout.LayoutParams(-2, -2));
+
+    String sf = src.optString("soft_filter", "none");
+    if (!"none".equals(sf) && !sf.isEmpty()) {
+      String[] gradeLabels = {"1/8", "1/4", "1/2", "1", "2"};
+      int g = Math.max(0, Math.min(4, src.optInt("soft_filter_grade", 1)));
+      String sfName =
+          switch (sf) {
+            case "black_mist" -> "黑柔";
+            case "white_mist" -> "白柔";
+            case "glimmer" -> "微光";
+            case "bloom" -> "柔晕";
+            default -> sf;
+          };
+      LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
+      lp.setMarginStart(dp(6));
+      row.addView(buildPlaySheetSummaryChip(sfName + " " + gradeLabels[g], false), lp);
+    }
+    if (showBorderFlag) {
+      LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
+      lp.setMarginStart(dp(6));
+      row.addView(buildPlaySheetSummaryChip("含边框与日期", false), lp);
+    }
+    return row;
+  }
+
+  private EditText buildPlayStyledNameField(
+      LinearLayout container, String initialText, String hintText) {
+    LinearLayout box = horizontal();
+    box.setGravity(Gravity.CENTER_VERTICAL);
+    box.setBackground(AppStyle.shape(this, AppStyle.FIELD, 14f, true));
+    box.setPadding(dp(14), dp(4), dp(10), dp(4));
+
+    EditText input = new EditText(this);
+    AppStyle.field(input);
+    AppStyle.setTypeface(input, AppStyle.FONT_MEDIUM);
+    input.setTextSize(15f);
+    input.setBackground(null);
+    input.setPadding(0, dp(10), dp(8), dp(10));
+    input.setSingleLine(true);
+    input.setGravity(Gravity.CENTER_VERTICAL);
+    input.setHint(hintText);
+    input.setText(initialText);
+    if (initialText != null) input.setSelection(initialText.length());
+    input.setFilters(new android.text.InputFilter[] {new android.text.InputFilter.LengthFilter(28)});
+    box.addView(input, new LinearLayout.LayoutParams(0, -2, 1f));
+
+    TextView clearBtn = text("×", 12, MUTED);
+    AppStyle.setTypeface(clearBtn, AppStyle.FONT_BOLD);
+    clearBtn.setGravity(Gravity.CENTER);
+    clearBtn.setBackground(AppStyle.shape(this, AppStyle.CONTROL, 12f, false));
+    clearBtn.setContentDescription("清空");
+    clearBtn.setVisibility(
+        initialText == null || initialText.isEmpty() ? View.GONE : View.VISIBLE);
+    clearBtn.setOnClickListener(
+        v -> {
+          input.setText("");
+          input.requestFocus();
+        });
+    input.addTextChangedListener(
+        new android.text.TextWatcher() {
+          @Override
+          public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+
+          @Override
+          public void onTextChanged(CharSequence s, int start, int before, int count) {
+            clearBtn.setVisibility(s == null || s.length() == 0 ? View.GONE : View.VISIBLE);
+          }
+
+          @Override
+          public void afterTextChanged(android.text.Editable s) {}
+        });
+    box.addView(clearBtn, new LinearLayout.LayoutParams(dp(24), dp(24)));
+
+    box.setMinimumHeight(dp(48));
+    container.addView(box, new LinearLayout.LayoutParams(-1, -2));
+    return input;
+  }
+
+  private void openSavePresetSheet() {
+    if (exporting || activeImport != null || destroyed) return;
+    PlayBottomSheet sheet =
+        createPlayBottomSheet("保存为自定义预设", "preset.save.close", 22, true, false);
+    Dialog dialog = sheet.dialog;
+    LinearLayout body = sheet.body;
+    gap(body, 12);
+
+    HorizontalScrollView chipScroll = new HorizontalScrollView(this);
+    AppStyle.hideScrollBars(chipScroll);
+    chipScroll.addView(
+        buildPlayPresetRecipeChips(settings, false), new FrameLayout.LayoutParams(-2, -2));
+    body.addView(chipScroll, new LinearLayout.LayoutParams(-1, -2));
+    gap(body, 16);
+
+    TextView nameCaption = text("预设名称", AppStyle.TYPE_MICRO, MUTED);
+    AppStyle.setTypeface(nameCaption, AppStyle.FONT_SEMIBOLD);
+    add(body, nameCaption, -1, -2);
+    gap(body, 6);
+
+    String curDisplay = filmDisplayName(settings.optString("film_stock"));
+    String defaultName = noFilm() || curDisplay.isEmpty() ? "原图调色预设" : (curDisplay + " 配方");
+    EditText input = buildPlayStyledNameField(body, defaultName, "输入预设名称");
+    gap(body, 14);
+
+    LinearLayout borderCard = horizontal();
+    borderCard.setGravity(Gravity.CENTER_VERTICAL);
+    borderCard.setBackground(AppStyle.shape(this, AppStyle.CONTROL, 14f, false));
+    borderCard.setPadding(dp(14), dp(11), dp(12), dp(11));
+    TextView borderLbl = text("同时保存边框与日期印记", AppStyle.TYPE_LABEL, INK);
+    AppStyle.setTypeface(borderLbl, AppStyle.FONT_MEDIUM);
+    borderCard.addView(borderLbl, new LinearLayout.LayoutParams(0, -2, 1f));
+    Switch includeBorderSw = new Switch(this);
+    AppStyle.styleSwitch(includeBorderSw);
+    includeBorderSw.setChecked(false);
+    borderCard.addView(includeBorderSw, new LinearLayout.LayoutParams(-2, -2));
+    borderCard.setOnClickListener(v -> includeBorderSw.setChecked(!includeBorderSw.isChecked()));
+    body.addView(borderCard, new LinearLayout.LayoutParams(-1, -2));
+    gap(body, 18);
+
+    LinearLayout actions = horizontal();
+    actions.setGravity(Gravity.CENTER_VERTICAL);
+    TextView cancel = text("取消", AppStyle.TYPE_BODY, INK);
+    AppStyle.setTypeface(cancel, AppStyle.FONT_MEDIUM);
+    cancel.setGravity(Gravity.CENTER);
+    cancel.setBackground(AppStyle.shape(this, AppStyle.CONTROL, 22f, false));
+    AppMotion.attachCardPress(cancel, 0.96f);
+    cancel.setOnClickListener(v -> dialog.dismiss());
+    LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, dp(44), 1f);
+    clp.setMarginEnd(dp(10));
+    actions.addView(cancel, clp);
+
+    TextView save = text("保存预设", AppStyle.TYPE_BODY, AppStyle.ON_PRIMARY);
+    AppStyle.setTypeface(save, AppStyle.FONT_SEMIBOLD);
+    save.setGravity(Gravity.CENTER);
+    save.setBackground(AppStyle.shape(this, AppStyle.PRIMARY, 22f, false));
+    AppMotion.attachCardPress(save, 0.96f);
+    save.setOnClickListener(
+        v -> {
+          String name = input.getText().toString().trim();
+          if (name.isEmpty()) {
+            input.setError("请输入预设名称");
+            return;
+          }
+          PresetStore.Preset created =
+              PresetStore.captureFrom(
+                  settings, name, includeBorderSw.isChecked(), System.currentTimeMillis());
+          if (updatePresets(null, created)) {
+            activePresetId = created.id;
+            dialog.dismiss();
+            showNotice("已保存预设 · " + created.name);
+          } else {
+            input.setError("保存失败，请重试");
           }
         });
-    dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
-      String name = input.getText().toString().trim();
-      if (name.isEmpty()) {
-        input.setError("请输入预设名称");
-        return;
-      }
-      PresetStore.Preset next = old == null
-          ? PresetStore.captureFrom(settings, name, border.isChecked(), System.currentTimeMillis())
-          : new PresetStore.Preset(old.id, PresetStore.sanitizeName(name), old.createdAt,
-              old.includeBorder, old.params);
-      if (updatePresets(old, next)) dialog.dismiss();
-      else input.setError("保存失败，请重试");
-    });
+    actions.addView(save, new LinearLayout.LayoutParams(0, dp(44), 1.35f));
+    body.addView(actions, new LinearLayout.LayoutParams(-1, -2));
+
+    sheet.show(input);
+  }
+
+  private void openPresetManageDialog(PresetStore.Preset preset) {
+    if (preset == null || destroyed) return;
+    PlayBottomSheet sheet =
+        createPlayBottomSheet(preset.name, "preset.manage.close", 24, false, true);
+    Dialog dialog = sheet.dialog;
+    LinearLayout body = sheet.body;
+    gap(body, 10);
+
+    HorizontalScrollView chipScroll = new HorizontalScrollView(this);
+    AppStyle.hideScrollBars(chipScroll);
+    chipScroll.addView(
+        buildPlayPresetRecipeChips(preset.params, preset.includeBorder),
+        new FrameLayout.LayoutParams(-2, -2));
+    body.addView(chipScroll, new LinearLayout.LayoutParams(-1, -2));
+    gap(body, 16);
+
+    LinearLayout applyRow = buildPlayPresetActionCard("应用此预设", false);
+    applyRow.setOnClickListener(
+        v -> {
+          dialog.dismiss();
+          if (exporting || activeImport != null || destroyed) return;
+          PresetStore.applyTo(preset, settings);
+          defaults();
+          activePresetId = preset.id;
+          updateStockLabels();
+          filmCategory = "预设";
+          scheduleRender();
+          buildPanel(true);
+          showNotice("已应用预设 · " + preset.name);
+        });
+    body.addView(applyRow, new LinearLayout.LayoutParams(-1, -2));
+    gap(body, 10);
+
+    LinearLayout renameRow = buildPlayPresetActionCard("重命名预设", false);
+    renameRow.setOnClickListener(
+        v -> {
+          dialog.dismiss();
+          body.postDelayed(() -> openRenamePresetSheet(preset), 120L);
+        });
+    body.addView(renameRow, new LinearLayout.LayoutParams(-1, -2));
+    gap(body, 10);
+
+    LinearLayout deleteRow = buildPlayPresetActionCard("删除预设", true);
+    deleteRow.setOnClickListener(
+        v -> {
+          if (preset.id.equals(activePresetId)) activePresetId = null;
+          updatePresets(preset, null);
+          dialog.dismiss();
+          showNotice("已删除预设");
+        });
+    body.addView(deleteRow, new LinearLayout.LayoutParams(-1, -2));
+
+    sheet.show();
+  }
+
+  private LinearLayout buildPlayPresetActionCard(String label, boolean destructive) {
+    LinearLayout card = horizontal();
+    card.setGravity(Gravity.CENTER_VERTICAL);
+    card.setPadding(dp(16), dp(13), dp(14), dp(13));
+    if (destructive) {
+      GradientDrawable bg =
+          AppStyle.shape(this, !AppStyle.isLight() ? 0x20E8533A : 0x0FD9381E, 14f, false);
+      bg.setStroke(Math.max(1, dp(0.85f)), AppStyle.ACCENT_BORDER);
+      card.setBackground(bg);
+    } else {
+      card.setBackground(AppStyle.shape(this, AppStyle.CONTROL, 14f, false));
+    }
+    TextView tv = text(label, AppStyle.TYPE_BODY, destructive ? GOLD : INK);
+    AppStyle.setTypeface(tv, AppStyle.FONT_SEMIBOLD);
+    card.addView(tv, new LinearLayout.LayoutParams(0, -2, 1f));
+    TextView arrow = text("›", 16, destructive ? GOLD : MUTED);
+    AppStyle.setTypeface(arrow, AppStyle.FONT_MEDIUM);
+    LinearLayout.LayoutParams aLp = new LinearLayout.LayoutParams(-2, -2);
+    aLp.setMarginStart(dp(8));
+    card.addView(arrow, aLp);
+    AppMotion.attachCardPress(card, 0.975f);
+    return card;
+  }
+
+  private void openRenamePresetSheet(PresetStore.Preset preset) {
+    if (preset == null || destroyed) return;
+    PlayBottomSheet sheet =
+        createPlayBottomSheet("重命名预设", "preset.rename.close", 22, true, false);
+    Dialog dialog = sheet.dialog;
+    LinearLayout body = sheet.body;
+    gap(body, 14);
+
+    TextView nameCaption = text("预设名称", AppStyle.TYPE_MICRO, MUTED);
+    AppStyle.setTypeface(nameCaption, AppStyle.FONT_SEMIBOLD);
+    add(body, nameCaption, -1, -2);
+    gap(body, 6);
+
+    EditText input = buildPlayStyledNameField(body, preset.name, "输入预设名称");
+    gap(body, 18);
+
+    LinearLayout actions = horizontal();
+    actions.setGravity(Gravity.CENTER_VERTICAL);
+    TextView cancel = text("取消", AppStyle.TYPE_BODY, INK);
+    AppStyle.setTypeface(cancel, AppStyle.FONT_MEDIUM);
+    cancel.setGravity(Gravity.CENTER);
+    cancel.setBackground(AppStyle.shape(this, AppStyle.CONTROL, 22f, false));
+    AppMotion.attachCardPress(cancel, 0.96f);
+    cancel.setOnClickListener(v -> dialog.dismiss());
+    LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, dp(44), 1f);
+    clp.setMarginEnd(dp(10));
+    actions.addView(cancel, clp);
+
+    TextView save = text("保存", AppStyle.TYPE_BODY, AppStyle.ON_PRIMARY);
+    AppStyle.setTypeface(save, AppStyle.FONT_SEMIBOLD);
+    save.setGravity(Gravity.CENTER);
+    save.setBackground(AppStyle.shape(this, AppStyle.PRIMARY, 22f, false));
+    AppMotion.attachCardPress(save, 0.96f);
+    save.setOnClickListener(
+        v -> {
+          String name = input.getText().toString().trim();
+          if (name.isEmpty()) {
+            input.setError("请输入预设名称");
+            return;
+          }
+          PresetStore.Preset next =
+              new PresetStore.Preset(
+                  preset.id,
+                  PresetStore.sanitizeName(name),
+                  preset.createdAt,
+                  preset.includeBorder,
+                  preset.params);
+          if (updatePresets(preset, next)) dialog.dismiss();
+          else input.setError("保存失败，请重试");
+        });
+    actions.addView(save, new LinearLayout.LayoutParams(0, dp(44), 1.35f));
+    body.addView(actions, new LinearLayout.LayoutParams(-1, -2));
+
+    sheet.show(input);
   }
 
   private boolean updatePresets(PresetStore.Preset old, PresetStore.Preset next) {
@@ -5284,8 +6319,9 @@ public final class MainActivity extends Activity {
     for (int i = 0; i < labels.length; ++i) {
       TextView action = button(labels[i], i == 0 ? GOLD : INK, AppStyle.CONTROL);
       action.setTextSize(AppStyle.TYPE_LABEL);
-      action.setPadding(0, 0, 0, 0);
-      LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(44), 1);
+      stylePlayOpticalActionRow(action);
+      action.setPadding(dp(6), 0, dp(6), 0);
+      LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(42), 1);
       if (i > 0) lp.leftMargin = dp(6);
       actions.addView(action, lp);
       final int index = i;
@@ -5301,7 +6337,7 @@ public final class MainActivity extends Activity {
         buildPanel(true);
       });
     }
-    add(editor, actions, -1, 44);
+    add(editor, actions, -1, 42);
     gap(editor, 10);
     slider(editor, "half_frame_ev_a", "左格曝光", -2, 2, .1, " EV");
     slider(editor, "half_frame_ev_b", "右格曝光", -2, 2, .1, " EV");
@@ -5318,18 +6354,31 @@ public final class MainActivity extends Activity {
       photos.add(new EditorPhotoStrip.Photo(frame.id, PhotoLabels.title(frame.name),
           new File(new File(getFilesDir(), "thumbnails"), frame.id + ".jpg"), new File(frame.path)));
     }
-    LinearLayout body = vertical();
-    AlertDialog dialog = new Haptics.DialogBuilder(this).setTitle("选择照片").setView(body)
-        .setNegativeButton("取消", null)
-        .setPositiveButton("从相册选择", (d, which) -> pickHalfFrameAlbum()).create();
+    PlayBottomSheet sheet =
+        createPlayBottomSheet("选择半格照片", "half_frame.pick.close", 22, false, true);
+    Dialog dialog = sheet.dialog;
+    LinearLayout body = sheet.body;
+    gap(body, 14);
     EditorPhotoStrip strip = new EditorPhotoStrip(this, id -> {
       Frame frame = findFrame(id);
       dialog.dismiss();
       if (frame != null) loadHalfFrame(new File(frame.path), null);
     });
     add(body, strip, -1, 72);
+    gap(body, 16);
+    TextView albumBtn = text("从相册选择", AppStyle.TYPE_BODY, AppStyle.ON_PRIMARY);
+    AppStyle.setTypeface(albumBtn, AppStyle.FONT_SEMIBOLD);
+    albumBtn.setGravity(Gravity.CENTER);
+    albumBtn.setBackground(AppStyle.shape(this, AppStyle.PRIMARY, 22f, false));
+    AppMotion.attachCardPress(albumBtn, 0.96f);
+    albumBtn.setOnClickListener(
+        v -> {
+          dialog.dismiss();
+          pickHalfFrameAlbum();
+        });
+    body.addView(albumBtn, new LinearLayout.LayoutParams(-1, dp(44)));
     dialog.setOnDismissListener(d -> strip.close());
-    dialog.show();
+    sheet.show();
     strip.setPhotos(photos, "", false);
   }
 
@@ -5425,8 +6474,10 @@ public final class MainActivity extends Activity {
     AppStyle.setTypeface(dateValue, AppStyle.FONT_BOLD);
     dateValue.setSingleLine(true);
     dateValue.setPadding(dp(8), dp(3), dp(8), dp(3));
-    GradientDrawable dateBg = AppStyle.shape(this, AppStyle.CONTROL, 6f, false);
-    dateBg.setStroke(Math.max(1, dp(.6f)), AppStyle.OUTLINE);
+    GradientDrawable dateBg =
+        AppStyle.shape(this, AppStyle.isLight() ? 0xff18191e : AppStyle.CONTROL, 6f, false);
+    dateBg.setStroke(
+        Math.max(1, dp(.6f)), AppStyle.isLight() ? 0x28ffffff : AppStyle.OUTLINE);
     dateValue.setBackground(dateBg);
     dateValue.setOnClickListener(
         v -> editTextValue(v, "date_text", "日期文字", 24, "支持数字、空格、撇号、句点和逗号，最多 24 字符"));
@@ -5461,7 +6512,9 @@ public final class MainActivity extends Activity {
       GradientDrawable dotBg = new GradientDrawable();
       dotBg.setShape(GradientDrawable.OVAL);
       dotBg.setColor(colorHex[i]);
-      dotBg.setStroke(dp(on ? 2f : .75f), on ? INK : AppStyle.OUTLINE);
+      dotBg.setStroke(
+          dp(on ? 2f : 1f),
+          on ? INK : (AppStyle.isLight() ? 0x44000000 : AppStyle.OUTLINE));
       dot.setBackground(dotBg);
       dot.setContentDescription(i == 0 ? "琥珀橙" : "暖白");
       dot.setOnClickListener(
@@ -5512,11 +6565,8 @@ public final class MainActivity extends Activity {
     }
 
     dateBar.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
-    TextView fineBtn = button(wideRail ? "字号/亮度" : "字号与亮度", dateFineOpen ? GOLD : MUTED, AppStyle.CONTROL);
-    fineBtn.setTextSize(AppStyle.TYPE_MICRO);
-    fineBtn.setMinHeight(0);
-    fineBtn.setPadding(dp(10), 0, dp(10), 0);
-    fineBtn.setSingleLine(true);
+    TextView fineBtn =
+        buildPlayCeramicActionPill(wideRail ? "字号/亮度" : "字号与亮度", dateFineOpen);
     fineBtn.setOnClickListener(
         v -> {
           dateFineOpen = !dateFineOpen;
@@ -5535,13 +6585,14 @@ public final class MainActivity extends Activity {
         TextView shot = button("使用原片拍摄日期", GOLD, AppStyle.CONTROL);
         shot.setTextSize(AppStyle.TYPE_LABEL);
         shot.setMinHeight(0);
+        stylePlayOpticalActionRow(shot);
         shot.setOnClickListener(
             v -> {
               set("date_text", dateImprintText(new Date(sourceMetadata.optLong("timestamp"))));
               scheduleRender();
               buildPanel(true);
             });
-        add(editor, shot, -1, 34);
+        add(editor, shot, -1, 36);
       }
     }
 
@@ -5554,6 +6605,7 @@ public final class MainActivity extends Activity {
     // 下区：边框样式与实时当前照片画廊。
     LinearLayout header = horizontal();
     header.setTag("editor.frame.card");
+    header.setGravity(Gravity.CENTER_VERTICAL);
     TextView title = text("边框样式", AppStyle.TYPE_LABEL, INK);
     AppStyle.setTypeface(title, AppStyle.FONT_BOLD);
     add(header, title, -2, -2);
@@ -5570,13 +6622,10 @@ public final class MainActivity extends Activity {
     header.addView(currentStyle, familyLayout);
     frameCurrentStyleView = currentStyle;
     boolean hasBorderParams = style != FrameStyle.NONE && (!style.filmCard() || style.film());
-    add(editor, header, -1, -2);
     if (hasBorderParams) {
       String paramLabel =
           style.film() ? "宽 / 编号" : (style == FrameStyle.INSTANT ? "宽 / 文字" : "边框宽度");
-      TextView adjBtn = button(paramLabel, borderAdjustOpen ? GOLD : MUTED, AppStyle.CONTROL);
-      adjBtn.setTextSize(AppStyle.TYPE_LABEL);
-      adjBtn.setMinHeight(0);
+      TextView adjBtn = buildPlayCeramicActionPill(paramLabel, borderAdjustOpen);
       adjBtn.setOnClickListener(
           v -> {
             borderAdjustOpen = !borderAdjustOpen;
@@ -5584,17 +6633,15 @@ public final class MainActivity extends Activity {
             animatePanel();
           });
       controls.add(adjBtn);
-      LinearLayout.LayoutParams adjLp = new LinearLayout.LayoutParams(-1, wideRail ? 32 : 30);
-      adjLp.topMargin = dp(8);
-      editor.addView(adjBtn, adjLp);
+      LinearLayout.LayoutParams adjLp = new LinearLayout.LayoutParams(-2, dp(wideRail ? 30 : 28));
+      adjLp.setMarginStart(dp(8));
+      header.addView(adjBtn, adjLp);
     }
-    if (borderAdjustOpen && hasBorderParams) gap(editor, wideRail ? 12 : 10);
+    add(editor, header, -1, -2);
+    if (borderAdjustOpen && hasBorderParams) gap(editor, wideRail ? 10 : 8);
 
-    // Border-specific controls sit inside toggleable containers so tapping a style updates in
-    // place with zero panel rebuild flicker or scroll jump.
     LinearLayout widthSection = vertical();
     if (borderAdjustOpen) {
-      gap(widthSection, 14);
       slider(widthSection, "edge_amount", "边框宽度", 2, 15, .5, " %");
       frameWidthSection = widthSection;
       add(editor, widthSection, -1, -2);
@@ -5611,8 +6658,9 @@ public final class MainActivity extends Activity {
     if (borderAdjustOpen) {
       TextView caption =
           button("相纸文字  " + settings.optString("edge_caption", "添加英文或数字"), INK, AppStyle.CONTROL);
+      stylePlayOpticalActionRow(caption);
       add(captionSection, caption, -1, 39);
-      gap(captionSection, 10);
+      gap(captionSection, 8);
       caption.setOnClickListener(
           v -> editTextValue(v, "edge_caption", "相纸文字", 42, "支持英文、数字、空格及 - . /，最多 42 字符"));
       frameCaptionSection = captionSection;
@@ -5744,7 +6792,7 @@ public final class MainActivity extends Activity {
     leftFade.setBackground(
         new GradientDrawable(
             GradientDrawable.Orientation.LEFT_RIGHT,
-            new int[] {AppStyle.withAlpha(AppStyle.SURFACE, .94f), Color.TRANSPARENT}));
+            new int[] {AppStyle.withAlpha(AppStyle.BG, .94f), Color.TRANSPARENT}));
     leftFade.setClickable(false);
     leftFade.setFocusable(false);
     leftFade.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
@@ -5755,7 +6803,7 @@ public final class MainActivity extends Activity {
     rightFade.setBackground(
         new GradientDrawable(
             GradientDrawable.Orientation.RIGHT_LEFT,
-            new int[] {AppStyle.withAlpha(AppStyle.SURFACE, .94f), Color.TRANSPARENT}));
+            new int[] {AppStyle.withAlpha(AppStyle.BG, .94f), Color.TRANSPARENT}));
     rightFade.setClickable(false);
     rightFade.setFocusable(false);
     rightFade.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
@@ -5888,21 +6936,17 @@ public final class MainActivity extends Activity {
 
   private void styleFrameTray(FrameLayout tray, boolean active) {
     boolean light = AppStyle.isLight();
-    int wellColor = light ? 0xffebebf0 : 0xff19191d;
-    GradientDrawable bg = AppStyle.shape(this, wellColor, AppStyle.R_MEDIUM, false);
+    int wellColor = light ? 0xffeaeaf0 : 0xff19191e;
+    float radius = UiPolishPolicy.PLAY_BORDER_TRAY_R_DP;
+    GradientDrawable bg = AppStyle.shape(this, wellColor, radius, false);
     if (active) {
       bg.setStroke(Math.max(2, dp(1.75f)), GOLD);
     } else {
-      bg.setStroke(Math.max(1, dp(.75f)), light ? 0x10111113 : 0x10ffffff);
+      bg.setStroke(Math.max(1, dp(.75f)), light ? 0x14000000 : 0x1effffff);
     }
     tray.setBackground(bg);
   }
 
-  /**
-   * One darkroom tray tile: a clean R12 well with centered, true-aspect floating border sample and
-   * concise caption beneath. Unselected tiles stay quiet (zero heavy boxes); only the active tile
-   * shows a crisp vermilion outer stroke and vermilion caption, matching the film strip language.
-   */
   private LinearLayout buildFrameStyleTile(
       FrameStyle style,
       FrameStyle selected,
@@ -5922,7 +6966,7 @@ public final class MainActivity extends Activity {
         new android.graphics.drawable.RippleDrawable(
             ColorStateList.valueOf(AppStyle.RIPPLE),
             null,
-            AppStyle.shape(this, Color.WHITE, AppStyle.R_MEDIUM, false)));
+            AppStyle.shape(this, Color.WHITE, UiPolishPolicy.PLAY_BORDER_TRAY_R_DP, false)));
 
     FrameLayout tray = new FrameLayout(this);
     styleFrameTray(tray, active);
@@ -6551,6 +7595,10 @@ public final class MainActivity extends Activity {
   }
 
   private void handleBack() {
+    if (batchExport != null) {
+      batchExport.sheet.dismiss();
+      return;
+    }
     if (cropPage != null) {
       cropPage.navigateBack();
       return;
@@ -6613,6 +7661,13 @@ public final class MainActivity extends Activity {
       int homePad = dp(FoldableLayout.homePaddingDp(FoldableUi.windowWidthDp(this)));
       homeContent.setPadding(
           homePad, homeContent.getPaddingTop(), homePad, homeContent.getPaddingBottom());
+      if (homeFloatingHeaderInner != null) {
+        homeFloatingHeaderInner.setPadding(
+            homePad,
+            homeFloatingHeaderInner.getPaddingTop(),
+            homePad,
+            homeFloatingHeaderInner.getPaddingBottom());
+      }
       homeContent.post(
           () -> {
             updateHomeNavWidth();
@@ -6622,6 +7677,13 @@ public final class MainActivity extends Activity {
                 homeContent.getPaddingTop(),
                 settledPad,
                 homeContent.getPaddingBottom());
+            if (homeFloatingHeaderInner != null) {
+              homeFloatingHeaderInner.setPadding(
+                  settledPad,
+                  homeFloatingHeaderInner.getPaddingTop(),
+                  settledPad,
+                  homeFloatingHeaderInner.getPaddingBottom());
+            }
             refreshHistory();
           });
     }
@@ -6644,15 +7706,19 @@ public final class MainActivity extends Activity {
 
   private void updateHomeNavWidth() {
     if (homeNavPill == null) return;
-    HomeTab[] tabs = HomeTab.values();
-    int maxNavDp = tabs.length <= 3 ? 276 : 336;
-    int availW = FoldableUi.visibleWindowWidthPx(this);
-    if (availW <= 0) availW = getResources().getDisplayMetrics().widthPixels;
-    int navWidth = Math.min(dp(maxNavDp), Math.max(dp(180), availW - dp(32)));
+    int navWidth = dp(UiPolishPolicy.homeDockWidthDp(FoldableUi.windowWidthDp(this)));
     ViewGroup.LayoutParams lp = homeNavPill.getLayoutParams();
     if (lp != null && lp.width != navWidth) {
       lp.width = navWidth;
       homeNavPill.setLayoutParams(lp);
+    }
+    if (batchPasteShell != null && batchPasteShell.getChildCount() > 0) {
+      View dock = batchPasteShell.getChildAt(0);
+      ViewGroup.LayoutParams dlp = dock.getLayoutParams();
+      if (dlp != null && dlp.width != navWidth) {
+        dlp.width = navWidth;
+        dock.setLayoutParams(dlp);
+      }
     }
   }
 
@@ -6680,8 +7746,9 @@ public final class MainActivity extends Activity {
     AppStyle.setTypeface(title, AppStyle.FONT_BOLD);
     header.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
     LinearLayout modes = horizontal();
-    modes.setBackground(AppStyle.shape(this, AppStyle.CONTROL, AppStyle.R_SMALL, true));
-    modes.setPadding(dp(2), dp(2), dp(2), dp(2));
+    modes.setBackground(AppStyle.playNavDockShell(this, 12f));
+    modes.setPadding(dp(3), dp(3), dp(3), dp(3));
+    modes.setClipToOutline(true);
     modes.setMinimumWidth(dp(116));
     TextView off = button("关", MUTED, BG);
     TextView color = button("彩光", MUTED, BG);
@@ -6701,8 +7768,8 @@ public final class MainActivity extends Activity {
     shuffle.setBackground(
         new android.graphics.drawable.RippleDrawable(
             ColorStateList.valueOf(AppStyle.RIPPLE),
-            AppStyle.shape(this, AppStyle.CONTROL, 9f, true),
-            AppStyle.shape(this, Color.WHITE, 9f, false)));
+            AppStyle.playOpticalPanelWell(this, UiPolishPolicy.PLAY_BORDER_TRAY_R_DP),
+            AppStyle.shape(this, Color.WHITE, UiPolishPolicy.PLAY_BORDER_TRAY_R_DP, false)));
     ImageView dice = new ImageView(this);
     dice.setImageResource(R.drawable.ic_ui_dice);
     dice.setImageTintList(ColorStateList.valueOf(INK));
@@ -6802,8 +7869,8 @@ public final class MainActivity extends Activity {
       mode.setBackground(
           new android.graphics.drawable.RippleDrawable(
               ColorStateList.valueOf(AppStyle.RIPPLE),
-              selected ? AppStyle.selectedShape(this, 6f) : null,
-              AppStyle.shape(this, Color.WHITE, 6f, false)));
+              selected ? AppStyle.playNavDockIndicator(this, 9f) : null,
+              AppStyle.shape(this, Color.WHITE, 9f, false)));
       AppStyle.setTypeface(mode, selected ? AppStyle.FONT_SEMIBOLD : AppStyle.FONT_MEDIUM);
       mode.setPadding(dp(4), 0, dp(4), 0);
     }
@@ -6890,48 +7957,65 @@ public final class MainActivity extends Activity {
     main.postDelayed(edgeRefreshRunnable, 180L);
   }
 
-  private void slider(
+  private LinearLayout slider(
       String key, String label, double min, double max, double step, String suffix) {
-    slider(editor, key, label, min, max, step, suffix);
+    return slider(editor, key, label, min, max, step, suffix);
   }
 
-  private void slider(
+  private LinearLayout slider(
       LinearLayout parent, String key, String label, double min, double max, double step,
       String suffix) {
-    LinearLayout row = vertical();
-    LinearLayout header = horizontal();
-    header.setMinimumHeight(dp(16));
-    TextView name = text(label, AppStyle.TYPE_BODY, INK);
-    AppStyle.setTypeface(name, AppStyle.FONT_MEDIUM);
-    name.setMaxLines(2);
-    name.setEllipsize(android.text.TextUtils.TruncateAt.END);
-    LinearLayout.LayoutParams nameLayout = new LinearLayout.LayoutParams(0, -2, 1);
-    nameLayout.setMarginEnd(dp(8));
-    header.addView(name, nameLayout);
-    TextView value = text("", AppStyle.TYPE_LABEL, AppStyle.VALUE);
-    AppStyle.setNumericTypeface(value);
-    AppStyle.setTypeface(value, AppStyle.FONT_SEMIBOLD);
-    value.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
-    value.setSingleLine(true);
-    add(header, value, -2, -2);
-    add(row, header, -1, -2);
     AdjustmentSeekBar bar = new AdjustmentSeekBar(this, sliderColors(key));
     bar.setMax((int) Math.round((max - min) / step));
     double defaultValue = sliderDefault(key);
-    bar.setProgress((int) Math.round((settings.optDouble(key, defaultValue) - min) / step));
-    // 双极参数（-x..+y）在 0（默认值）处设刻度，拖回默认那一下的触感更明确
+    double currentValue = settings.optDouble(key, defaultValue);
+    int defaultProgress = (int) Math.round((defaultValue - min) / step);
+    bar.setProgress((int) Math.round((currentValue - min) / step));
     if (min < 0 && max > 0) bar.setDetentProgress((int) Math.round(-min / step));
     bar.setContentDescription(label);
     controls.add(bar);
-    add(row, bar, -1, AppStyle.TOUCH_PRIMARY);
+
+    boolean widePlay = wideEditor();
+    int windowDp = FoldableUi.windowWidthDp(this);
+    int panelW = widePlay ? FoldableLayout.editorPanelWidthDp(windowDp) : windowDp;
+    int labelWidthDp = UiPolishPolicy.sliderLabelWidthDp(panelW);
+    LinearLayout row = horizontal();
+    row.setGravity(Gravity.CENTER_VERTICAL);
+    row.setClipChildren(false);
+    row.setClipToPadding(false);
+    TextView name = text(label, AppStyle.TYPE_LABEL, INK);
+    AppStyle.setTypeface(name, AppStyle.FONT_MEDIUM);
+    name.setMaxLines(2);
+    name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+    name.setIncludeFontPadding(false);
+    name.setAutoSizeTextTypeUniformWithConfiguration(
+        10, AppStyle.TYPE_LABEL, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
+    LinearLayout.LayoutParams nameLp =
+        new LinearLayout.LayoutParams(
+            dp(labelWidthDp), dp(UiPolishPolicy.PLAY_EDITOR_SLIDER_ROW_H_DP));
+    nameLp.setMarginEnd(dp(4));
+    name.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+    row.addView(name, nameLp);
+
+    row.addView(
+        bar, new LinearLayout.LayoutParams(0, dp(UiPolishPolicy.PLAY_EDITOR_SLIDER_ROW_H_DP), 1f));
+
+    TextView value = text("", 11, AppStyle.VALUE);
+    value.setTextSize(10.5f);
+    LinearLayout.LayoutParams valLp = new LinearLayout.LayoutParams(-2, -2);
+    valLp.setMarginStart(dp(4));
+    row.addView(value, valLp);
+
     LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(-1, -2);
-    rowParams.bottomMargin = dp(10);
+    rowParams.bottomMargin = dp(widePlay ? 9 : 5);
     parent.addView(row, rowParams);
+
     sliders.put(key, bar);
     values.put(key, value);
-    value.setText(number(key, settings.optDouble(key, defaultValue), suffix));
+    value.setText(number(key, currentValue, suffix));
     if (Build.VERSION.SDK_INT >= 30) bar.setStateDescription(value.getText());
-    attachSliderValueHighlight(bar, value);
+    initPlaySliderBadge(bar, value, defaultProgress, Math.abs(currentValue - defaultValue) >= 1e-4);
+    attachSliderValueHighlight(bar, value, row, label);
     bar.setOnResetListener(
         () -> {
           if (exporting || activeImport != null || destroyed
@@ -6956,13 +8040,11 @@ public final class MainActivity extends Activity {
           public void onProgressChanged(SeekBar b, int pos, boolean user) {
             if (user && !destroyed && !exporting && activeImport == null) {
               double v = Math.round((min + pos * step) * 10000) / 10000.0;
-              // Keep an untouched recipe identical if the first leak drag returns to zero.
               if (LIGHT_LEAK_AMOUNT.equals(key) && v == 0 && !settings.has(LIGHT_LEAK_SEED))
                 settings.remove(key);
               else set(key, v);
               refreshSliderValue(key, v, suffix, b, value);
               syncProgressiveDisclosureViews();
-              // 键盘/无障碍调值没有拖动结束事件，也需要提交编辑。
               if (!tracking) commitSliderChange(key);
             }
           }
@@ -6979,7 +8061,6 @@ public final class MainActivity extends Activity {
               if (Math.abs(settings.optDouble(key, defaultValue) - before) > .00001) {
                 commitSliderChange(key);
               } else if (!gradeWasEnabled && settings.optBoolean("grade_enabled", true)) {
-                // Dragging a grade slider back to its starting value must not leave grade_enabled flipped.
                 try {
                   settings.put("grade_enabled", false);
                 } catch (JSONException ignored) {
@@ -6988,30 +8069,114 @@ public final class MainActivity extends Activity {
             }
           }
         });
+    return row;
+  }
+
+  private void initPlaySliderBadge(
+      AdjustmentSeekBar bar, TextView value, int defaultProgress, boolean edited) {
+    AppStyle.setNumericTypeface(value, AppStyle.FONT_SEMIBOLD);
+    value.setGravity(Gravity.CENTER);
+    value.setSingleLine(true);
+    boolean widePlay = wideEditor();
+    value.setFontFeatureSettings("tnum");
+    value.setMinWidth(dp(widePlay ? 52 : 58));
+    value.setPadding(dp(widePlay ? 6 : 7), dp(2.5f), dp(widePlay ? 6 : 7), dp(2.5f));
+    GradientDrawable valBg = AppStyle.playSliderValuePill(this, edited, false);
+    value.setBackground(valBg);
+    value.setTextColor(AppStyle.playSliderValueInk(edited, false));
+    SliderBadgeState state =
+        new SliderBadgeState(bar, valBg, defaultProgress, Math.max(1, dp(.75f)));
+    state.edited = edited;
+    state.fillColor = AppStyle.playSliderValueFill(edited, false);
+    state.strokeColor = AppStyle.playSliderValueStroke(edited, false);
+    sliderBadges.put(value, state);
+  }
+
+  private void updatePlaySliderBadge(TextView value, boolean edited) {
+    if (value == null) return;
+    SliderBadgeState state = sliderBadges.get(value);
+    if (state == null) return;
+    state.edited = edited;
+    state.fillColor = AppStyle.playSliderValueFill(edited, state.active);
+    state.strokeColor = AppStyle.playSliderValueStroke(edited, state.active);
+    AppStyle.stylePlaySliderValuePill(state.bg, edited, state.active, state.strokePx);
+    value.setTextColor(AppStyle.playSliderValueInk(edited, state.active));
   }
 
   private void attachSliderValueHighlight(AdjustmentSeekBar bar, TextView value) {
+    attachSliderValueHighlight(bar, value, null, null);
+  }
+
+  private void attachSliderValueHighlight(
+      AdjustmentSeekBar bar, TextView value, View focusRow, String focusLabel) {
     final ValueAnimator[] valueHighlight = new ValueAnimator[1];
     final float[] valueActive = new float[] {0f};
     final android.animation.ArgbEvaluator valueColorEval = new android.animation.ArgbEvaluator();
+    final SliderBadgeState badge = sliderBadges.get(value);
     bar.setOnActiveChangeListener(
         active -> {
-          if (valueHighlight[0] != null) {
-            valueHighlight[0].cancel();
-            valueHighlight[0] = null;
+          if (focusRow != null) {
+            setPlayScrubFocus(active, focusRow, focusLabel, value.getText());
           }
-          float target = active ? 1f : 0f;
+          if (valueHighlight[0] != null) {
+            ValueAnimator prev = valueHighlight[0];
+            valueHighlight[0] = null;
+            prev.cancel();
+          }
+          float endActive = active ? 1f : 0f;
           value.setPivotX(value.getWidth());
           value.setPivotY(value.getHeight() * 0.5f);
+          if (badge != null) {
+            badge.active = active;
+            if (!AppMotion.enabled()) {
+              valueActive[0] = endActive;
+              updatePlaySliderBadge(value, badge.edited);
+              return;
+            }
+            float startActive = valueActive[0];
+            int startInk = value.getCurrentTextColor();
+            int startFill = badge.fillColor;
+            int startStroke = badge.strokeColor;
+            ValueAnimator anim = ValueAnimator.ofFloat(0f, 1f);
+            anim.setDuration(AppMotion.SLIDER_ACTIVE_MS);
+            anim.setInterpolator(AppMotion.PRECISION_OUT);
+            anim.addUpdateListener(
+                a -> {
+                  float frac = (float) a.getAnimatedValue();
+                  valueActive[0] = startActive + (endActive - startActive) * frac;
+                  int endInk = AppStyle.playSliderValueInk(badge.edited, active);
+                  int endFill = AppStyle.playSliderValueFill(badge.edited, active);
+                  int endStroke = AppStyle.playSliderValueStroke(badge.edited, active);
+                  value.setTextColor((int) valueColorEval.evaluate(frac, startInk, endInk));
+                  badge.fillColor = (int) valueColorEval.evaluate(frac, startFill, endFill);
+                  badge.strokeColor = (int) valueColorEval.evaluate(frac, startStroke, endStroke);
+                  badge.bg.setColor(badge.fillColor);
+                  badge.bg.setStroke(badge.strokePx, badge.strokeColor);
+                });
+            anim.addListener(
+                new AnimatorListenerAdapter() {
+                  @Override
+                  public void onAnimationEnd(Animator animation) {
+                    if (valueHighlight[0] == animation) {
+                      valueHighlight[0] = null;
+                      valueActive[0] = endActive;
+                      updatePlaySliderBadge(value, badge.edited);
+                    }
+                  }
+                });
+            valueHighlight[0] = anim;
+            anim.start();
+            return;
+          }
           if (!AppMotion.enabled()) {
-            valueActive[0] = target;
+            valueActive[0] = endActive;
             value.setTextColor(active ? GOLD : AppStyle.VALUE);
-            float s = 1f + 0.08f * target;
+            float s = 1f + 0.08f * endActive;
             value.setScaleX(s);
             value.setScaleY(s);
             return;
           }
-          ValueAnimator anim = ValueAnimator.ofFloat(valueActive[0], target);
+          ValueAnimator anim = ValueAnimator.ofFloat(valueActive[0], endActive);
           anim.setDuration(AppMotion.SLIDER_ACTIVE_MS);
           anim.setInterpolator(AppMotion.PRECISION_OUT);
           anim.addUpdateListener(
@@ -7031,6 +8196,8 @@ public final class MainActivity extends Activity {
   private void refreshSliderValue(
       String key, double v, String suffix, SeekBar bar, TextView value) {
     value.setText(number(key, v, suffix));
+    updatePlaySliderBadge(value, Math.abs(v - sliderDefault(key)) >= 1e-4);
+    updatePlayScrubHud(value.getText());
     if (Build.VERSION.SDK_INT >= 30) bar.setStateDescription(value.getText());
     if (key.startsWith("balance_") && key.endsWith("_hue")) {
       String saturation = key.substring(0, key.length() - 4) + "_saturation";
@@ -7042,13 +8209,6 @@ public final class MainActivity extends Activity {
 
   private int[] sliderColors(String key) {
     boolean light = AppStyle.isLight();
-    int[] accentTrack =
-        light
-            ? new int[] {0xffc2c2cb, 0xff8e8e98, 0xffc83422}
-            : new int[] {0xff3a3a42, 0xff6a6a74, 0xfff0523d};
-    if (key.equals("edge_amount")
-        || key.equals("exposure_compensation_ev")
-        || key.equals("grade_exposure")) return accentTrack;
     if (key.equals("grade_temperature"))
       return light
           ? new int[] {0xff4b7db8, 0xffb8b8c2, 0xffd98236}
@@ -7092,17 +8252,7 @@ public final class MainActivity extends Activity {
         return new int[] {0xff626268, mixColor(color, 0xff85858b, .5f), color};
       }
     }
-    if (key.equals("grade_saturation")) return accentTrack;
-    if (key.equals("print_brightness")
-        || key.equals("grade_brightness")
-        || key.equals("grade_contrast")
-        || key.equals("grade_shadows")
-        || key.equals("grade_highlights")
-        || key.equals("grade_black")
-        || key.equals("grade_white")
-        || key.startsWith("grade_vignette")
-        || key.endsWith("_luminance")) return new int[] {AppStyle.SLIDER_TRACK, AppStyle.SLIDER_TRACK};
-    return accentTrack;
+    return new int[] {AppStyle.SLIDER_TRACK, AppStyle.SLIDER_TRACK};
   }
 
   private int hueColor(float hue) {
@@ -7203,6 +8353,7 @@ public final class MainActivity extends Activity {
   }
 
   private String categoryForStockId(String id) {
+    if (FilmStockPolicy.isNone(id)) return "全部";
     SeasonalFilmPack.Entry seasonal = SeasonalFilmPack.findById(id);
     if (seasonal != null) {
       return SeasonalFilmPack.isAvailableForPick() ? SeasonalFilmPack.CATEGORY : "全部";
@@ -7318,12 +8469,12 @@ public final class MainActivity extends Activity {
     return available;
   }
 
-  private void normalizePaper() {
-    String filmId = resolvedFilmStock(settings);
+  private void normalizePaper(JSONObject recipe) {
+    String filmId = resolvedFilmStock(recipe);
     SeasonalFilmPack.Entry seasonal = SeasonalFilmPack.findById(filmId);
     if (seasonal != null) {
       try {
-        settings.put("print_stock", seasonal.basePrintStock);
+        recipe.put("print_stock", seasonal.basePrintStock);
       } catch (JSONException ex) {
         throw new IllegalStateException(ex);
       }
@@ -7331,10 +8482,10 @@ public final class MainActivity extends Activity {
     }
     Stock film = find(films, filmId);
     if (film == null) return;
-    String paper = settings.optString("print_stock");
+    String paper = recipe.optString("print_stock");
     if (find(papers, paper) == null) paper = "";
     try {
-      settings.put("print_stock", FilmStockPolicy.paperFor(film.id, film.target, paper));
+      recipe.put("print_stock", FilmStockPolicy.paperFor(film.id, film.target, paper));
     } catch (JSONException ex) {
       throw new IllegalStateException(ex);
     }
@@ -8593,7 +9744,7 @@ public final class MainActivity extends Activity {
     mainPreviewRevision = ticket;
     previewWorkTicket = ticket;
     exportButton.setEnabled(false);
-    exportButton.setText("正在显影…");
+    setEditorExportLabel("正在显影…");
     String stockTitle = filmDisplayName(resolvedFilmStock(settings));
     setStatus(
         stockTitle.isEmpty() ? "照片已读取 · 正在显影" : "照片已读取 · 正在显影 · " + stockTitle, true);
@@ -8604,7 +9755,7 @@ public final class MainActivity extends Activity {
               && activeImport == null
               && !exportButton.isEnabled()) {
             setStatus("照片已读取 · 显影响应较慢，可查看诊断", false, true);
-            exportButton.setText("查看显影诊断");
+            setEditorExportLabel("查看显影诊断");
             exportButton.setEnabled(true);
             exportButton.setOnClickListener(v -> showDiagnostics());
           }
@@ -8692,7 +9843,7 @@ public final class MainActivity extends Activity {
                                 image.getHeight(),
                                 sec),
                             false);
-                        exportButton.setText("导出照片");
+                        setEditorExportLabel("导出照片");
                         exportButton.setEnabled(true);
                         exportButton.setOnClickListener(v -> exportOptions());
                         // A finished preview proves the renderer is healthy again.
@@ -8742,7 +9893,7 @@ public final class MainActivity extends Activity {
                               openedSource = null;
                               thumbSource = null;
                               setStatus("兼容显影进程已退出 · 可重启", false, true);
-                              exportButton.setText("重启兼容显影");
+                              setEditorExportLabel("重启兼容显影");
                               exportButton.setEnabled(true);
                               exportButton.setOnClickListener(v -> restartRenderer());
                             }
@@ -8802,22 +9953,23 @@ public final class MainActivity extends Activity {
             }
           }
           setStatus(title, false, true);
-          exportButton.setText("重试显影");
+          setEditorExportLabel("重试显影");
           exportButton.setEnabled(ready);
           exportButton.setOnClickListener(
               v -> {
                 exportButton.setOnClickListener(w -> exportOptions());
                 scheduleRender();
               });
-          new Haptics.DialogBuilder(this)
-              .setTitle(title)
-              .setMessage(
-                  (ex.getMessage() == null ? ex.toString() : ex.getMessage())
-                      + "\n\n"
-                      + "照片与编辑设置会保留。可重试，或换用较小的照片。RAW 支持取决于 LibRaw 对相机型号的兼容；原尺寸显影需要足够的设备内存和 Vulkan"
-                      + " 缓冲空间。")
-              .setPositiveButton("知道了", null)
-              .show();
+          PlayAlerts.noticeReport(
+              this,
+              true,
+              title,
+              null,
+              "照片与编辑设置会保留。可重试，或换用较小的照片。RAW 支持取决于 LibRaw 对相机型号的兼容；原尺寸显影需要足够的设备内存和 Vulkan 缓冲空间。",
+              ex.getMessage() == null ? ex.toString() : ex.getMessage(),
+              null,
+              null,
+              "知道了");
         });
   }
 
@@ -9098,6 +10250,7 @@ public final class MainActivity extends Activity {
     final String defaults = pristineParamsJson();
     final ArrayList<GalleryPhotos.Photo> queue = new ArrayList<>(photos);
     batchImportRunning = true;
+    setBatchImportKeepAwake(true);
     batchPasteMode = false;
     batchSelection.clear();
     refreshHistory();
@@ -9106,16 +10259,9 @@ public final class MainActivity extends Activity {
   }
 
   private String pristineParamsJson() {
-    JSONObject previous = settings;
-    String previousCategory = filmCategory;
-    try {
-      settings = new JSONObject();
-      defaults();
-      return settings.toString();
-    } finally {
-      settings = previous;
-      filmCategory = previousCategory;
-    }
+    JSONObject recipe = new JSONObject();
+    applyRecipeDefaults(recipe);
+    return recipe.toString();
   }
 
   private void runBatchImport(
@@ -9332,6 +10478,7 @@ public final class MainActivity extends Activity {
       return;
     }
     batchImportRunning = false;
+    setBatchImportKeepAwake(false);
     main.post(this::pumpHomeThumbnails);
     activeImport = null;
     ArrayList<Frame> added = new ArrayList<>();
@@ -9358,11 +10505,16 @@ public final class MainActivity extends Activity {
       refreshHistory();
       setHomeImportHint("照片导入失败 · 本次导入未保存");
       resetHomeImportButton();
-      new Haptics.DialogBuilder(this)
-          .setTitle("照片导入失败")
-          .setMessage("无法保存图库记录。本次导入的照片没有加入应用，请检查设备剩余空间后重试。")
-          .setPositiveButton("知道了", null)
-          .show();
+      PlayAlerts.noticeReport(
+          this,
+          true,
+          "照片导入失败",
+          null,
+          "无法保存图库记录。本次导入的照片没有加入应用，请检查设备剩余空间后重试。",
+          null,
+          null,
+          null,
+          "知道了");
       return;
     }
     if (preview != null) {
@@ -9380,14 +10532,20 @@ public final class MainActivity extends Activity {
       if (preview != null) Bitmaps.release(preview.bitmap);
       setHomeImportHint("没有导入照片 · 可重新选择");
       resetHomeImportButton();
-      new Haptics.DialogBuilder(this)
-          .setTitle("照片导入未完成")
-          .setMessage(
-              failed > 0
-                  ? failed + " 张照片未能读取。不支持的视频、损坏文件或无法解码的照片会被跳过。"
-                  : "没有可导入的照片。")
-          .setPositiveButton("知道了", null)
-          .show();
+      String emptyMsg =
+          failed > 0
+              ? failed + " 张照片未能读取。不支持的视频、损坏文件或无法解码的照片会被跳过。"
+              : "没有可导入的照片。";
+      PlayAlerts.noticeReport(
+          this,
+          true,
+          "照片导入未完成",
+          failed > 0 ? new String[][] {{"已跳过 " + failed + " 张", "true"}} : null,
+          emptyMsg,
+          null,
+          null,
+          null,
+          "知道了");
       return;
     }
     setHomeImportHint("");
@@ -9401,16 +10559,23 @@ public final class MainActivity extends Activity {
       completeHomeImportProgress(imported.size(), failed);
     }
     if (failed > 0) {
-      new Haptics.DialogBuilder(this)
-          .setTitle("部分照片已导入")
-          .setMessage(
-              "已导入 "
-                  + imported.size()
-                  + " 张照片，并停留在首页。\n\n另有 "
-                  + failed
-                  + " 张未能导入，已跳过。")
-          .setPositiveButton("知道了", null)
-          .show();
+      PlayAlerts.noticeReport(
+          this,
+          false,
+          "部分照片已导入",
+          new String[][] {
+            {"已导入 " + imported.size() + " 张", "false"},
+            {"已跳过 " + failed + " 张", "true"}
+          },
+          "已导入 "
+              + imported.size()
+              + " 张照片，并停留在首页。\n\n另有 "
+              + failed
+              + " 张未能导入，已跳过。",
+          null,
+          null,
+          null,
+          "知道了");
     }
   }
 
@@ -9422,6 +10587,7 @@ public final class MainActivity extends Activity {
     if (!batchImportRunning) return;
     ++batchImportGeneration;
     batchImportRunning = false;
+    setBatchImportKeepAwake(false);
     main.post(this::pumpHomeThumbnails);
     PhotoImportJob job = activeImport;
     activeImport = null;
@@ -9429,6 +10595,15 @@ public final class MainActivity extends Activity {
     resetHomeImportButton();
     setHomeImportHint(idleHomeHint());
     showNotice(notice);
+  }
+
+  private void setBatchImportKeepAwake(boolean active) {
+    if (batchImportKeepAwake == active) return;
+    batchImportKeepAwake = active;
+    if (getWindow() == null) return;
+    int flag = android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON;
+    if (active) getWindow().addFlags(flag);
+    else getWindow().clearFlags(flag);
   }
 
   private android.graphics.drawable.Drawable tintedButtonIcon(int resId, int sizeDp, int color) {
@@ -9442,48 +10617,60 @@ public final class MainActivity extends Activity {
   }
 
   private void styleHomeTopButton(TextView view, boolean primary) {
-    boolean light = AppStyle.isLight();
-    int fill = primary ? AppStyle.PRIMARY : (light ? AppStyle.SURFACE : AppStyle.CONTROL);
-    int stroke = primary ? AppStyle.PRIMARY : AppStyle.OUTLINE;
-    int ink = primary ? AppStyle.ON_PRIMARY : AppStyle.INK;
-    int iconRes = primary ? R.drawable.ic_ui_add : R.drawable.ic_ui_manage;
-    view.setTextSize(AppStyle.TYPE_LABEL);
+    if (!primary) {
+      AppStyle.stylePlayOpticalCircleButton(
+          view, R.drawable.ic_ui_manage, 18, AppStyle.INK, 3);
+      return;
+    }
+    view.setTextSize(AppStyle.TYPE_BODY);
     AppStyle.setTypeface(view, AppStyle.FONT_BOLD);
-    view.setTextColor(ink);
+    view.setTextColor(AppStyle.ON_PRIMARY);
     view.setGravity(Gravity.CENTER);
     view.setSingleLine(true);
     view.setIncludeFontPadding(false);
-    view.setMinHeight(dp(AppStyle.TOUCH_MIN));
-    view.setMinimumHeight(dp(AppStyle.TOUCH_MIN));
+    view.setMinHeight(dp(UiPolishPolicy.PLAY_TOP_TOUCH_DP));
+    view.setMinimumHeight(dp(UiPolishPolicy.PLAY_TOP_TOUCH_DP));
+    view.setMinWidth(dp(78));
     view.setCompoundDrawablePadding(dp(5));
     view.setFocusable(true);
     view.setClickable(true);
-    GradientDrawable box = AppStyle.shape(this, fill, 10f, false);
-    box.setStroke(Math.max(1, dp(.9f)), stroke);
-    GradientDrawable mask = AppStyle.shape(this, Color.WHITE, 10f, false);
+    GradientDrawable box =
+        AppStyle.shape(this, AppStyle.PRIMARY, UiPolishPolicy.PLAY_TOP_BTN_R_DP, false);
+    GradientDrawable mask =
+        AppStyle.shape(this, Color.WHITE, UiPolishPolicy.PLAY_TOP_BTN_R_DP, false);
     android.graphics.drawable.RippleDrawable ripple =
         new android.graphics.drawable.RippleDrawable(
             ColorStateList.valueOf(AppStyle.RIPPLE), box, mask);
-    view.setBackground(new android.graphics.drawable.InsetDrawable(ripple, 0, dp(4), 0, dp(4)));
-    // Restore horizontal & vertical padding AFTER setBackground(), since InsetDrawable overrides it.
-    view.setPadding(dp(12), dp(4), dp(12), dp(4));
-    view.setCompoundDrawablesRelative(tintedButtonIcon(iconRes, 14, ink), null, null, null);
+    view.setBackground(new InsetDrawable(ripple, 0, dp(3), 0, dp(3)));
+    view.setPadding(dp(14), dp(3), dp(14), dp(3));
+    view.setCompoundDrawablesRelative(
+        tintedButtonIcon(R.drawable.ic_ui_add, 15, AppStyle.ON_PRIMARY), null, null, null);
   }
 
   private void styleHomeFilterPill(TextView view, boolean active) {
     boolean light = AppStyle.isLight();
-    int fill = active ? (light ? 0xffffffff : 0xff222228) : (light ? 0xffe4e4e9 : 0xff141418);
-    int stroke = active ? (light ? 0xffc8c8d2 : 0xff363640) : (light ? 0xffd2d2da : 0xff24242c);
-    int ink = active ? AppStyle.INK : AppStyle.MUTED;
-    GradientDrawable box = AppStyle.shape(this, fill, AppStyle.R_SMALL, false);
-    box.setStroke(Math.max(1, dp(.9f)), stroke);
-    GradientDrawable mask = AppStyle.shape(this, Color.WHITE, AppStyle.R_SMALL, false);
+    int inactiveInk =
+        light ? UiPolishPolicy.PLAY_DOCK_INACTIVE_LIGHT : UiPolishPolicy.PLAY_DOCK_INACTIVE_DARK;
+    int ink = active ? AppStyle.INK : inactiveInk;
+    android.graphics.drawable.Drawable base =
+        active ? AppStyle.playNavDockIndicator(this, UiPolishPolicy.PLAY_FILTER_INNER_R_DP) : null;
+    GradientDrawable mask =
+        AppStyle.shape(this, Color.WHITE, UiPolishPolicy.PLAY_FILTER_INNER_R_DP, false);
     view.setBackground(
         new android.graphics.drawable.RippleDrawable(
-            ColorStateList.valueOf(AppStyle.RIPPLE), box, mask));
-    view.setPadding(dp(12), 0, dp(12), 0);
+            ColorStateList.valueOf(AppStyle.RIPPLE), base, mask));
+    view.setPadding(dp(11), 0, dp(11), 0);
     view.setTextColor(ink);
-    AppStyle.setTypeface(view, active ? AppStyle.FONT_SEMIBOLD : AppStyle.FONT_MEDIUM);
+    AppStyle.setNumericTypeface(view, active ? AppStyle.FONT_SEMIBOLD : AppStyle.FONT_MEDIUM);
+    if (view == homeFilterFavorites) {
+      view.setCompoundDrawablePadding(dp(4));
+      view.setCompoundDrawablesRelative(
+          tintedButtonIcon(
+              R.drawable.ic_ui_film_favorite_remove, 13, active ? AppStyle.GOLD : inactiveInk),
+          null,
+          null,
+          null);
+    }
   }
 
   private void attachImportSlotTo(FrameLayout host) {
@@ -9498,7 +10685,20 @@ public final class MainActivity extends Activity {
     boolean empty = library.isEmpty();
     boolean selecting = selectionActive();
     if (empty) homeFavoritesOnly = false;
-    if (homeLogo != null) homeLogo.setTextSize(empty ? 28 : 23);
+    if (homeHead != null) {
+      homeHead.setVisibility(!empty && selecting ? View.GONE : View.VISIBLE);
+    }
+    if (homeTitle != null) {
+      if (!empty) {
+        int unit =
+            FoldableUi.windowWidthDp(this) < 380
+                ? android.util.TypedValue.COMPLEX_UNIT_DIP
+                : android.util.TypedValue.COMPLEX_UNIT_SP;
+        homeTitle.setTextSize(unit, UiPolishPolicy.PLAY_HOME_TITLE_SP);
+      } else {
+        homeTitle.setTextSize(UiPolishPolicy.PLAY_HOME_TITLE_EMPTY_SP);
+      }
+    }
     if (homeSlogan != null) homeSlogan.setVisibility(empty ? View.VISIBLE : View.GONE);
     if (homeTopActions != null) {
       homeTopActions.setVisibility(!empty && !selecting ? View.VISIBLE : View.GONE);
@@ -9515,20 +10715,33 @@ public final class MainActivity extends Activity {
       homeManage.setAlpha(canManage ? 1f : .45f);
     }
     if (homeEmptyWelcome != null) homeEmptyWelcome.setVisibility(empty ? View.VISIBLE : View.GONE);
-    if (homePopulatedSection != null)
+    if (homePopulatedSection != null) {
       homePopulatedSection.setVisibility(empty ? View.GONE : View.VISIBLE);
+      if (homePopulatedSection.getLayoutParams() instanceof ViewGroup.MarginLayoutParams popLp) {
+        int targetTop = !empty && selecting ? 0 : dp(10);
+        if (popLp.topMargin != targetTop) {
+          popLp.topMargin = targetTop;
+          homePopulatedSection.setLayoutParams(popLp);
+        }
+      }
+    }
     if (homeFilterBar != null)
       homeFilterBar.setVisibility(!empty && !selecting ? View.VISIBLE : View.GONE);
+    if (homeFilterRow != null)
+      homeFilterRow.setVisibility(!empty && !selecting ? View.VISIBLE : View.GONE);
     if (homeSelectionHeader != null)
       homeSelectionHeader.setVisibility(!empty && selecting ? View.VISIBLE : View.GONE);
     if (empty) {
       attachImportSlotTo(homeEmptyImportHost);
       if (homePopulatedImportHost != null) homePopulatedImportHost.setVisibility(View.GONE);
+      if (homePopulatedImportRow != null) homePopulatedImportRow.setVisibility(View.GONE);
     } else if (homeImportProgressVisible) {
+      if (homePopulatedImportRow != null) homePopulatedImportRow.setVisibility(View.VISIBLE);
       attachImportSlotTo(homePopulatedImportHost);
       if (homePopulatedImportHost != null) homePopulatedImportHost.setVisibility(View.VISIBLE);
     } else {
       if (homePopulatedImportHost != null) homePopulatedImportHost.setVisibility(View.GONE);
+      if (homePopulatedImportRow != null) homePopulatedImportRow.setVisibility(View.GONE);
       attachImportSlotTo(homeEmptyImportHost);
     }
     updateHomeFilterPills();
@@ -9538,10 +10751,127 @@ public final class MainActivity extends Activity {
     if (homeFilterAll == null || homeFilterFavorites == null) return;
     int favCount = 0;
     for (Frame frame : library) if (frame.favorite) favCount++;
-    homeFilterAll.setText("全部 " + library.size());
+    int total = library.size();
+    homeFilterAll.setText("全部 " + total);
     homeFilterFavorites.setText("收藏 " + favCount);
     styleHomeFilterPill(homeFilterAll, !homeFavoritesOnly);
     styleHomeFilterPill(homeFilterFavorites, homeFavoritesOnly);
+    if (homeFrameCounter != null && homeFrameCounterRow != null) {
+      String all = total + " 张";
+      String favorites = favCount + " 张";
+      Paint paint = homeFrameCounter.getPaint();
+      int widest = (int) Math.ceil(Math.max(paint.measureText(all), paint.measureText(favorites)));
+      homeFrameCounterRow.setMinimumWidth(widest + dp(UiPolishPolicy.PLAY_STATUS_DOT_DP) + dp(5));
+      homeFrameCounter.setText(homeFavoritesOnly ? favorites : all);
+    }
+  }
+
+  private LinearLayout playHomeHeader(TextView title) {
+    return new LinearLayout(this) {
+      @Override
+      protected void onMeasure(int widthSpec, int heightSpec) {
+        if (homeTopActions != null
+            && homeTopActions.getVisibility() == VISIBLE
+            && MeasureSpec.getMode(widthSpec) != MeasureSpec.UNSPECIFIED) {
+          title.measure(0, 0);
+          TextView button = homeTopImportButton;
+          LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) button.getLayoutParams();
+          int space =
+              MeasureSpec.getSize(widthSpec)
+                  - title.getMeasuredWidth()
+                  - dp(8)
+                  - homeManage.getLayoutParams().width
+                  - lp.leftMargin;
+          String label = "导入";
+          int icon = button.getCompoundDrawables()[0] != null
+              ? button.getCompoundDrawables()[0].getBounds().width() : 0;
+          int content =
+              icon
+                  + button.getCompoundDrawablePadding()
+                  + (int) Math.ceil(button.getPaint().measureText(label));
+          boolean compact = space < content + dp(12);
+          int pad =
+              compact
+                  ? (dp(UiPolishPolicy.PLAY_TOP_TOUCH_DP) - icon) / 2
+                  : Math.min(dp(14), (space - content) / 2);
+          lp.width = compact ? dp(UiPolishPolicy.PLAY_TOP_TOUCH_DP) : LayoutParams.WRAP_CONTENT;
+          if (compact != (button.length() == 0)) button.setText(compact ? "" : label);
+          int minWidth = Math.max(dp(UiPolishPolicy.PLAY_TOP_TOUCH_DP), Math.min(dp(78), space));
+          if (button.getMinWidth() != minWidth) button.setMinWidth(minWidth);
+          if (button.getPaddingLeft() != pad) button.setPadding(pad, dp(3), pad, dp(3));
+        }
+        super.onMeasure(widthSpec, heightSpec);
+      }
+    };
+  }
+
+  private LinearLayout playHomeFilterRow() {
+    return new LinearLayout(this) {
+      private final Paint measure = new Paint();
+      private final Typeface selected = AppStyle.typeface(getContext(), AppStyle.FONT_SEMIBOLD);
+
+      private int labelWidth(TextView label, float size) {
+        measure.set(label.getPaint());
+        measure.setTypeface(selected);
+        measure.setTextSize(size);
+        return (int) Math.ceil(measure.measureText(label.getText().toString()));
+      }
+
+      private void fit(int width) {
+        homeFrameCounterRow.measure(0, 0);
+        LayoutParams counter = (LayoutParams) homeFrameCounterRow.getLayoutParams();
+        LayoutParams favorites = (LayoutParams) homeFilterFavorites.getLayoutParams();
+        int fixed =
+            homeFilterBar.getPaddingLeft()
+                + homeFilterBar.getPaddingRight()
+                + favorites.leftMargin
+                + homeFilterFavorites.getCompoundPaddingLeft()
+                - homeFilterFavorites.getPaddingLeft();
+        int full = width - fixed - dp(2);
+        int inline = full - counter.leftMargin - homeFrameCounterRow.getMeasuredWidth();
+        int minPad = dp(6);
+        android.util.DisplayMetrics metrics = getResources().getDisplayMetrics();
+        float body =
+            android.util.TypedValue.applyDimension(
+                android.util.TypedValue.COMPLEX_UNIT_SP, AppStyle.TYPE_BODY, metrics);
+        float min =
+            android.util.TypedValue.applyDimension(
+                android.util.TypedValue.COMPLEX_UNIT_SP,
+                UiPolishPolicy.MIN_BUTTON_AUTOSIZE_SP,
+                metrics);
+        boolean wrap =
+            inline
+                < labelWidth(homeFilterAll, min)
+                    + labelWidth(homeFilterFavorites, min)
+                    + 4 * minPad;
+        setOrientation(wrap ? VERTICAL : HORIZONTAL);
+        counter.topMargin = wrap ? dp(5) : 0;
+        int room = wrap ? full : inline;
+        float size = body;
+        int slack =
+            room - labelWidth(homeFilterAll, size) - labelWidth(homeFilterFavorites, size);
+        float floor = wrap ? dp(10) : min;
+        while (slack < 4 * minPad && size > floor) {
+          size = Math.max(floor, size - 1);
+          slack = room - labelWidth(homeFilterAll, size) - labelWidth(homeFilterFavorites, size);
+        }
+        int pad = Math.min(dp(11), Math.max(minPad, slack / 4));
+        homeFilterAll.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, size);
+        homeFilterFavorites.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, size);
+        if (homeFilterAll.getPaddingLeft() != pad) {
+          homeFilterAll.setPadding(pad, 0, pad, 0);
+          homeFilterFavorites.setPadding(pad, 0, pad, 0);
+        }
+      }
+
+      @Override
+      protected void onMeasure(int widthSpec, int heightSpec) {
+        if (MeasureSpec.getMode(widthSpec) != MeasureSpec.UNSPECIFIED) {
+          fit(MeasureSpec.getSize(widthSpec));
+        }
+        super.onMeasure(widthSpec, heightSpec);
+      }
+    };
   }
 
   private void cancelImportHostAnimation() {
@@ -9565,13 +10895,17 @@ public final class MainActivity extends Activity {
     cancelImportHostAnimation();
     homeImportProgressVisible = false;
     importStartedFromEmpty = false;
-    if (homeImportProgress != null) homeImportProgress.setAnimating(false);
+    if (homeImportProgress != null) {
+      homeImportProgress.setAnimating(false);
+      homeImportProgress.setPreview(null);
+    }
     if (homeImportCancel != null) homeImportCancel.setVisibility(View.GONE);
     if (homeImportHint != null)
       homeImportHint.setVisibility(
           homeImportHint.getText().length() > 0 ? View.VISIBLE : View.GONE);
     homeImportButton.setEnabled(!exporting);
-    AppStyle.pillAction(homeImportButton, AppStyle.ON_PRIMARY, AppStyle.PRIMARY);
+    AppStyle.action(
+        homeImportButton, AppStyle.ON_PRIMARY, AppStyle.PRIMARY, UiPolishPolicy.PLAY_WELCOME_R_DP);
     AppStyle.setTypeface(homeImportButton, AppStyle.FONT_BOLD);
     homeImportButton.setTextSize(AppStyle.TYPE_TITLE);
     homeImportButton.setPadding(dp(14), dp(8), dp(14), dp(8));
@@ -9583,20 +10917,7 @@ public final class MainActivity extends Activity {
   }
 
   private void styleHomeImportCancel(TextView cancel) {
-    boolean light = AppStyle.isLight();
-    int fill = light ? 0xfff9f9fa : 0xff1e1e23;
-    int stroke = light ? 0xffd0d0d8 : 0xff32323a;
-    int ink = light ? 0xff4a4a52 : 0xffc4c4cc;
-    GradientDrawable box = AppStyle.shape(this, fill, AppStyle.R_SMALL, false);
-    box.setStroke(Math.max(1, dp(.9f)), stroke);
-    GradientDrawable mask = AppStyle.shape(this, Color.WHITE, AppStyle.R_SMALL, false);
-    android.graphics.drawable.RippleDrawable ripple =
-        new android.graphics.drawable.RippleDrawable(
-            ColorStateList.valueOf(AppStyle.RIPPLE), box, mask);
-    // Visually 36dp tall inside the 44dp touch target, concentric with the 54dp R12 import slot.
-    cancel.setBackground(new android.graphics.drawable.InsetDrawable(ripple, 0, dp(4), 0, dp(4)));
-    cancel.setPadding(dp(11), dp(4), dp(11), dp(4));
-    cancel.setTextColor(ink);
+    PlayImportRail.styleStop(cancel);
   }
 
   private void startHomeImportProgress(int total) {
@@ -9613,10 +10934,11 @@ public final class MainActivity extends Activity {
     }
     homeImportButton.setEnabled(false);
     homeImportButton.setBackground(homeImportProgress);
+    homeImportProgress.setPreview(null);
     homeImportButton.setTextColor(AppStyle.INK);
     homeImportButton.setTextSize(AppStyle.TYPE_BODY);
     AppStyle.setTypeface(homeImportButton, AppStyle.FONT_SEMIBOLD);
-    AppStyle.setNumericTypeface(homeImportButton);
+    AppStyle.setNumericTypeface(homeImportButton, AppStyle.FONT_SEMIBOLD);
     homeImportButton.setGravity(Gravity.CENTER);
     homeImportButton.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
     styleHomeImportCancel(homeImportCancel);
@@ -9728,17 +11050,74 @@ public final class MainActivity extends Activity {
   }
 
   private int noticeBottomDp() {
-    return selectionActive()
-        ? (int) Math.ceil(batchPasteHeight() / getResources().getDisplayMetrics().density) + 34
-        : 44;
+    if (selectionActive()) {
+      return (int) Math.ceil(batchPasteHeight() / getResources().getDisplayMetrics().density) + 34;
+    }
+    int extra =
+        systemBarBottomPx > 0
+            ? (int) Math.ceil(systemBarBottomPx / getResources().getDisplayMetrics().density)
+            : 0;
+    if (editorScreen != null
+        && editorScreen.isShown()
+        && tabRow != null
+        && tabRow.isShown()) {
+      int reserve = wideEditor() || panelCollapsed ? 0 : panelHeight();
+      return extra + editorTabBarHeightDp() + 26 + reserve + 8;
+    }
+    if (homeNav != null && homeNav.isShown()) {
+      int height = Math.max(homeNav.getHeight(), dp(86) + systemBarBottomPx);
+      return (int) Math.ceil(height / getResources().getDisplayMetrics().density) + 6;
+    }
+    return 44 + extra;
+  }
+
+  private void applyPlayBottomInsets() {
+    int bottom = Math.max(0, systemBarBottomPx);
+    if (editorScreen != null && editorScreen.getPaddingBottom() != bottom) {
+      editorScreen.setPadding(0, 0, 0, bottom);
+    }
+    if (cropPage != null && cropPage.getPaddingBottom() != bottom) {
+      cropPage.setPadding(0, 0, 0, bottom);
+    }
+    if (aboutPage != null && aboutPage.getPaddingBottom() != bottom) {
+      aboutPage.setPadding(0, 0, 0, bottom);
+    }
+    if (sponsorPage != null && sponsorPage.getPaddingBottom() != bottom) {
+      sponsorPage.setPadding(0, 0, 0, bottom);
+    }
+    if (lightTablePage != null && lightTablePage.getPaddingBottom() != bottom) {
+      lightTablePage.setPadding(0, 0, 0, bottom);
+    }
+    if (settingsPage != null) {
+      settingsPage.setBottomInset(bottom);
+    }
+    if (homeNav != null) {
+      int targetH = dp(86) + bottom;
+      if (homeNav.getPaddingBottom() != bottom) {
+        homeNav.setPadding(0, 0, 0, bottom);
+      }
+      ViewGroup.LayoutParams lp = homeNav.getLayoutParams();
+      if (lp != null && lp.height != targetH) {
+        lp.height = targetH;
+        homeNav.setLayoutParams(lp);
+      }
+    }
+    if (batchPasteShell != null && batchPasteShell.getPaddingBottom() != bottom) {
+      batchPasteShell.setPadding(0, 0, 0, bottom);
+    }
+    updateBatchPasteInsets();
   }
 
   private void updateBatchPasteInsets() {
     if (homeContent != null) {
-      int bottom = selectionActive() ? batchPasteHeight() + dp(18) : dp(96);
+      int idleBottom = dp(112) + Math.max(0, systemBarBottomPx);
+      int bottom = selectionActive() ? batchPasteHeight() + dp(18) : idleBottom;
       if (homeContent.getPaddingBottom() != bottom)
-        homeContent.setPadding(homeContent.getPaddingLeft(), homeContent.getPaddingTop(),
-            homeContent.getPaddingRight(), bottom);
+        homeContent.setPadding(
+            homeContent.getPaddingLeft(),
+            homeContent.getPaddingTop(),
+            homeContent.getPaddingRight(),
+            bottom);
     }
     AppNotice.setBottomMargin(getWindow(), noticeBottomDp());
   }
@@ -9855,7 +11234,10 @@ public final class MainActivity extends Activity {
           ArrayList<GalleryPhotos.Photo> photos = new ArrayList<>();
           for (Uri uri : uris) {
             GalleryPhotos.Photo photo = filePhoto(uri);
-            if (photo != null) photos.add(photo);
+            if (photo != null) {
+              photos.add(photo);
+              if (settings != null || photos.size() > MAX_BATCH_IMPORT) break;
+            }
           }
           ui(
               () -> {
@@ -9910,7 +11292,7 @@ public final class MainActivity extends Activity {
     if (pending != null) main.removeCallbacks(pending);
     showEditor(true);
     for (View v : controls) v.setEnabled(false);
-    exportButton.setText("取消导入");
+    setEditorExportLabel("取消导入");
     exportButton.setEnabled(true);
     exportButton.setOnClickListener(v -> cancelImport("已取消导入"));
     setStatus("正在读取照片信息…", true);
@@ -10081,7 +11463,7 @@ public final class MainActivity extends Activity {
                   engineBootPending ? "照片已读取 · 正在准备显影引擎…" : "照片已读取 · 可重启兼容显影",
                   engineBootPending,
                   !engineBootPending);
-              exportButton.setText(engineBootPending ? "查看显影诊断" : "重启兼容显影");
+              setEditorExportLabel(engineBootPending ? "查看显影诊断" : "重启兼容显影");
               exportButton.setEnabled(true);
               exportButton.setOnClickListener(
                   v -> {
@@ -10129,7 +11511,7 @@ public final class MainActivity extends Activity {
     for (View v : controls) v.setEnabled(true);
     setStatus(message, false, true);
     updateHistoryButtons();
-    exportButton.setText(developed != null ? "导出照片" : "重新导入照片");
+    setEditorExportLabel(developed != null ? "导出照片" : "重新导入照片");
     exportButton.setEnabled(true);
     exportButton.setOnClickListener(
         v -> {
@@ -10151,13 +11533,16 @@ public final class MainActivity extends Activity {
           cancelImport("照片导入失败 · 可重新选择");
           // Keep the failed stage in the diagnostic, rather than overwriting it as cancellation.
           writeImportDiagnostic(job, "failed", ex.toString());
-          new Haptics.DialogBuilder(this)
-              .setTitle("照片导入失败")
-              .setMessage(
-                  job.phase + "\n" + (ex.getMessage() == null ? ex.toString() : ex.getMessage()))
-              .setPositiveButton("知道了", null)
-              .setNeutralButton("查看诊断", (d, n) -> showDiagnostics())
-              .show();
+          PlayAlerts.noticeReport(
+              this,
+              true,
+              "照片导入失败",
+              null,
+              "未能读取所选照片，请检查文件是否完整或重试。",
+              job.phase + "\n" + (ex.getMessage() == null ? ex.toString() : ex.getMessage()),
+              "查看诊断",
+              this::showDiagnostics,
+              "知道了");
         });
   }
 
@@ -10262,20 +11647,14 @@ public final class MainActivity extends Activity {
     }
     diagnostic += "\n启动错误：" + prefs.getString("last_engine_error", "无");
     final String message = diagnostic;
-    new Haptics.DialogBuilder(this)
-        .setTitle("照片处理诊断")
-        .setMessage(message)
-        .setPositiveButton("关闭", null)
-        .setNegativeButton("切换显影模式", (d, n) -> chooseRendererMode())
-        .setNeutralButton(
-            "复制诊断",
-            (d, n) -> {
-              ((android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE))
-                  .setPrimaryClip(
-                      ClipData.newPlainText(getString(R.string.app_name) + " 诊断", message));
-              showNotice("诊断已复制");
-            })
-        .show();
+    Runnable copyDiag =
+        () -> {
+          ((android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE))
+              .setPrimaryClip(
+                  ClipData.newPlainText(getString(R.string.app_name) + " 诊断", message));
+          showNotice("诊断已复制");
+        };
+    PlayAlerts.diagnostics(this, "照片处理诊断", message, copyDiag, this::chooseRendererMode);
   }
 
   private void loadDemoAction() {
@@ -10644,213 +12023,316 @@ public final class MainActivity extends Activity {
     manageSelection.removeIf(id -> findFrame(id) == null);
     updateHistoryHeader();
     updateBatchControls(clipboard);
-    // Rebuilding every card also rebuilds every ImageView, so returning from the editor used to
-    // re-decode the whole strip and visibly reshuffle it. Only rebuild when something changed.
-    StringBuilder signature = new StringBuilder();
-    for (Frame frame : library)
-      signature.append(frame.id).append(':').append(frame.path).append(':')
-          .append(frame.params).append(':').append(frame.favorite).append(':')
-          .append(frame.edited).append(';');
     int homeCols = FoldableLayout.homeColumns(FoldableUi.windowWidthDp(this));
-    signature
-        .append("clip=")
-        .append(clipboard == null ? "" : clipboard.sourceId)
-        .append(";batch=")
-        .append(batchPasteMode)
-        .append(";manage=")
-        .append(manageMode)
-        .append(";cols=")
-        .append(homeCols)
-        .append('|')
-        .append(homeFavoritesOnly);
-    String current = signature.toString();
+    ArrayList<Frame> visibleFrames = new ArrayList<>(library.size());
+    for (Frame frame : library) {
+      if (!homeFavoritesOnly || selectionActive() || frame.favorite) visibleFrames.add(frame);
+    }
     syncHomeModeChrome();
-    if (current.equals(historySignature) && historyList.getChildCount() > 0) return;
-    historySignature = current;
+    if (historyList instanceof PlayLibraryRows grid) {
+      if (!visibleFrames.isEmpty()) {
+        bindPlayHistory(grid, visibleFrames, homeCols, clipboard);
+        return;
+      }
+      grid.clearRows();
+    }
     controls.removeIf(v -> descendant(v, historyList));
     homeImages.clearCards();
     historyList.removeAllViews();
     batchCardViews.clear();
-    if (library.isEmpty()) {
-      return;
-    }
-    ArrayList<Frame> visibleFrames = new ArrayList<>();
-    for (Frame frame : library) {
-      if (!homeFavoritesOnly || selectionActive() || frame.favorite) visibleFrames.add(frame);
-    }
+    if (library.isEmpty()) return;
+
     if (visibleFrames.isEmpty()) {
       LinearLayout favEmpty = vertical();
       favEmpty.setGravity(Gravity.CENTER_HORIZONTAL);
-      favEmpty.setPadding(dp(18), dp(28), dp(18), dp(28));
-      GradientDrawable favEmptyBg = AppStyle.shape(this, AppStyle.SURFACE, AppStyle.R_MEDIUM, false);
-      favEmptyBg.setStroke(Math.max(1, dp(.9f)), AppStyle.OUTLINE);
-      favEmpty.setBackground(favEmptyBg);
-      TextView t = text("还没有收藏的照片", AppStyle.TYPE_BODY, INK);
-      AppStyle.setTypeface(t, AppStyle.FONT_SEMIBOLD);
+      favEmpty.setPadding(dp(22), dp(28), dp(22), dp(22));
+      favEmpty.setBackground(
+          AppStyle.playOpticalCardShell(this, UiPolishPolicy.PLAY_FAV_EMPTY_R_DP));
+      favEmpty.setClipToOutline(true);
+      AppStyle.applyPlayElevation(favEmpty, 1.5f, 4f);
+      FrameLayout medallion = new FrameLayout(this);
+      medallion.setBackground(AppStyle.playNavDockIndicator(this, 24f));
+      ImageView starIcon = new ImageView(this);
+      starIcon.setImageResource(R.drawable.ic_ui_film_favorite_add);
+      starIcon.setImageTintList(ColorStateList.valueOf(GOLD));
+      starIcon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+      medallion.addView(starIcon, new FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER));
+      LinearLayout.LayoutParams medLp = new LinearLayout.LayoutParams(dp(48), dp(48));
+      medLp.bottomMargin = dp(12);
+      favEmpty.addView(medallion, medLp);
+      TextView t = text("还没有收藏的照片", 14, INK);
+      t.setTextSize(14.5f);
+      AppStyle.setTypeface(t, AppStyle.FONT_BOLD);
       t.setGravity(Gravity.CENTER);
       add(favEmpty, t, -1, -2);
       TextView d = text("长按任意照片可加入收藏", AppStyle.TYPE_MICRO, MUTED);
+      d.setTextSize(11.5f);
       d.setGravity(Gravity.CENTER);
       LinearLayout.LayoutParams dLp = new LinearLayout.LayoutParams(-1, -2);
-      dLp.topMargin = dp(6);
+      dLp.topMargin = dp(5);
       favEmpty.addView(d, dLp);
+      TextView browseAll = text("查看全部", 12, INK);
+      AppStyle.setTypeface(browseAll, AppStyle.FONT_SEMIBOLD);
+      browseAll.setSingleLine(true);
+      browseAll.setIncludeFontPadding(false);
+      browseAll.setGravity(Gravity.CENTER);
+      browseAll.setMinHeight(dp(UiPolishPolicy.PLAY_TOP_TOUCH_DP));
+      android.graphics.drawable.Drawable browseBase = AppStyle.playNavDockIndicator(this, 18f);
+      android.graphics.drawable.Drawable browseMask =
+          AppStyle.shape(this, Color.WHITE, 18f, false);
+      android.graphics.drawable.RippleDrawable browseRipple =
+          new android.graphics.drawable.RippleDrawable(
+              ColorStateList.valueOf(AppStyle.RIPPLE), browseBase, browseMask);
+      browseAll.setBackground(new InsetDrawable(browseRipple, 0, dp(4), 0, dp(4)));
+      browseAll.setPadding(dp(18), dp(4), dp(18), dp(4));
+      browseAll.setClickable(true);
+      browseAll.setFocusable(true);
+      browseAll.setTag(R.id.haptic_on_click, Boolean.TRUE);
+      browseAll.setOnClickListener(
+          v -> {
+            Haptics.click(v);
+            homeFavoritesOnly = false;
+            historySignature = null;
+            refreshHistory();
+          });
+      LinearLayout.LayoutParams browseLp =
+          new LinearLayout.LayoutParams(-2, dp(UiPolishPolicy.PLAY_TOP_TOUCH_DP));
+      browseLp.topMargin = dp(10);
+      favEmpty.addView(browseAll, browseLp);
       add(historyList, favEmpty, -1, -2);
       return;
     }
-    boolean metadataBackfilled = false;
     for (int i = 0; i < visibleFrames.size(); i += homeCols) {
-      LinearLayout row = horizontal();
-      row.setGravity(Gravity.TOP);
-      int rowEnd = Math.min(i + homeCols, visibleFrames.size());
-      for (int k = i; k < rowEnd; k++) {
-        Frame frame = visibleFrames.get(k);
-        boolean selectedForBatch = selectionContains(frame);
-        LinearLayout card = vertical();
-        card.setBackground(AppStyle.shape(this, AppStyle.SURFACE, AppStyle.R_MEDIUM, false));
-        GradientDrawable cardBg = new GradientDrawable();
-        cardBg.setShape(GradientDrawable.RECTANGLE);
-        cardBg.setColor(Color.TRANSPARENT);
-        cardBg.setCornerRadius(dp(AppStyle.R_MEDIUM));
-        cardBg.setStroke(
-            selectedForBatch ? Math.max(1, dp(2f)) : 0,
-            selectedForBatch ? GOLD : Color.TRANSPARENT);
-        card.setForeground(cardBg);
-        card.setClipToOutline(true);
-        card.setElevation(0);
-        // Lock home card thumbnails to 1:1 by resolved column width so narrow phones / high
-        // display scaling and wide tablets never stretch cards into tall or flat rectangles.
-        FrameLayout photoBox = new SquareFrameLayout(this);
-        ImageView image = new ImageView(this);
-        image.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        photoBox.addView(image, new FrameLayout.LayoutParams(-1, -1));
-        homeImages.bind(
-            image,
-            new File(frame.path),
-            developedLook(frame),
-            new File(new File(getFilesDir(), "thumbnails"), frame.id + ".jpg"),
-            false);
-        View scrim = new View(this);
-        scrim.setBackgroundColor(Color.TRANSPARENT);
-        scrim.setVisibility(View.GONE);
-        photoBox.addView(scrim, new FrameLayout.LayoutParams(-1, -1));
-        ImageView favorite = null;
-        FrameLayout.LayoutParams favoriteParams = null;
-        if (frame.favorite) {
-          favorite = new ImageView(this);
-          favorite.setImageResource(R.drawable.ic_ui_favorite_remove);
-          favorite.setImageTintList(ColorStateList.valueOf(GOLD));
-          favorite.setPadding(0, 0, 0, 0);
-          favorite.setBackground(null);
-          favorite.setContentDescription("已收藏");
-          favorite.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-          favoriteParams =
-              new FrameLayout.LayoutParams(dp(22), dp(22), Gravity.TOP | Gravity.END);
-          favoriteParams.topMargin = dp(8);
-          favoriteParams.rightMargin = dp(selectionActive() ? 16 + AppStyle.SELECTION_BADGE : 8);
-          photoBox.addView(favorite, favoriteParams);
-        }
-        if (clipboard != null
-            && clipboard.valid()
-            && clipboard.sourceId.equals(frame.id)) {
-          TextView copied = text("已复制", AppStyle.TYPE_MICRO, GOLD);
-          copied.setGravity(Gravity.CENTER);
-          AppStyle.setTypeface(copied, AppStyle.FONT_BOLD);
-          copied.setPadding(dp(10), 0, dp(10), 0);
-          copied.setBackground(AppStyle.shape(this, AppStyle.NOTICE_BG, 6f, false));
-          FrameLayout.LayoutParams copiedParams =
-              new FrameLayout.LayoutParams(-2, dp(28), Gravity.TOP | Gravity.START);
-          copiedParams.topMargin = dp(8);
-          copiedParams.leftMargin = dp(8);
-          photoBox.addView(copied, copiedParams);
-        }
-        ImageView checked = new ImageView(this);
-        checked.setImageResource(R.drawable.ic_material_check);
-        checked.setContentDescription("已选择");
-        checked.setVisibility(selectionActive() ? View.VISIBLE : View.GONE);
-        FrameLayout.LayoutParams checkedParams =
-            new FrameLayout.LayoutParams(
-                dp(AppStyle.SELECTION_BADGE), dp(AppStyle.SELECTION_BADGE), Gravity.TOP | Gravity.END);
-        checkedParams.topMargin = dp(8);
-        checkedParams.rightMargin = dp(8);
-        photoBox.addView(checked, checkedParams);
-        styleBatchCheck(checked, selectedForBatch);
-        batchCardViews.put(
-            frame.id, new BatchCardViews(photoBox, scrim, cardBg, favoriteParams, checked));
-        add(card, photoBox, -1, -2);
-        LinearLayout names = vertical();
-        names.setPadding(dp(10), dp(8), dp(10), dp(9));
-        String stock = frame.edited ? "已保存调整" : "暂未编辑";
-        if (frame.edited) {
-          String display = filmDisplayName(frame.filmStockId());
-          if (!display.isEmpty()) stock = display;
-        }
-        TextView look = text(stock, AppStyle.TYPE_LABEL, frame.edited ? GOLD : MUTED);
-        AppStyle.setTypeface(look, frame.edited ? AppStyle.FONT_SEMIBOLD : AppStyle.FONT_MEDIUM);
-        look.setSingleLine(true);
-        look.setMaxLines(1);
-        look.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        add(names, look, -1, -2);
-        TextView name = fadingNameText(PhotoLabels.title(frame.name), AppStyle.withAlpha(INK, .86f));
-        LinearLayout.LayoutParams nameLp = new LinearLayout.LayoutParams(-1, -2);
-        nameLp.topMargin = dp(3);
-        names.addView(name, nameLp);
-        if (!frame.hasCachedMetadata()) metadataBackfilled = true;
-        TextView details =
-            text(
-                frame.formatLabel()
-                    + " · "
-                    + formatCompactFileSize(frame.fileSizeBytes()),
-                AppStyle.TYPE_MICRO,
-                MUTED);
-        AppStyle.setNumericTypeface(details);
-        details.setSingleLine(true);
-        details.setMaxLines(1);
-        details.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        LinearLayout.LayoutParams detailsLp = new LinearLayout.LayoutParams(-1, -2);
-        detailsLp.topMargin = dp(2);
-        names.addView(details, detailsLp);
-        add(card, names, -1, -2);
-        photoBox.setClickable(true);
-        photoBox.setFocusable(true);
-        photoBox.setContentDescription(
-            selectionActive()
-                ? (selectedForBatch ? "取消选择 " : "选择 ") + PhotoLabels.title(frame.name)
-                : "编辑 " + PhotoLabels.title(frame.name));
-        photoBox.setOnClickListener(
-            v -> {
-              if (manageMode) toggleManageSelection(frame);
-              else if (batchPasteMode) toggleBatchSelection(frame);
-              else editFrameFromHome(frame);
-            });
-        AppMotion.attachCardPress(photoBox, card, 0.975f);
-        photoBox.setOnLongClickListener(
-            v -> {
-              if (selectionActive()) return true;
-              Haptics.longPress(v);
-              showFrameActions(frame);
-              return true;
-            });
-        card.setOnLongClickListener(
-            v -> {
-              if (selectionActive()) return true;
-              Haptics.longPress(v);
-              showFrameActions(frame);
-              return true;
-            });
-        controls.add(card);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -2, 1);
-        if (k < i + homeCols - 1) lp.rightMargin = dp(10);
-        row.addView(card, lp);
-      }
-      for (int padIdx = rowEnd; padIdx < i + homeCols; padIdx++) {
-        LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(0, 1, 1);
-        if (padIdx < i + homeCols - 1) sp.rightMargin = dp(10);
-        row.addView(new View(this), sp);
-      }
-      add(historyList, row, -1, -2);
+      add(historyList, buildHistoryRow(visibleFrames, i, homeCols, clipboard), -1, -2);
       gap(historyList, 10);
     }
+  }
+
+  private void bindPlayHistory(
+      PlayLibraryRows grid, ArrayList<Frame> frames, int cols, EditClipboard clipboard) {
+    grid.bind(
+        (frames.size() + cols - 1) / cols,
+        new PlayLibraryRows.Adapter() {
+          @Override
+          public Object key(int row) {
+            ArrayList<Object> values = new ArrayList<>();
+            values.add(cols);
+            values.add(manageMode);
+            values.add(batchPasteMode);
+            for (int i = row * cols; i < Math.min(frames.size(), (row + 1) * cols); i++) {
+              Frame f = frames.get(i);
+              values.add(f);
+              values.add(f.params);
+              values.add(f.favorite);
+              values.add(f.edited);
+              values.add(
+                  clipboard != null && clipboard.valid() && f.id.equals(clipboard.sourceId));
+            }
+            return values;
+          }
+
+          @Override
+          public LinearLayout create(int row) {
+            return buildHistoryRow(frames, row * cols, cols, clipboard);
+          }
+
+          @Override
+          public void release(LinearLayout row) {
+            for (int i = 0; i < row.getChildCount(); i++) {
+              if (!(row.getChildAt(i) instanceof LinearLayout card)) continue;
+              controls.remove(card);
+              batchCardViews.remove(card.getTag());
+              FrameLayout box = (FrameLayout) card.getChildAt(0);
+              homeImages.unbindCard((ImageView) box.getChildAt(0));
+            }
+          }
+        },
+        homeScroll.getScrollY() == 0);
+  }
+
+  private LinearLayout buildHistoryRow(
+      ArrayList<Frame> visibleFrames, int i, int homeCols, EditClipboard clipboard) {
+    boolean metadataBackfilled = false;
+    LinearLayout row = horizontal();
+    row.setGravity(Gravity.TOP);
+    row.setClipChildren(false);
+    row.setClipToPadding(false);
+    PlayPhotoCardInfo.RowWidths captionWidths = new PlayPhotoCardInfo.RowWidths();
+    int rowEnd = Math.min(i + homeCols, visibleFrames.size());
+    for (int k = i; k < rowEnd; k++) {
+      Frame frame = visibleFrames.get(k);
+      boolean selectedForBatch = selectionContains(frame);
+      boolean copiedSource =
+          clipboard != null && clipboard.valid() && clipboard.sourceId.equals(frame.id);
+      boolean blockedSource = batchPasteMode && copiedSource;
+      float cardRadius = UiPolishPolicy.PLAY_HOME_CARD_R_DP;
+      LinearLayout card = vertical();
+      card.setBackground(AppStyle.playOpticalCardShell(this, cardRadius));
+      GradientDrawable cardBg = new GradientDrawable();
+      cardBg.setShape(GradientDrawable.RECTANGLE);
+      cardBg.setColor(Color.TRANSPARENT);
+      cardBg.setCornerRadius(dp(cardRadius));
+      cardBg.setStroke(
+          selectedForBatch ? Math.max(1, dp(1.5f)) : 0,
+          selectedForBatch ? GOLD : Color.TRANSPARENT);
+      card.setForeground(cardBg);
+      card.setClipToOutline(true);
+      AppStyle.applyPlayElevation(card, 1.5f, 4f);
+
+      FrameLayout photoBox = new SquareFrameLayout(this);
+      photoBox.setTag("home.card.photo." + frame.id);
+      photoBox.setBackground(
+          AppStyle.shape(this, AppStyle.CONTROL, UiPolishPolicy.PLAY_HOME_CARD_INNER_R_DP, false));
+      photoBox.setClipToOutline(true);
+      GradientDrawable innerRim =
+          AppStyle.shape(
+              this, Color.TRANSPARENT, UiPolishPolicy.PLAY_HOME_CARD_INNER_R_DP, false);
+      innerRim.setStroke(Math.max(1, dp(.75f)), AppStyle.isLight() ? 0x16000000 : 0x1effffff);
+      photoBox.setForeground(innerRim);
+      ImageView image = new ImageView(this);
+      image.setScaleType(ImageView.ScaleType.CENTER_CROP);
+      photoBox.addView(image, new FrameLayout.LayoutParams(-1, -1));
+      homeImages.bind(
+          image,
+          new File(frame.path),
+          developedLook(frame),
+          new File(new File(getFilesDir(), "thumbnails"), frame.id + ".jpg"),
+          false);
+      View scrim = new View(this);
+      scrim.setBackgroundColor(Color.TRANSPARENT);
+      scrim.setVisibility(View.GONE);
+      photoBox.addView(scrim, new FrameLayout.LayoutParams(-1, -1));
+      FrameLayout.LayoutParams favoriteParams = null;
+      if (frame.favorite) {
+        ImageView favorite = new ImageView(this);
+        favorite.setImageResource(R.drawable.ic_ui_favorite_remove);
+        boolean light = AppStyle.isLight();
+        favorite.setImageTintList(
+            ColorStateList.valueOf(light ? 0xffc83422 : 0xffff634d));
+        favorite.setPadding(dp(4.5f), dp(4.5f), dp(4.5f), dp(4.5f));
+        GradientDrawable favBg =
+            AppStyle.shape(this, light ? 0xebffffff : 0xd114141a, 11f, false);
+        favBg.setStroke(Math.max(1, dp(.75f)), light ? 0x1c000000 : 0x47ffffff);
+        favorite.setBackground(favBg);
+        AppStyle.applyPlayElevation(favorite, 1f, 2f);
+        favorite.setContentDescription("已收藏");
+        favorite.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        favoriteParams =
+            new FrameLayout.LayoutParams(dp(22), dp(22), Gravity.TOP | Gravity.END);
+        favoriteParams.topMargin = dp(7);
+        favoriteParams.rightMargin =
+            dp(selectionActive() ? 7 + AppStyle.SELECTION_BADGE + 6 : 7);
+        photoBox.addView(favorite, favoriteParams);
+      }
+      if (copiedSource) {
+        TextView copied = text("已复制", 10, 0xfff6f6fa);
+        copied.setGravity(Gravity.CENTER_VERTICAL);
+        AppStyle.setTypeface(copied, AppStyle.FONT_SEMIBOLD);
+        copied.setSingleLine(true);
+        copied.setIncludeFontPadding(false);
+        GradientDrawable copiedDot = new GradientDrawable();
+        copiedDot.setShape(GradientDrawable.OVAL);
+        copiedDot.setColor(0xfff0523d);
+        int copiedDotPx = dp(4.5f);
+        copiedDot.setBounds(0, 0, copiedDotPx, copiedDotPx);
+        copied.setCompoundDrawablesRelative(copiedDot, null, null, null);
+        copied.setCompoundDrawablePadding(dp(4.5f));
+        copied.setPadding(dp(8), 0, dp(8), 0);
+        GradientDrawable copiedBg = AppStyle.shape(this, 0xbd0e0e12, 11f, false);
+        copiedBg.setStroke(Math.max(1, dp(.75f)), 0x3dffffff);
+        copied.setBackground(copiedBg);
+        FrameLayout.LayoutParams copiedParams =
+            new FrameLayout.LayoutParams(-2, dp(22), Gravity.BOTTOM | Gravity.START);
+        copiedParams.bottomMargin = dp(7);
+        copiedParams.leftMargin = dp(7);
+        photoBox.addView(copied, copiedParams);
+      }
+      ImageView checked = new ImageView(this);
+      checked.setImageResource(R.drawable.ic_material_check);
+      checked.setContentDescription("已选择");
+      checked.setVisibility(selectionActive() && !blockedSource ? View.VISIBLE : View.GONE);
+      FrameLayout.LayoutParams checkedParams =
+          new FrameLayout.LayoutParams(
+              dp(AppStyle.SELECTION_BADGE),
+              dp(AppStyle.SELECTION_BADGE),
+              Gravity.TOP | Gravity.END);
+      checkedParams.topMargin = dp(7);
+      checkedParams.rightMargin = dp(7);
+      photoBox.addView(checked, checkedParams);
+      styleBatchCheck(checked, selectedForBatch);
+      batchCardViews.put(
+          frame.id, new BatchCardViews(photoBox, scrim, cardBg, favoriteParams, checked));
+      LinearLayout.LayoutParams photoBoxLp = new LinearLayout.LayoutParams(-1, -2);
+      int cardInsetPx = dp(UiPolishPolicy.PLAY_HOME_CARD_INSET_DP);
+      photoBoxLp.setMargins(cardInsetPx, cardInsetPx, cardInsetPx, 0);
+      card.addView(photoBox, photoBoxLp);
+
+      String stock = frame.edited ? "已保存调整" : "暂未编辑";
+      if (frame.edited) {
+        String display = filmDisplayName(frame.filmStockId());
+        if (!display.isEmpty()) stock = display;
+      }
+      if (!frame.hasCachedMetadata()) metadataBackfilled = true;
+      add(
+          card,
+          new PlayPhotoCardInfo(
+              this,
+              captionWidths,
+              stock,
+              frame.edited,
+              PhotoLabels.title(frame.name),
+              frame.formatLabel(),
+              formatCompactFileSize(frame.fileSizeBytes())),
+          -1,
+          -2);
+      photoBox.setClickable(true);
+      photoBox.setFocusable(true);
+      photoBox.setContentDescription(
+          selectionActive()
+              ? (selectedForBatch ? "取消选择 " : "选择 ") + PhotoLabels.title(frame.name)
+              : "编辑 " + PhotoLabels.title(frame.name));
+      photoBox.setOnClickListener(
+          v -> {
+            if (manageMode) toggleManageSelection(frame);
+            else if (batchPasteMode) toggleBatchSelection(frame);
+            else editFrameFromHome(frame);
+          });
+      AppMotion.attachCardPress(photoBox, card, 0.975f);
+      photoBox.setOnLongClickListener(
+          v -> {
+            if (selectionActive()) return true;
+            Haptics.longPress(v);
+            showFrameActions(frame);
+            return true;
+          });
+      card.setOnLongClickListener(
+          v -> {
+            if (selectionActive()) return true;
+            Haptics.longPress(v);
+            showFrameActions(frame);
+            return true;
+          });
+      if (blockedSource) {
+        photoBox.setClickable(false);
+        photoBox.setLongClickable(false);
+        photoBox.setFocusable(false);
+        photoBox.setContentDescription("已复制 " + PhotoLabels.title(frame.name));
+        card.setLongClickable(false);
+      }
+      card.setTag(frame.id);
+      controls.add(card);
+      LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -1, 1);
+      if (k < i + homeCols - 1) lp.rightMargin = dp(10);
+      row.addView(card, lp);
+    }
+    for (int padIdx = rowEnd; padIdx < i + homeCols; padIdx++) {
+      LinearLayout.LayoutParams sp =
+          new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1);
+      if (padIdx < i + homeCols - 1) sp.rightMargin = dp(10);
+      row.addView(new View(this), sp);
+    }
     if (metadataBackfilled) scheduleLibraryWrite();
+    return row;
   }
 
   private boolean selectionActive() {
@@ -10874,8 +12356,7 @@ public final class MainActivity extends Activity {
         new android.text.SpannableStringBuilder(prefix).append(suffix);
     int start = label.length() - suffix.length();
     label.setSpan(
-        new android.text.style.RelativeSizeSpan(
-            AppStyle.TYPE_MICRO / (float) AppStyle.TYPE_HEADING),
+        new android.text.style.RelativeSizeSpan(AppStyle.TYPE_MICRO / 16f),
         start,
         label.length(),
         android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
@@ -10899,10 +12380,17 @@ public final class MainActivity extends Activity {
           library.isEmpty() || selectionActive() ? View.GONE : View.VISIBLE);
     if (manageHeaderActions != null)
       manageHeaderActions.setVisibility(manageMode ? View.VISIBLE : View.GONE);
+    boolean canClear = manageMode && !manageSelection.isEmpty();
+    boolean allSelected =
+        manageMode && !library.isEmpty() && manageSelection.size() >= library.size();
+    if (homeSelectAll != null) {
+      homeSelectAll.setEnabled(manageMode && !library.isEmpty());
+      homeSelectAll.setVisibility(manageMode && !allSelected ? View.VISIBLE : View.GONE);
+    }
     if (homeClearSelection != null) {
-      boolean canClear = manageMode && !manageSelection.isEmpty();
       homeClearSelection.setEnabled(canClear);
-      homeClearSelection.setTextColor(canClear ? MUTED : AppStyle.DISABLED);
+      homeClearSelection.setVisibility(canClear ? View.VISIBLE : View.GONE);
+      homeClearSelection.setTextColor(canClear ? AppStyle.INK : AppStyle.DISABLED);
     }
     syncHomeModeChrome();
   }
@@ -10927,14 +12415,38 @@ public final class MainActivity extends Activity {
   }
 
   private void toggleManageSelection(Frame frame) {
-    if (!manageSelection.remove(frame.id)) manageSelection.add(frame.id);
+    if (!manageSelection.remove(frame.id)) {
+      manageSelection.add(frame.id);
+      if (manageSelection.size() == BatchExportPolicy.MAX_BATCH_COUNT + 1) {
+        showNotice("每次最多导出 " + BatchExportPolicy.MAX_BATCH_COUNT + " 张");
+      }
+    }
     updateBatchSelectionVisual(frame, true);
     updateBatchControls(loadEditClipboard());
     updateHistoryHeader();
   }
 
   private void selectAllPhotos() {
-    if (!manageMode || library.isEmpty()) return;
+    if (!manageMode || library.isEmpty() || exporting) return;
+    if (BatchExportPolicy.requiresSelectAllWarning(library.size())) {
+      PlayAlerts.confirm(
+          this,
+          R.drawable.ic_ui_info,
+          false,
+          "全选 " + library.size() + " 张照片？",
+          null,
+          "每次最多导出 " + BatchExportPolicy.MAX_BATCH_COUNT + " 张。全选后仍可删除照片。",
+          null,
+          "取消",
+          "全选",
+          this::performSelectAllPhotos);
+      return;
+    }
+    performSelectAllPhotos();
+  }
+
+  private void performSelectAllPhotos() {
+    if (!manageMode || exporting) return;
     boolean changed = false;
     for (Frame frame : library) changed |= manageSelection.add(frame.id);
     if (changed) refreshManageSelectionVisuals(false);
@@ -10956,12 +12468,18 @@ public final class MainActivity extends Activity {
 
   private void confirmManageDelete() {
     if (exporting || !manageMode || manageSelection.isEmpty()) return;
-    new Haptics.DialogBuilder(this)
-        .setTitle("删除所选照片？")
-        .setMessage("删除应用内的照片副本与编辑记录。手机相册中的原照片不受影响。")
-        .setPositiveButton("删除", (d, n) -> removeSelectedPhotos())
-        .setNegativeButton("取消", null)
-        .show();
+    int count = manageSelection.size();
+    PlayAlerts.confirm(
+        this,
+        R.drawable.ic_ui_delete_photo,
+        true,
+        "删除所选照片？",
+        "已选 " + count + " 张照片",
+        "仅移除应用内副本与调色，系统相册原片保持完整",
+        null,
+        "取消",
+        "删除 · " + count + " 张",
+        this::removeSelectedPhotos);
   }
 
   private void removeSelectedPhotos() {
@@ -11054,14 +12572,37 @@ public final class MainActivity extends Activity {
       if (manageMode) manageActionRow.setVisibility(View.VISIBLE);
       else if (batchPasteMode) manageActionRow.setVisibility(View.GONE);
     }
-    if (manageDeleteBar != null) {
-      manageDeleteBar.setText(
-          String.format(Locale.CHINA, "删除 · %d 张", manageSelection.size()));
-      manageDeleteBar.setEnabled(manageMode && !manageSelection.isEmpty() && !exporting);
-    }
+    int count = manageSelection.size();
+    boolean enabled = manageMode && !exporting;
+    updateManageAction(manageDeleteBar, "删除", R.drawable.ic_ui_delete_photo, AppStyle.DANGER,
+        count, enabled && count > 0);
+    updateManageAction(manageExportBar, "导出", R.drawable.ic_ui_export_photo, AppStyle.ON_PRIMARY,
+        count, enabled && BatchExportPolicy.canBatchExport(count));
     updateBatchPasteBar(true);
     if (selectionActive()) setHomeImportHint("");
     else if (!batchImportRunning) setHomeImportHint(idleHomeHint());
+  }
+
+  private void updateManageAction(
+      TextView button, String action, int iconId, int ink, int count, boolean enabled) {
+    if (button == null) return;
+    android.text.SpannableStringBuilder label = new android.text.SpannableStringBuilder();
+    android.graphics.drawable.Drawable icon =
+        tintedButtonIcon(iconId, 15, enabled ? ink : AppStyle.DISABLED);
+    if (icon != null) {
+      label.append("  ");
+      label.setSpan(
+          new android.text.style.ImageSpan(icon, android.text.style.DynamicDrawableSpan.ALIGN_CENTER),
+          0, 1, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+    }
+    label.append(action);
+    // The header already shows the full selection. Keep the verbs legible in the fixed dock.
+    if (count > 0 && count < 100 && getResources().getConfiguration().fontScale <= 1.3f) {
+      label.append(" (").append(String.valueOf(count)).append(")");
+    }
+    button.setText(label);
+    button.setContentDescription(count > 0 ? action + " " + count + " 张照片" : action);
+    button.setEnabled(enabled);
   }
 
   private EditClipboard loadEditClipboard() {
@@ -11403,14 +12944,23 @@ public final class MainActivity extends Activity {
     updateBatchControls(loadEditClipboard());
   }
 
+  private boolean isBatchPasteClipboardSource(Frame frame) {
+    if (!batchPasteMode || frame == null) return false;
+    EditClipboard clipboard = loadEditClipboard();
+    return clipboard != null && clipboard.valid() && frame.id.equals(clipboard.sourceId);
+  }
+
   private void updateBatchSelectionVisual(Frame frame, boolean animate) {
     BatchCardViews views = batchCardViews.get(frame.id);
     if (views == null) return;
-    boolean selected = selectionContains(frame);
-    views.photoBox.setContentDescription(
-        (selected ? "取消选择 " : "选择 ") + PhotoLabels.title(frame.name));
+    boolean blockedSelf = isBatchPasteClipboardSource(frame);
+    boolean selected = !blockedSelf && selectionContains(frame);
+    if (!blockedSelf) {
+      views.photoBox.setContentDescription(
+          (selected ? "取消选择 " : "选择 ") + PhotoLabels.title(frame.name));
+    }
     if (views.favoriteParams != null) {
-      int margin = dp(selectionActive() ? 16 + AppStyle.SELECTION_BADGE : 8);
+      int margin = dp(selectionActive() ? 7 + AppStyle.SELECTION_BADGE + 6 : 7);
       if (views.favoriteParams.rightMargin != margin) {
         views.favoriteParams.rightMargin = margin;
         views.photoBox.requestLayout();
@@ -11420,11 +12970,11 @@ public final class MainActivity extends Activity {
     views.check.animate().cancel();
     if (views.cardBg != null) {
       views.cardBg.setStroke(
-          selected ? Math.max(1, dp(2f)) : 0,
+          selected ? Math.max(1, dp(1.5f)) : 0,
           selected ? GOLD : Color.TRANSPARENT);
     }
     styleBatchCheck(views.check, selected);
-    if (!selectionActive()) {
+    if (!selectionActive() || blockedSelf) {
       views.scrim.setVisibility(View.GONE);
       views.check.setVisibility(View.GONE);
       views.scrim.setAlpha(1f);
@@ -11433,20 +12983,17 @@ public final class MainActivity extends Activity {
       views.check.setScaleY(1f);
       return;
     }
+    views.scrim.setVisibility(View.GONE);
     views.check.setVisibility(View.VISIBLE);
     if (selected) {
-      views.scrim.setVisibility(View.VISIBLE);
       if (!animate) {
-        views.scrim.setAlpha(1f);
         views.check.setAlpha(1f);
         views.check.setScaleX(1f);
         views.check.setScaleY(1f);
       } else {
-        views.scrim.setAlpha(0f);
         views.check.setAlpha(0f);
         views.check.setScaleX(.82f);
         views.check.setScaleY(.82f);
-        views.scrim.animate().alpha(1f).setDuration(TOOL_MOTION_MS).start();
         views.check
             .animate()
             .alpha(1f)
@@ -11488,15 +13035,15 @@ public final class MainActivity extends Activity {
 
   private void styleBatchCheck(ImageView check, boolean selected) {
     GradientDrawable badge = new GradientDrawable();
-    badge.setShape(GradientDrawable.RECTANGLE);
-    badge.setCornerRadius(dp(7));
-    badge.setColor(selected ? AppStyle.GOLD : 0x6b0a0a0b);
-    badge.setStroke(Math.max(1, dp(1.5f)), selected ? AppStyle.GOLD : 0xd9ffffff);
+    badge.setShape(GradientDrawable.OVAL);
+    badge.setColor(selected ? AppStyle.GOLD : 0xc816181e);
+    badge.setStroke(Math.max(1, dp(1.5f)), selected ? AppStyle.GOLD : 0xf2ffffff);
     check.setBackground(badge);
+    check.setElevation(dp(2));
     check.setImageResource(R.drawable.ic_material_check);
     check.setImageTintList(ColorStateList.valueOf(AppStyle.ON_ACCENT));
     check.setImageAlpha(selected ? 255 : 0);
-    check.setPadding(dp(4), dp(4), dp(4), dp(4));
+    check.setPadding(dp(3.5f), dp(3.5f), dp(3.5f), dp(3.5f));
     check.setContentDescription(selected ? "已选择" : "未选择");
   }
 
@@ -11630,41 +13177,44 @@ public final class MainActivity extends Activity {
   }
 
   private void confirmRemove(Frame frame) {
-    new Haptics.DialogBuilder(this)
-        .setTitle("删除这张照片？")
-        .setMessage("删除应用内的照片副本与编辑记录。手机相册中的原照片不受影响。")
-        .setPositiveButton(
-            "删除",
-            (d, n) -> {
-              if (exporting) return;
-              ++homeExportGeneration;
-              int index = library.indexOf(frame);
-              if (index < 0) return;
-              library.remove(index);
-              if (!writeLibrary()) {
-                library.add(Math.min(index, library.size()), frame);
-                sortLibrary();
-                showNotice("删除失败，照片仍保留在应用中");
-                return;
-              }
-              EditClipboard clipboard = loadEditClipboard();
-              if (clipboard != null && frame.id.equals(clipboard.sourceId))
-                prefs.edit().remove("edit_clipboard").apply();
-              removeFrameArtifacts(frame);
-              if (batchPasteMode && batchSelection.isEmpty()) batchPasteMode = false;
-              historySignature = null;
-              if (library.isEmpty()) {
-                new File(getFilesDir(), "source.img").delete();
-                loadDemoAction();
-              } else if (activeId.equals(frame.id)) {
-                loadDemoAction();
-              }
-              refreshHistory();
-              syncHeroLook();
-              showHome();
-            })
-        .setNegativeButton("取消", null)
-        .show();
+    PlayAlerts.confirm(
+        this,
+        R.drawable.ic_ui_delete_photo,
+        true,
+        "删除这张照片？",
+        PhotoLabels.title(frame.name),
+        "仅移除应用内副本与调色，系统相册原片保持完整",
+        null,
+        "取消",
+        "删除",
+        () -> {
+          if (exporting) return;
+          ++homeExportGeneration;
+          int index = library.indexOf(frame);
+          if (index < 0) return;
+          library.remove(index);
+          if (!writeLibrary()) {
+            library.add(Math.min(index, library.size()), frame);
+            sortLibrary();
+            showNotice("删除失败，照片仍保留在应用中");
+            return;
+          }
+          EditClipboard clipboard = loadEditClipboard();
+          if (clipboard != null && frame.id.equals(clipboard.sourceId))
+            prefs.edit().remove("edit_clipboard").apply();
+          removeFrameArtifacts(frame);
+          if (batchPasteMode && batchSelection.isEmpty()) batchPasteMode = false;
+          historySignature = null;
+          if (library.isEmpty()) {
+            new File(getFilesDir(), "source.img").delete();
+            loadDemoAction();
+          } else if (activeId.equals(frame.id)) {
+            loadDemoAction();
+          }
+          refreshHistory();
+          syncHeroLook();
+          showHome();
+        });
   }
 
   /** Apply the unedited-photo entry state without recording it as a user adjustment. */
@@ -11960,6 +13510,7 @@ public final class MainActivity extends Activity {
             });
     cropPage = page;
     screens.addView(page, new FrameLayout.LayoutParams(-1, -1));
+    applyPlayBottomInsets();
     page.animateEnter();
   }
 
@@ -12008,7 +13559,6 @@ public final class MainActivity extends Activity {
       return;
     }
     defaults();
-    normalizePaper();
     committed = settings.toString();
     Frame active = findFrame(activeId);
     if (active != null
@@ -12079,12 +13629,183 @@ public final class MainActivity extends Activity {
 
   private void styleExportButtonForSheet(boolean sheetOpen) {
     if (exportButton == null) return;
+    editorExportSheetOpen = sheetOpen;
+    int ink = sheetOpen ? INK : AppStyle.ON_PRIMARY;
+    android.graphics.drawable.Drawable box;
     if (sheetOpen) {
-      AppStyle.pillAction(exportButton, INK, AppStyle.CONTROL);
-      AppStyle.setTypeface(exportButton, AppStyle.FONT_REGULAR);
+      box = AppStyle.playOpticalCardShell(this, UiPolishPolicy.PLAY_TOP_BTN_R_DP);
     } else {
-      AppStyle.pillAction(exportButton, AppStyle.ON_PRIMARY, AppStyle.PRIMARY);
-      AppStyle.setTypeface(exportButton, AppStyle.FONT_BOLD);
+      GradientDrawable solidBox =
+          AppStyle.shape(this, AppStyle.PRIMARY, UiPolishPolicy.PLAY_TOP_BTN_R_DP, false);
+      solidBox.setStroke(Math.max(1, dp(.65f)), AppStyle.isLight() ? 0x18ffffff : 0x26ffffff);
+      box = solidBox;
+    }
+    GradientDrawable mask =
+        AppStyle.shape(this, Color.WHITE, UiPolishPolicy.PLAY_TOP_BTN_R_DP, false);
+    android.graphics.drawable.RippleDrawable ripple =
+        new android.graphics.drawable.RippleDrawable(
+            ColorStateList.valueOf(AppStyle.RIPPLE), box, mask);
+    exportButton.setBackground(new InsetDrawable(ripple, 0, dp(4), 0, dp(4)));
+    AppStyle.applyPlayElevation(exportButton, sheetOpen ? 1.25f : 2f, sheetOpen ? 2f : 5f);
+    exportButton.setTextColor(
+        new ColorStateList(
+            new int[][] {new int[] {-android.R.attr.state_enabled}, new int[] {}},
+            new int[] {AppStyle.DISABLED, ink}));
+    AppStyle.setTypeface(exportButton, sheetOpen ? AppStyle.FONT_REGULAR : AppStyle.FONT_BOLD);
+    int padH = dp(editorExportReadyStyle ? 12 : 10);
+    exportButton.setPadding(padH, dp(4), padH, dp(4));
+    exportButton.setCompoundDrawablesRelative(
+        editorExportReadyStyle
+            ? tintedButtonIcon(
+                R.drawable.ic_ui_export_photo, UiPolishPolicy.ICON_PILL_INLINE_DP, ink)
+            : null,
+        null,
+        null,
+        null);
+  }
+
+  private void setEditorExportLabel(String rawLabel) {
+    if (exportButton == null) return;
+    boolean readyExport = "导出照片".equals(rawLabel);
+    editorExportReadyStyle = readyExport;
+    int ink = editorExportSheetOpen ? INK : AppStyle.ON_PRIMARY;
+    exportButton.setCompoundDrawablePadding(readyExport ? dp(5) : 0);
+    exportButton.setCompoundDrawablesRelative(
+        readyExport
+            ? tintedButtonIcon(
+                R.drawable.ic_ui_export_photo, UiPolishPolicy.ICON_PILL_INLINE_DP, ink)
+            : null,
+        null,
+        null,
+        null);
+    exportButton.setPadding(dp(readyExport ? 12 : 10), dp(4), dp(readyExport ? 12 : 10), dp(4));
+    exportButton.setTextSize(readyExport ? AppStyle.TYPE_BODY : 11.5f);
+    exportButton.setText(readyExport ? "导出" : rawLabel);
+  }
+
+  private View metaDivider() {
+    View sep = new View(this);
+    sep.setBackgroundColor(AppStyle.isLight() ? 0x16111113 : 0x20ffffff);
+    sep.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+    return sep;
+  }
+
+  private void performAnimatedReset() {
+    if (!AppMotion.enabled() || resetButton == null || resetButton.getVisibility() != View.VISIBLE) {
+      reset();
+      return;
+    }
+    resetButton.animate().cancel();
+    resetButton.setEnabled(false);
+    resetButton
+        .animate()
+        .rotation(-180f)
+        .scaleX(.85f)
+        .scaleY(.85f)
+        .alpha(0f)
+        .setDuration(180L)
+        .setInterpolator(AppMotion.PRECISION_OUT)
+        .withEndAction(
+            () -> {
+              if (resetButton != null) {
+                resetButton.setRotation(0f);
+                resetButton.setScaleX(1f);
+                resetButton.setScaleY(1f);
+                resetButton.setAlpha(1f);
+              }
+              reset();
+            })
+        .start();
+  }
+
+  private void setPlayScrubFocus(boolean active, View activeRow, String label, CharSequence valText) {
+    if (!active && activeRow != scrubActiveRow) return;
+    scrubFocusActive = active;
+    scrubActiveRow = active ? activeRow : null;
+    scrubActiveLabel = active && label != null ? label : "";
+    if (active) {
+      dimForScrub(header, UiPolishPolicy.PLAY_SCRUB_DIM_ALPHA);
+      dimForScrub(tabRow, UiPolishPolicy.PLAY_SCRUB_DIM_ALPHA);
+      dimForScrub(histogramPanel, .30f);
+      View child = descendant(activeRow, editor) ? activeRow : editor;
+      while (child != editor && child.getParent() instanceof ViewGroup parent) {
+        for (int i = 0; i < parent.getChildCount(); i++) {
+          View sibling = parent.getChildAt(i);
+          if (sibling != child) dimForScrub(sibling, UiPolishPolicy.PLAY_SCRUB_DIM_ALPHA);
+        }
+        child = parent;
+      }
+    } else {
+      for (View view : new ArrayList<>(scrubAlphas.keySet())) {
+        Float originalObj = scrubAlphas.get(view);
+        if (originalObj == null) continue;
+        float original = originalObj;
+        if (!AppMotion.enabled() || !view.isAttachedToWindow()) {
+          view.setAlpha(original);
+          scrubAlphas.remove(view);
+        } else {
+          view.animate()
+              .alpha(original)
+              .setDuration(AppMotion.SLIDER_ACTIVE_MS)
+              .setInterpolator(AppMotion.PRECISION_OUT)
+              .withEndAction(() -> scrubAlphas.remove(view))
+              .start();
+        }
+      }
+    }
+    if (scrubHudView != null) {
+      scrubHudView.animate().cancel();
+      if (active) updatePlayScrubHud(valText);
+      if (!AppMotion.enabled()) {
+        scrubHudView.setTranslationY(0f);
+        scrubHudView.setAlpha(1f);
+        scrubHudView.setVisibility(active ? View.VISIBLE : View.GONE);
+        return;
+      }
+      if (active) {
+        if (scrubHudView.getVisibility() != View.VISIBLE) {
+          scrubHudView.setAlpha(0f);
+          scrubHudView.setTranslationY(-dp(4));
+          scrubHudView.setVisibility(View.VISIBLE);
+        }
+        scrubHudView
+            .animate()
+            .alpha(1f)
+            .translationY(0f)
+            .setDuration(120L)
+            .setInterpolator(AppMotion.PRECISION_OUT)
+            .start();
+      } else if (scrubHudView.getVisibility() == View.VISIBLE) {
+        scrubHudView
+            .animate()
+            .alpha(0f)
+            .translationY(-dp(4))
+            .setDuration(140L)
+            .setInterpolator(AppMotion.ACCELERATE_OUT)
+            .withEndAction(() -> scrubHudView.setVisibility(View.GONE))
+            .start();
+      }
+    }
+  }
+
+  private void updatePlayScrubHud(CharSequence valText) {
+    if (!scrubFocusActive || scrubHudView == null) return;
+    scrubHudView.setText(scrubActiveLabel + "  " + valText);
+  }
+
+  private void dimForScrub(View view, float factor) {
+    if (view == null || view.getVisibility() != View.VISIBLE) return;
+    if (scrubAlphas.containsKey(view)) view.animate().cancel();
+    scrubAlphas.putIfAbsent(view, view.getAlpha());
+    float target = scrubAlphas.get(view) * factor;
+    if (AppMotion.enabled()) {
+      view.animate()
+          .alpha(target)
+          .setDuration(AppMotion.SLIDER_ACTIVE_MS)
+          .setInterpolator(AppMotion.PRECISION_OUT)
+          .start();
+    } else {
+      view.setAlpha(target);
     }
   }
 
@@ -12118,6 +13839,305 @@ public final class MainActivity extends Activity {
     }
   }
 
+  private Uri createGalleryImage(String fileName, String mime) throws IOException {
+    ContentValues values = new ContentValues();
+    values.put(MediaStore.Images.Media.DISPLAY_NAME, fileName);
+    values.put(MediaStore.Images.Media.MIME_TYPE, mime);
+    values.put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/" + getString(R.string.app_name));
+    values.put(MediaStore.Images.Media.IS_PENDING, 1);
+    Uri uri = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
+    if (uri == null) throw new IOException("无法创建相册条目");
+    return uri;
+  }
+
+  /** Null means this provider needs a staged file instead of a seekable descriptor. */
+  private JSONObject exportToGalleryFd(
+      SpectralRenderer activeRenderer, Uri uri, String p, String edits, String format)
+      throws IOException, JSONException {
+    try (ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(uri, "rw")) {
+      if (pfd != null) return new JSONObject(activeRenderer.exportImageFd(p, edits, pfd, format));
+    } catch (FileNotFoundException | SecurityException | IllegalArgumentException fdErr) {
+      android.util.Log.w(
+          "SpektraLensAndroid",
+          "MediaStore rw FD unavailable; falling back to temp staging file",
+          fdErr);
+    } catch (IllegalStateException fdStateErr) {
+      String msg = String.valueOf(fdStateErr.getMessage());
+      if (msg.contains("unseekable")
+          || msg.contains("ftruncate")
+          || msg.contains("lseek")
+          || msg.contains("Missing output FD")
+          || msg.contains("Bad file descriptor")
+          || msg.contains("invalid output file descriptor")
+          || msg.contains("cannot duplicate output file descriptor")
+          || msg.contains("cannot open output stream")) {
+        android.util.Log.w(
+            "SpektraLensAndroid",
+            "MediaStore FD not seekable; falling back to temp staging file",
+            fdStateErr);
+      } else {
+        throw fdStateErr;
+      }
+    }
+    return null;
+  }
+
+  private long publishGalleryImage(Uri uri, long outputBytes) throws IOException {
+    if (outputBytes <= 0) {
+      try (android.content.res.AssetFileDescriptor statFd =
+          getContentResolver().openAssetFileDescriptor(uri, "r")) {
+        if (statFd != null && statFd.getLength() > 0) outputBytes = statFd.getLength();
+      } catch (Exception ignoredSize) {
+      }
+    }
+    if (outputBytes <= 0) throw new IOException("导出没有生成有效文件");
+    ContentValues publishValues = new ContentValues();
+    publishValues.put(MediaStore.Images.Media.IS_PENDING, 0);
+    int published = getContentResolver().update(uri, publishValues, null, null);
+    if (published <= 0) throw new IOException("相册未能确认保存导出文件");
+    return outputBytes;
+  }
+
+  private void confirmBatchExport() {
+    if (!manageMode || exporting || batchExport != null
+        || !BatchExportPolicy.canBatchExport(manageSelection.size())) return;
+    if (!ready || renderer == null) {
+      showNotice("显影引擎正在准备，请稍后重试");
+      return;
+    }
+    // Freeze selection order and recipes before handing anything to the renderer thread.
+    ArrayList<Frame> frames = new ArrayList<>();
+    int originals = 0;
+    for (String id : manageSelection) {
+      Frame frame = findFrame(id);
+      if (frame == null) {
+        showNotice("照片列表已变化，请重新选择");
+        return;
+      }
+      Frame copy = new Frame(id, frame.name, frame.path, frame.params);
+      frames.add(copy);
+      String stockId = copy.filmStockId();
+      if (stockId.isEmpty() || FilmStockPolicy.isNone(stockId)) originals++;
+    }
+    batchExport = new BatchExportSession(frames, originals);
+    batchExport.sheet.show();
+  }
+
+  private long galleryFreeBytes() {
+    try {
+      return new android.os.StatFs(android.os.Environment.getExternalStorageDirectory().getPath())
+          .getAvailableBytes();
+    } catch (RuntimeException unavailable) {
+      return -1L;
+    }
+  }
+
+  private static final class BatchPhotoException extends IOException {
+    BatchPhotoException(String message) {
+      super(message);
+    }
+  }
+
+  private final class BatchExportSession
+      implements BatchExportSheet.Listener, BatchExportQueue.Exporter<Frame> {
+    final BatchExportSheet sheet;
+    final BatchExportQueue<Frame> queue;
+    private final List<Frame> selection;
+    private final List<BatchExportSheet.FailureItem> failures = new ArrayList<>();
+    private final List<String> reducedNames = new ArrayList<>();
+    private long timestamp;
+    private long started;
+    private int quality;
+    private Bitmap thumbnail;
+
+    BatchExportSession(List<Frame> frames, int originals) {
+      selection = frames;
+      queue = new BatchExportQueue<>(frames);
+      sheet = new BatchExportSheet(
+          MainActivity.this, frames.size(), originals, galleryFreeBytes(), this);
+    }
+
+    @Override
+    public void onStartBatch(int jpegQuality) {
+      if (batchExport != this || destroyed || exporting || !sheet.canStart()
+          || !BatchExportPolicy.canBatchExport(queue.pendingCount())) return;
+      long[] range = BatchExportPolicy.estimateTotalBytesRange(queue.pendingCount(), jpegQuality);
+      if (!BatchExportPolicy.hasEnoughStorage(galleryFreeBytes(), range[1])) {
+        AppNotice.show(sheet, "相册空间不足，请清理后再试");
+        return;
+      }
+      if (timestamp == 0) timestamp = System.currentTimeMillis();
+      quality = jpegQuality;
+      queue.prepareAttempt();
+      exporting = true;
+      boolean paused = homeThumbPaused;
+      homeThumbPaused = true;
+      main.removeCallbacks(releaseIdleExportSession);
+      ++exportGeneration;
+      ++homeExportGeneration;
+      updateBatchControls(loadEditClipboard());
+      sheet.enterRunning(queue.pendingCount());
+      worker.execute(
+          () -> {
+            failures.clear();
+            started = System.nanoTime();
+            try {
+              queue.run(this);
+            } finally {
+              thumbnail = null;
+              ui(
+                  () -> {
+                    if (batchExport != this) return;
+                    exporting = false;
+                    homeThumbPaused = paused;
+                    updateBatchControls(loadEditClipboard());
+                    if (!paused) pumpHomeThumbnails();
+                    sheet.showSummary(queue, failures, reducedNames);
+                  });
+            }
+          });
+    }
+
+    @Override
+    public void onRequestStop() {
+      queue.requestStop();
+    }
+
+    @Override
+    public void onFinishedDismiss(boolean completedAnyExport) {
+      if (batchExport != this) return;
+      batchExport = null;
+      if (completedAnyExport && manageMode && !exporting) exitManageMode();
+    }
+
+    private void progress(
+        Frame frame, int index, int total, int failed, float fraction, String recipe, String stage) {
+      Bitmap current = thumbnail;
+      double elapsed = (System.nanoTime() - started) / 1e9;
+      ui(() -> sheet.updateProgress(index, total, index - 1 - failed, failed,
+          (index - 1 + fraction) / total, elapsed, PhotoLabels.title(frame.name), recipe, stage, current));
+    }
+
+    @Override
+    public long save(Frame frame, int index, int total, int failed) throws Exception {
+      thumbnail = null;
+      String name = PhotoLabels.title(frame.name);
+      File small = new File(new File(getFilesDir(), "thumbnails"), frame.id + ".jpg");
+      if (small.isFile()) thumbnail = BitmapFactory.decodeFile(small.getPath());
+      String initialStock = frame.filmStockId();
+      String initialLabel = initialStock.isEmpty() || FilmStockPolicy.isNone(initialStock)
+          ? "原图" : filmDisplayName(initialStock);
+      progress(frame, index, total, failed, .05f, initialLabel, "正在读取原片与配方…");
+      SpectralRenderer active = renderer;
+      if (active == null || destroyed) throw new BatchPhotoException("显影引擎尚未就绪");
+      File file = new File(frame.path);
+      if (!file.isFile() || file.length() == 0) throw new BatchPhotoException("找不到原片");
+      JSONObject recipe = frame.params == null || frame.params.isEmpty()
+          ? new JSONObject() : new JSONObject(frame.params);
+      applyRecipeDefaults(recipe);
+      if ("half_frame".equals(recipe.optString("composite_mode"))) {
+        File second = halfFrameFile(recipe);
+        if (second == null || !second.isFile()) throw new BatchPhotoException("找不到半格照片的另一张原片");
+      }
+      JSONObject metadata = readPhotoMetadata(file);
+      boolean raw = metadata.optBoolean("raw");
+      String stockId = resolvedFilmStock(recipe);
+      String detail = FilmStockPolicy.isNone(stockId) ? "原图" : filmDisplayName(stockId);
+      FrameStyle border = FrameStyle.fromId(recipe.optString("edge_style"));
+      if (border != FrameStyle.NONE) detail += " · " + border.cardLabel;
+      if (raw) detail += " · RAW";
+      String params = params(recipe, findFilmStock(stockId), raw);
+      String edits = new JSONObject(editParams(recipe, metadata, false))
+          .put("export_quality", quality).toString();
+      int width = metadata.optInt("width");
+      int height = metadata.optInt("height");
+      if (!raw && (width <= 0 || height <= 0)) {
+        // Same orientation and format fallbacks as single export, even for HEIF and TIFF.
+        RasterDecoder.Result probe = RasterDecoder.decode(file, 160);
+        width = probe.width;
+        height = probe.height;
+        if (thumbnail == null) thumbnail = probe.bitmap;
+        else Bitmaps.release(probe.bitmap);
+      }
+      if (width <= 0 || height <= 0) throw new BatchPhotoException("无法读取照片尺寸");
+      JSONObject plan = new JSONObject(NativeEngine.dimensions(width, height, edits));
+      long estimate = ExportOptions.estimateBytes(
+          width, height, plan.getInt("width"), plan.getInt("height"));
+      android.app.ActivityManager.MemoryInfo memory = new android.app.ActivityManager.MemoryInfo();
+      ((android.app.ActivityManager) getSystemService(ACTIVITY_SERVICE)).getMemoryInfo(memory);
+      int edge = BatchExportPolicy.requestedEdge(width, height, memory.availMem, estimate);
+      if (edge < 0) throw new BatchPhotoException("可用内存不足，请稍后重试");
+      int number = selection.indexOf(frame) + 1;
+      String base = BatchExportPolicy.buildBatchBaseName(number, timestamp);
+      Uri pending = null;
+      File cache = null;
+      openedSource = null;
+      thumbSource = null;
+      try {
+        active.closeImage();
+        if (raw) active.openRaw(frame.path, openParams(params), edge);
+        else active.openFile(frame.path, openParams(params), edge);
+        progress(frame, index, total, failed, .4f, detail,
+            edge > 0 ? "正在按较小尺寸显影…" : "正在显影与编码…");
+        pending = createGalleryImage(base + ".jpg", "image/jpeg");
+        JSONObject output = exportToGalleryFd(active, pending, params, edits, "jpeg");
+        long bytes;
+        if (output == null) {
+          cache = File.createTempFile("batch-", ".jpg", getCacheDir());
+          active.exportImage(params, edits, cache.getAbsolutePath(), "jpeg");
+          bytes = cache.length();
+          if (bytes <= 0) throw new BatchPhotoException("导出没有生成有效文件");
+          progress(frame, index, total, failed, .85f, detail, "正在写入系统相册…");
+          try (OutputStream out = getContentResolver().openOutputStream(pending, "wt");
+              InputStream in = new FileInputStream(cache)) {
+            if (out == null) throw new BatchPhotoException("无法写入相册");
+            copy(in, out);
+          }
+        } else {
+          bytes = output.optLong("output_bytes");
+        }
+        bytes = publishGalleryImage(pending, bytes);
+        pending = null;
+        if (edge > 0) reducedNames.add(name);
+        return bytes;
+      } finally {
+        if (pending != null) {
+          try {
+            getContentResolver().delete(pending, null, null);
+          } catch (RuntimeException cleanupError) {
+            android.util.Log.w("SpektraLensAndroid", "Cannot remove pending image", cleanupError);
+          }
+        }
+        // Cleanup must never turn an already published photo into a retry.
+        try {
+          deleteTempFile(cache);
+        } catch (RuntimeException cleanupError) {
+          android.util.Log.w("SpektraLensAndroid", "Cannot remove batch cache", cleanupError);
+        }
+        try {
+          active.closeImage();
+        } catch (RuntimeException cleanupError) {
+          android.util.Log.w("SpektraLensAndroid", "Cannot release batch source", cleanupError);
+        }
+      }
+    }
+
+    @Override
+    public void failed(Frame frame, Throwable error) {
+      android.util.Log.w("SpektraLensAndroid", "Batch export failed", error);
+      String reason = "未能导出，请重试";
+      if (error instanceof OutOfMemoryError) reason = "可用内存不足，请稍后重试";
+      else if (error instanceof SecurityException) reason = "无法写入系统相册";
+      else if (error instanceof JSONException) reason = "无法读取照片或配方";
+      else if (error.getMessage() != null && error.getMessage().contains("ENOSPC")) {
+        reason = "相册空间不足";
+      } else if (error instanceof BatchPhotoException) {
+        reason = error.getMessage();
+      }
+      failures.add(new BatchExportSheet.FailureItem(PhotoLabels.title(frame.name), reason, thumbnail));
+    }
+  }
+
   private void export(int mode) {
     export(new ExportOptions(mode, ExportOptions.RECOMMENDED));
   }
@@ -12148,7 +14168,7 @@ public final class MainActivity extends Activity {
     ++revision;
     if (pending != null) main.removeCallbacks(pending);
     setStatus("从原文件读取并显影…", true);
-    exportButton.setText("正在导出…");
+    setEditorExportLabel("正在导出…");
     String p = params(),
         edits = exportEdits,
         name = filename,
@@ -12278,46 +14298,10 @@ public final class MainActivity extends Activity {
             long outputBytes = 0;
 
             if (mode != 3 && !hdr) {
-              ContentValues v = new ContentValues();
-              v.put(MediaStore.Images.Media.DISPLAY_NAME, base + ext);
-              v.put(MediaStore.Images.Media.MIME_TYPE, mime);
-              v.put(
-                  MediaStore.Images.Media.RELATIVE_PATH,
-                  "Pictures/" + getString(R.string.app_name));
-              v.put(MediaStore.Images.Media.IS_PENDING, 1);
-              uri = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, v);
-              if (uri == null) throw new IOException("无法创建相册条目");
-              try (ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(uri, "rw")) {
-                if (pfd != null) {
-                  dimensions =
-                      new JSONObject(activeRenderer.exportImageFd(p, edits, pfd, format));
-                  directMediaStore = true;
-
-                  outputBytes = dimensions.optLong("output_bytes", 0L);
-                }
-              } catch (FileNotFoundException | SecurityException | IllegalArgumentException fdErr) {
-                android.util.Log.w(
-                    "SpektraLensAndroid",
-                    "MediaStore rw FD unavailable; falling back to temp staging file",
-                    fdErr);
-              } catch (IllegalStateException fdStateErr) {
-                String msg = String.valueOf(fdStateErr.getMessage());
-                if (msg.contains("unseekable")
-                    || msg.contains("ftruncate")
-                    || msg.contains("lseek")
-                    || msg.contains("Missing output FD")
-                    || msg.contains("Bad file descriptor")
-                    || msg.contains("invalid output file descriptor")
-                    || msg.contains("cannot duplicate output file descriptor")
-                    || msg.contains("cannot open output stream")) {
-                  android.util.Log.w(
-                      "SpektraLensAndroid",
-                      "MediaStore FD not seekable; falling back to temp staging file",
-                      fdStateErr);
-                } else {
-                  throw fdStateErr;
-                }
-              }
+              uri = createGalleryImage(base + ext, mime);
+              dimensions = exportToGalleryFd(activeRenderer, uri, p, edits, format);
+              directMediaStore = dimensions != null;
+              if (directMediaStore) outputBytes = dimensions.optLong("output_bytes", 0L);
             }
 
             if (!directMediaStore) {
@@ -12475,19 +14459,6 @@ public final class MainActivity extends Activity {
               if (!hdr && !directMediaStore) {
                 trace.phase("gallery_ms", "写入相册");
                 ui(() -> setStatus("正在写入相册…", true));
-                if (uri == null) {
-                  ContentValues v = new ContentValues();
-                  v.put(MediaStore.Images.Media.DISPLAY_NAME, base + ext);
-                  v.put(MediaStore.Images.Media.MIME_TYPE, mime);
-                  v.put(
-                      MediaStore.Images.Media.RELATIVE_PATH,
-                      "Pictures/" + getString(R.string.app_name));
-                  v.put(MediaStore.Images.Media.IS_PENDING, 1);
-                  uri =
-                      getContentResolver()
-                          .insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, v);
-                  if (uri == null) throw new IOException("无法创建相册条目");
-                }
                 try (OutputStream out = getContentResolver().openOutputStream(uri);
                     InputStream in = new FileInputStream(cache)) {
                   if (out == null) throw new IOException("无法写入相册");
@@ -12509,18 +14480,7 @@ public final class MainActivity extends Activity {
                           });
                 }
               }
-              if (outputBytes <= 0 && uri != null) {
-                try (android.content.res.AssetFileDescriptor statFd =
-                    getContentResolver().openAssetFileDescriptor(uri, "r")) {
-                  if (statFd != null && statFd.getLength() > 0) outputBytes = statFd.getLength();
-                } catch (Exception ignoredSize) {
-                }
-              }
-              if (outputBytes <= 0) throw new IOException("导出没有生成有效文件");
-              ContentValues publishValues = new ContentValues();
-              publishValues.put(MediaStore.Images.Media.IS_PENDING, 0);
-              int published = getContentResolver().update(uri, publishValues, null, null);
-              if (published <= 0) throw new IOException("相册未能确认保存导出文件");
+              outputBytes = publishGalleryImage(uri, outputBytes);
               // Publication succeeded; never allow later bookkeeping failures to delete the photo.
               uri = null;
             } else {
@@ -12603,7 +14563,7 @@ public final class MainActivity extends Activity {
                   if (sheet != null) sheet.finishExport();
                   lock(false);
                   setStatus("已导出 · " + label, false);
-                  exportButton.setText("导出照片");
+                  setEditorExportLabel("导出照片");
                   if (mode == 3) {
                     Uri shared =
                         Uri.parse(
@@ -12620,31 +14580,31 @@ public final class MainActivity extends Activity {
                     }
                   } else {
                     String formatLabel =
-                        hdr ? (hdrSavedWithGainmap ? "HDR JPEG" : "JPEG") : format.toUpperCase(Locale.US);
+                        hdr
+                            ? (hdrSavedWithGainmap ? "HDR JPEG" : "JPEG")
+                            : format.toUpperCase(Locale.US);
                     String extraNote =
                         mode == 2
-                            ? "TIFF 为 16 位文件；部分相册不显示其缩略图，可从文件管理器打开。\n\n"
+                            ? "TIFF 为 16 位文件；部分相册不显示其缩略图，可从文件管理器打开。包含本次调色、片边与日期。"
                             : (!hdrSavedWithGainmap
-                                ? "注意：当前系统未写入 HDR 增益层，已按标准 sRGB JPEG 保存。\n\n"
-                                : "");
-                    new Haptics.DialogBuilder(this)
-                        .setTitle("已保存到相册")
-                        .setMessage(
-                            "Pictures / "
-                                + getString(R.string.app_name)
-                                + "\n"
-                                + label
-                                + " · sRGB · "
-                                + formatLabel
-                                + " · "
-                                + fileSize
-                                + "\n\n"
-                                + extraNote
-                                + "包含本次调色、片边与日期。导出配方已保存在本机编辑记录中。")
-                        .setNegativeButton("回到首页", (dialog, which) -> showHome(true))
-                        .setPositiveButton(
-                            "再编辑一张", (dialog, which) -> importPhoto(exportedSettings))
-                        .show();
+                                ? "当前系统未写入 HDR 增益层，已按标准 sRGB JPEG 保存。包含本次调色、片边与日期。"
+                                : "包含本次调色、片边与日期。导出配方已保存在本机编辑记录中。");
+                    PlayAlerts.exportReceipt(
+                        this,
+                        true,
+                        "已保存到相册",
+                        "Pictures / " + getString(R.string.app_name),
+                        new String[][] {
+                          {"分辨率", label},
+                          {"格式", formatLabel},
+                          {"色彩空间", "sRGB"},
+                          {"文件大小", fileSize}
+                        },
+                        extraNote,
+                        "回到首页",
+                        () -> showHome(true),
+                        "再编辑一张",
+                        () -> importPhoto(exportedSettings));
                   }
                 });
           } catch (ExportMemoryException memoryError) {
@@ -12738,47 +14698,44 @@ public final class MainActivity extends Activity {
     int[] target = ExportOptions.scaledSize(fullWidth, fullHeight, memory.safeEdge);
     long requiredMb = memory.requiredBytes / 1024 / 1024;
     long availableMb = memory.availableBytes / 1024 / 1024;
-    String reason =
-        "原尺寸预计需要约 "
-            + requiredMb
-            + " MB 可用内存，当前约 "
-            + availableMb
-            + " MB。";
     if (memory.safeEdge <= 0
         || (target[0] >= fullWidth && target[1] >= fullHeight)) {
-      new Haptics.DialogBuilder(this)
-          .setTitle("导出未完成")
-          .setMessage(reason + "\n\n请关闭其他应用后重试，或换用较小的源照片。")
-          .setPositiveButton("知道了", null)
-          .show();
+      PlayAlerts.noticeReport(
+          this,
+          true,
+          "导出未完成",
+          new String[][] {
+            {"~" + requiredMb + " MB", "true"},
+            {"当前约剩 " + availableMb + " MB", "false"}
+          },
+          "请关闭其他应用后重试，或换用较小的源照片。",
+          null,
+          null,
+          null,
+          "知道了");
       return;
     }
-    new Haptics.DialogBuilder(this)
-        .setTitle("原尺寸超出设备内存")
-        .setMessage(
-            reason
-                + "\n\n可按 "
-                + target[0]
-                + " × "
-                + target[1]
-                + " 显影后导出，调色、片边和日期会保留。是否继续？")
-        .setNegativeButton("取消", null)
-        .setPositiveButton(
-            "按较小尺寸导出",
-            (dialog, which) -> {
-              if (exportSheet != null)
-                exportSheet.retryExport(options.mode == ExportOptions.SHARE_JPEG);
-              boolean started =
-                  export(
-                      new ExportOptions(
-                          options.mode,
-                          options.jpegQuality,
-                          memory.safeEdge,
-                          options.hdr,
-                          options.hdrContainer));
-              if (!started && exportSheet != null) exportSheet.failExport();
-            })
-        .show();
+    PlayAlerts.memoryRecovery(
+        this,
+        "原尺寸超出设备内存",
+        requiredMb,
+        availableMb,
+        target[0] + " × " + target[1],
+        "确认继续导出为安全尺寸",
+        "按较小尺寸导出",
+        () -> {
+          if (exportSheet != null)
+            exportSheet.retryExport(options.mode == ExportOptions.SHARE_JPEG);
+          boolean started =
+              export(
+                  new ExportOptions(
+                      options.mode,
+                      options.jpegQuality,
+                      memory.safeEdge,
+                      options.hdr,
+                      options.hdrContainer));
+          if (!started && exportSheet != null) exportSheet.failExport();
+        });
   }
 
   private String getPackageVersion() {
@@ -12828,6 +14785,7 @@ public final class MainActivity extends Activity {
     aboutPage = page;
     page.setUpdateAvailable(updates.hasAvailableUpdate());
     screens.addView(page, new FrameLayout.LayoutParams(-1, -1));
+    applyPlayBottomInsets();
     page.setAlpha(0f);
     page.animate().alpha(1f).setDuration(160).start();
   }
@@ -12862,6 +14820,7 @@ public final class MainActivity extends Activity {
               });
       settingsPage = page;
       homeTabHost.addView(page, new FrameLayout.LayoutParams(-1, -1));
+      applyPlayBottomInsets();
     }
     settingsPage.setUpdateAvailable(updates.hasAvailableUpdate());
     settingsPage.refreshCacheSize();
@@ -12901,6 +14860,8 @@ public final class MainActivity extends Activity {
     }
     if (frameActions != null && frameActions.isShowing()) frameActions.dismiss();
     frameActions = null;
+    PlayAlerts.dismissAllFor(this);
+    PickerDialogs.dismissAllFor(this);
     clearFavoriteMenu();
     closeCropPage();
     closeAbout();
@@ -12926,11 +14887,11 @@ public final class MainActivity extends Activity {
     }
     if (exportButton != null) {
       if (ready && developed != null) {
-        exportButton.setText("导出照片");
+        setEditorExportLabel("导出照片");
         exportButton.setEnabled(true);
         exportButton.setOnClickListener(v -> exportOptions());
       } else if (ready) {
-        exportButton.setText("导出照片");
+        setEditorExportLabel("导出照片");
         exportButton.setEnabled(false);
       }
     }
@@ -12951,6 +14912,7 @@ public final class MainActivity extends Activity {
             this::setHomeNavSuppressed);
     lightTablePage = page;
     homeTabHost.addView(page, new FrameLayout.LayoutParams(-1, -1));
+    applyPlayBottomInsets();
   }
 
   private void detachLightTable() {
@@ -12980,6 +14942,7 @@ public final class MainActivity extends Activity {
     SponsorPage page = new SponsorPage(this, resource, worker, this::closeSponsor);
     sponsorPage = page;
     screens.addView(page, new FrameLayout.LayoutParams(-1, -1));
+    applyPlayBottomInsets();
     page.setAlpha(0f);
     page.animate().alpha(1f).setDuration(160).start();
   }
@@ -13082,6 +15045,12 @@ public final class MainActivity extends Activity {
 
   @Override
   protected void onDestroy() {
+    if (batchExport != null) {
+      BatchExportSession session = batchExport;
+      batchExport = null;
+      session.queue.requestStop();
+      session.sheet.forceDismissOnDestroy();
+    }
     clearImportedEditorPreview();
     compared = null;
     clearCompareCache();
@@ -13096,6 +15065,7 @@ public final class MainActivity extends Activity {
     if (photo != null) photo.cancelPendingSingleTap();
     if (editorStrip != null) editorStrip.close();
     if (batchImportRunning) cancelBatchImport();
+    setBatchImportKeepAwake(false);
     cancelPanelAnimation();
     finishToolAnimations();
     if (homeImportHostAnimator != null) {
@@ -13106,6 +15076,8 @@ public final class MainActivity extends Activity {
       frameActions.dismiss();
       frameActions = null;
     }
+    PlayAlerts.dismissAllFor(this);
+    PickerDialogs.dismissAllFor(this);
     if (gallerySheet != null) gallerySheet.dismiss();
     if (exportSheet != null) exportSheet.dismiss();
     if (editorExitDialog != null) {

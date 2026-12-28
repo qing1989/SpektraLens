@@ -103,7 +103,11 @@ final class FoldableLayout {
   }
 
   static int lightTableAddPopupWidthDp(int widthDp) {
-    return isFoldable(widthDp) ? 232 : -1;
+    return switch (tier(widthDp)) {
+      case EXPANDED -> 336;
+      case MEDIUM -> 296;
+      case COMPACT -> -1;
+    };
   }
 
   static int lightTableContextBarMaxDp(int widthDp) {

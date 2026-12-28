@@ -30,6 +30,8 @@ final class ImportButtonLayout extends ViewGroup {
   }
 
   void setLabel(String full, String compact) {
+    if (true && button.getBackground() instanceof ImportProgressDrawable
+        && full.equals(fullLabel) && compact.equals(compactLabel)) return;
     fullLabel = full;
     compactLabel = compact;
     updateLabel(getWidth() > 0 ? getWidth() : Integer.MAX_VALUE / 4);
@@ -37,6 +39,8 @@ final class ImportButtonLayout extends ViewGroup {
   }
 
   private int cancelWidth() {
+    if (true && cancel.getText().length() == 0)
+      return AppStyle.dp(getContext(), AppStyle.TOUCH_MIN);
     return Math.max(AppStyle.dp(getContext(), 56),
         (int) Math.ceil(cancel.getPaint().measureText(cancel.getText().toString()))
             + cancel.getPaddingLeft() + cancel.getPaddingRight());
@@ -45,7 +49,10 @@ final class ImportButtonLayout extends ViewGroup {
   private void updateLabel(int width) {
     boolean cancelling = cancel.getVisibility() == VISIBLE;
     int inset = cancelling ? cancelWidth() + AppStyle.dp(getContext(), 12) : AppStyle.dp(getContext(), 14);
-    button.setPadding(inset, AppStyle.dp(getContext(), 8), inset, AppStyle.dp(getContext(), 8));
+    boolean rail = true && button.getBackground() instanceof ImportProgressDrawable;
+    if (rail) inset = AppStyle.dp(getContext(), PlayImportRail.TEXT_INSET_DP);
+    button.setPadding(inset, AppStyle.dp(getContext(), rail && cancelling ? 6 : 8),
+        inset, AppStyle.dp(getContext(), rail && cancelling ? 18 : 8));
     int textSpace = Math.max(1, width - inset * 2);
     String label = cancelling && button.getPaint().measureText(fullLabel) > textSpace
         ? compactLabel : fullLabel;
@@ -76,7 +83,7 @@ final class ImportButtonLayout extends ViewGroup {
     int width = right - left, height = bottom - top;
     button.layout(0, 0, width, height);
     if (cancel.getVisibility() != GONE) {
-      int end = width - AppStyle.dp(getContext(), 7);
+      int end = width - AppStyle.dp(getContext(), true ? 6 : 7);
       int start = end - cancel.getMeasuredWidth();
       int y = (height - cancel.getMeasuredHeight()) / 2;
       cancel.layout(start, y, end, y + cancel.getMeasuredHeight());

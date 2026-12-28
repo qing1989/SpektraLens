@@ -12,7 +12,10 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.RectF;
+import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.LayerDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.text.SpannableStringBuilder;
 import android.text.Spanned;
@@ -49,6 +52,7 @@ final class SlidingTabBar extends LinearLayout {
   private final float density;
   private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
   private final Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+  private Drawable opticalIndicator;
   private int baseFillColor;
   private int baseStrokeColor;
   private final RectF indRect = new RectF();
@@ -66,6 +70,7 @@ final class SlidingTabBar extends LinearLayout {
   private boolean showActiveDot;
   private boolean radioSemantics;
   private boolean adaptiveVertical;
+  private boolean compactDock;
   private float indicatorAlpha = 1f;
   private float slideFraction = 1f;
   private int customTextSizeSp = -1;
@@ -74,9 +79,18 @@ final class SlidingTabBar extends LinearLayout {
   private float[] itemWeights;
   private int[] itemAccents;
   private int[] itemBadgeDots;
+  private int[] itemIcons;
+  private int iconOnlyIndex = -1;
+  private int iconOnlyUnselectedRes;
+  private int iconOnlySelectedRes;
+  private int iconOnlySizeDp;
+  private Object iconOnlyTag;
+  private CharSequence iconOnlyDesc;
   private ValueAnimator slideAnim;
+  // Snapshot each tab's emphasis when the user redirects an unfinished slide.
+  private float[] startEmphasis = new float[0];
+  private float[] emphasis = new float[0];
   private ValueAnimator alphaAnim;
-  private GradientDrawable activeDotDrawable;
 
   SlidingTabBar(Context context, Variant variant) {
     super(context);
@@ -90,31 +104,55 @@ final class SlidingTabBar extends LinearLayout {
   }
 
   private void applyContainerStyle() {
+    boolean play = true;
     switch (variant) {
       case DOCK -> {
-        int p = dp(4);
+        int p = dp(play ? UiPolishPolicy.PLAY_EDITOR_DOCK_INSET_DP : 4f);
         setPadding(p, p, p, p);
-        setBackground(AppStyle.shape(getContext(), AppStyle.EDITOR_TABS_BG, 14f, true));
+        if (play) {
+          setBackground(
+              AppStyle.playNavDockShell(getContext(), UiPolishPolicy.PLAY_EDITOR_DOCK_OUTER_R_DP));
+          opticalIndicator =
+              AppStyle.playNavDockIndicator(
+                  getContext(), UiPolishPolicy.PLAY_EDITOR_DOCK_INNER_R_DP);
+        } else {
+          setBackground(AppStyle.shape(getContext(), AppStyle.EDITOR_TABS_BG, 14f, true));
+          opticalIndicator = null;
+        }
         setClipToOutline(true);
       }
       case SEGMENT -> {
-        int p = dp(3);
+        int p = dp(play ? UiPolishPolicy.PLAY_EDITOR_SEG_INSET_DP : 3f);
         setPadding(p, p, p, p);
-        setBackground(AppStyle.shape(getContext(), AppStyle.CONTROL, 11f, false));
+        if (play) {
+          setBackground(
+              AppStyle.playEditorSegmentTrack(
+                  getContext(), UiPolishPolicy.PLAY_EDITOR_SEG_OUTER_R_DP));
+          opticalIndicator =
+              AppStyle.playEditorSegmentThumb(
+                  getContext(), UiPolishPolicy.PLAY_EDITOR_SEG_INNER_R_DP);
+        } else {
+          setBackground(AppStyle.shape(getContext(), AppStyle.CONTROL, 11f, false));
+          opticalIndicator = null;
+        }
         setClipToOutline(true);
       }
       case ACCENT_PILLS -> {
-        setPadding(0, 0, 0, 0);
+        setPadding(0, play ? dp(1) : 0, 0, play ? dp(1) : 0);
         setBackground(null);
+        opticalIndicator = null;
       }
       case SCROLL_PILLS -> {
-        setPadding(0, 0, dp(4), 0);
+        setPadding(0, dp(1), dp(4), dp(1));
         setBackground(null);
+        opticalIndicator = null;
       }
       case EXPORT_RAIL -> {
-        int p = dp(4);
+        int p = dp(play ? (int) UiPolishPolicy.PLAY_SEG_INSET_DP : 4);
         setPadding(p, p, p, p);
-        AppStyle.surface(this, AppStyle.CONTROL, AppStyle.R_MEDIUM, true);
+        float radius = play ? UiPolishPolicy.PLAY_SEG_OUTER_R_DP : AppStyle.R_MEDIUM;
+        AppStyle.surface(this, AppStyle.CONTROL, radius, true);
+        opticalIndicator = null;
       }
     }
   }
@@ -122,6 +160,7 @@ final class SlidingTabBar extends LinearLayout {
   private void configureIndicatorPaints() {
     fillPaint.setStyle(Paint.Style.FILL);
     strokePaint.setStyle(Paint.Style.STROKE);
+    boolean play = true;
     switch (variant) {
       case DOCK, SEGMENT -> {
         baseFillColor = AppStyle.SELECTED;
@@ -130,8 +169,11 @@ final class SlidingTabBar extends LinearLayout {
       }
       case ACCENT_PILLS, SCROLL_PILLS -> {
         baseFillColor = AppStyle.ACCENT_SOFT;
-        baseStrokeColor = AppStyle.GOLD;
-        strokePaint.setStrokeWidth(Math.max(1f, dpf(0.85f)));
+        baseStrokeColor =
+            play
+                ? AppStyle.withAlpha(AppStyle.GOLD, AppStyle.isLight() ? 0.28f : 0.40f)
+                : AppStyle.GOLD;
+        strokePaint.setStrokeWidth(play ? Math.max(1f, Math.round(dpf(1f))) : Math.max(1f, dpf(0.85f)));
       }
       case EXPORT_RAIL -> {
         baseFillColor = AppStyle.SELECTED;
@@ -144,9 +186,13 @@ final class SlidingTabBar extends LinearLayout {
   }
 
   private float indicatorCornerRadiusPx() {
+    boolean play = true;
     return switch (variant) {
-      case DOCK -> dpf(10f);
-      case SEGMENT, ACCENT_PILLS, SCROLL_PILLS, EXPORT_RAIL -> dpf(AppStyle.R_SMALL);
+      case DOCK -> dpf(play ? UiPolishPolicy.PLAY_EDITOR_DOCK_INNER_R_DP : 10f);
+      case SEGMENT -> dpf(play ? UiPolishPolicy.PLAY_EDITOR_SEG_INNER_R_DP : AppStyle.R_SMALL);
+      case EXPORT_RAIL -> dpf(play ? UiPolishPolicy.PLAY_SEG_INNER_R_DP : AppStyle.R_SMALL);
+      case ACCENT_PILLS -> dpf(play ? 15f : AppStyle.R_SMALL);
+      case SCROLL_PILLS -> dpf(play ? 17f : AppStyle.R_SMALL);
     };
   }
 
@@ -158,6 +204,11 @@ final class SlidingTabBar extends LinearLayout {
   }
 
   private int unselectedTextColor() {
+    if (true && variant == Variant.DOCK) {
+      return AppStyle.isLight()
+          ? UiPolishPolicy.PLAY_DOCK_INACTIVE_LIGHT
+          : UiPolishPolicy.PLAY_DOCK_INACTIVE_DARK;
+    }
     return AppStyle.MUTED;
   }
 
@@ -191,6 +242,48 @@ final class SlidingTabBar extends LinearLayout {
     return this;
   }
 
+  SlidingTabBar setCompactDock(boolean compact) {
+    if (this.compactDock == compact) return this;
+    this.compactDock = compact;
+    if (variant == Variant.DOCK && true && tabs.length > 0 && itemIcons != null) {
+      for (int i = 0; i < tabs.length; i++) {
+        if (i < itemIcons.length && itemIcons[i] != 0) {
+          configurePlayDockTabAutoSize(tabs[i]);
+        }
+      }
+      requestLayout();
+    }
+    return this;
+  }
+
+  private void configurePlayDockTabAutoSize(TextView tab) {
+    float minSp =
+        compactDock
+            ? UiPolishPolicy.MIN_DOCK_COMPACT_AUTOSIZE_SP
+            : UiPolishPolicy.MIN_DOCK_AUTOSIZE_SP;
+    tab.setTextSize(UiPolishPolicy.MIN_DOCK_LABEL_SP);
+    tab.setPadding(dp(compactDock ? 1 : 2), dp(6), dp(compactDock ? 1 : 2), dp(5));
+    tab.setCompoundDrawablePadding(dp(3));
+    tab.setMinHeight(0);
+    tab.setMaxLines(1);
+    tab.setEllipsize(android.text.TextUtils.TruncateAt.END);
+    int minPx =
+        Math.max(
+            1,
+            Math.round(
+                TypedValue.applyDimension(
+                    TypedValue.COMPLEX_UNIT_SP, minSp, getResources().getDisplayMetrics())));
+    int maxPx =
+        Math.max(
+            minPx + 1,
+            Math.round(
+                TypedValue.applyDimension(
+                    TypedValue.COMPLEX_UNIT_SP,
+                    UiPolishPolicy.MIN_DOCK_LABEL_SP,
+                    getResources().getDisplayMetrics())));
+    tab.setAutoSizeTextTypeUniformWithConfiguration(minPx, maxPx, 1, TypedValue.COMPLEX_UNIT_PX);
+  }
+
   SlidingTabBar setTabTextSizeSp(int sp) {
     this.customTextSizeSp = sp;
     return this;
@@ -217,8 +310,30 @@ final class SlidingTabBar extends LinearLayout {
   }
 
   SlidingTabBar setItemBadgeDots(int[] dotColors) {
+    if (true && java.util.Arrays.equals(itemBadgeDots, dotColors)) return this;
     this.itemBadgeDots = dotColors == null ? null : dotColors.clone();
-    if (tabs.length > 0) applyAllTabStyles(1f, true);
+    if (tabs.length > 0) applyAllTabStyles(true && slideAnim != null ? slideFraction : 1f, true);
+    return this;
+  }
+
+  SlidingTabBar setItemIcons(int[] drawableResIds) {
+    this.itemIcons = drawableResIds == null ? null : drawableResIds.clone();
+    return this;
+  }
+
+  SlidingTabBar setIconOnlyItem(
+      int index,
+      int unselectedRes,
+      int selectedRes,
+      int iconDp,
+      Object tag,
+      CharSequence description) {
+    this.iconOnlyIndex = index;
+    this.iconOnlyUnselectedRes = unselectedRes;
+    this.iconOnlySelectedRes = selectedRes;
+    this.iconOnlySizeDp = iconDp;
+    this.iconOnlyTag = tag;
+    this.iconOnlyDesc = description;
     return this;
   }
 
@@ -245,7 +360,10 @@ final class SlidingTabBar extends LinearLayout {
         && itemAccents != null
         && index >= 0
         && index < itemAccents.length) {
-      return itemAccents[index];
+      int accent = itemAccents[index];
+      return true
+          ? AppStyle.withAlpha(accent, AppStyle.isLight() ? 0.28f : 0.40f)
+          : accent;
     }
     return baseStrokeColor;
   }
@@ -261,11 +379,23 @@ final class SlidingTabBar extends LinearLayout {
     this.indicatorReady = false;
     this.slideFraction = 1f;
 
-    float rippleRadius = variant == Variant.DOCK ? 10f : AppStyle.R_SMALL;
+    float rippleRadius =
+        switch (variant) {
+          case DOCK -> true ? UiPolishPolicy.PLAY_EDITOR_DOCK_INNER_R_DP : 10f;
+          case SEGMENT ->
+              true ? UiPolishPolicy.PLAY_EDITOR_SEG_INNER_R_DP : AppStyle.R_SMALL;
+          case ACCENT_PILLS -> true ? 15f : AppStyle.R_SMALL;
+          case SCROLL_PILLS -> true ? 17f : AppStyle.R_SMALL;
+          case EXPORT_RAIL -> AppStyle.R_SMALL;
+        };
     for (int i = 0; i < labels.length; i++) {
       final int idx = i;
       TextView tab = new TextView(getContext());
-      tab.setText(labels[i]);
+      boolean isIconOnlyChip =
+          true
+              && variant == Variant.SCROLL_PILLS
+              && i == iconOnlyIndex;
+      tab.setText(isIconOnlyChip ? "" : labels[i]);
       tab.setGravity(Gravity.CENTER);
       tab.setIncludeFontPadding(false);
       tab.setClickable(true);
@@ -278,56 +408,87 @@ final class SlidingTabBar extends LinearLayout {
 
       switch (variant) {
         case DOCK -> {
-          tab.setTextSize(customTextSizeSp > 0 ? customTextSizeSp : AppStyle.TYPE_TITLE);
-          tab.setPadding(dp(4), 0, dp(4), 0);
-          tab.setMinHeight(0);
-          tab.setSingleLine(true);
-          tab.setAutoSizeTextTypeUniformWithConfiguration(
-              11,
-              customTextSizeSp > 0 ? customTextSizeSp : AppStyle.TYPE_TITLE,
-              1,
-              TypedValue.COMPLEX_UNIT_SP);
+          boolean hasDockIcon =
+              true
+                  && itemIcons != null
+                  && i < itemIcons.length
+                  && itemIcons[i] != 0;
+          if (hasDockIcon) {
+            configurePlayDockTabAutoSize(tab);
+          } else {
+            tab.setTextSize(customTextSizeSp > 0 ? customTextSizeSp : AppStyle.TYPE_TITLE);
+            tab.setPadding(dp(4), 0, dp(4), 0);
+            tab.setMinHeight(0);
+            tab.setSingleLine(true);
+            tab.setAutoSizeTextTypeUniformWithConfiguration(
+                11,
+                customTextSizeSp > 0 ? customTextSizeSp : AppStyle.TYPE_TITLE,
+                1,
+                TypedValue.COMPLEX_UNIT_SP);
+          }
         }
         case SEGMENT -> {
-          tab.setTextSize(customTextSizeSp > 0 ? customTextSizeSp : AppStyle.TYPE_LABEL);
+          int segText = customTextSizeSp > 0
+              ? customTextSizeSp
+              : (true ? AppStyle.TYPE_BODY : AppStyle.TYPE_LABEL);
+          int minSp = true ? UiPolishPolicy.MIN_BUTTON_AUTOSIZE_SP : 10;
+          tab.setTextSize(segText);
           tab.setPadding(dp(6), 0, dp(6), 0);
           tab.setMinHeight(0);
           tab.setSingleLine(true);
           tab.setAutoSizeTextTypeUniformWithConfiguration(
-              10,
-              customTextSizeSp > 0 ? customTextSizeSp : AppStyle.TYPE_LABEL,
-              1,
-              TypedValue.COMPLEX_UNIT_SP);
+              minSp, Math.max(minSp + 1, segText), 1, TypedValue.COMPLEX_UNIT_SP);
         }
         case ACCENT_PILLS -> {
           tab.setTextSize(customTextSizeSp > 0 ? customTextSizeSp : AppStyle.TYPE_MICRO);
-          tab.setPadding(0, 0, 0, 0);
+          tab.setPadding(dp(2), 0, dp(2), 0);
           tab.setMinHeight(0);
-          tab.setSingleLine(true);
           if (autoSizeMinSp > 0 && autoSizeMaxSp > autoSizeMinSp) {
+            tab.setMaxLines(1);
+            tab.setEllipsize(android.text.TextUtils.TruncateAt.END);
             tab.setAutoSizeTextTypeUniformWithConfiguration(
                 autoSizeMinSp, autoSizeMaxSp, 1, TypedValue.COMPLEX_UNIT_SP);
+          } else {
+            tab.setSingleLine(true);
           }
         }
         case SCROLL_PILLS -> {
-          int padH = dp(11);
-          tab.setTextSize(customTextSizeSp > 0 ? customTextSizeSp : AppStyle.TYPE_MICRO);
-          tab.setPadding(padH, dp(6), padH, dp(6));
-          Paint boldMeasure = new Paint(tab.getPaint());
-          boldMeasure.setTypeface(AppStyle.typeface(getContext(), selectedTypeface()));
-          int reservedW =
-              (int) Math.ceil(boldMeasure.measureText(tab.getText().toString())) + padH * 2;
+          int chipSize = customTextSizeSp > 0
+              ? customTextSizeSp
+              : (true ? AppStyle.TYPE_LABEL : AppStyle.TYPE_MICRO);
+          int chipHeight = dp(true ? 34 : 30);
+          int padH = dp(isIconOnlyChip ? 0 : 12);
+          tab.setTextSize(chipSize);
+          tab.setPadding(padH, 0, padH, 0);
+          int reservedW = isIconOnlyChip ? dp(40) : 0;
+          if (true && !isIconOnlyChip) {
+            Paint boldMeasure = new Paint(tab.getPaint());
+            boldMeasure.setTypeface(AppStyle.typeface(getContext(), selectedTypeface()));
+            reservedW = (int) Math.ceil(boldMeasure.measureText(tab.getText().toString())) + padH * 2;
+          }
           tab.setMinWidth(reservedW);
           tab.setMinimumWidth(reservedW);
-          tab.setMinHeight(dp(30));
+          tab.setMinHeight(chipHeight);
           tab.setSingleLine(true);
           tab.setMaxLines(1);
           tab.setEllipsize(null);
+          if (isIconOnlyChip) {
+            if (iconOnlyTag != null) tab.setTag(iconOnlyTag);
+            if (iconOnlyDesc != null) tab.setContentDescription(iconOnlyDesc.toString());
+          }
         }
         case EXPORT_RAIL -> {
-          tab.setTextSize(customTextSizeSp > 0 ? customTextSizeSp : AppStyle.TYPE_TITLE);
+          boolean compactPlay4Col = true && labels.length >= 4;
+          float textSp =
+              customTextSizeSp > 0
+                  ? customTextSizeSp
+                  : (compactPlay4Col
+                      ? UiPolishPolicy.PLAY_EXPORT_FORMAT_4COL_TITLE_SP
+                      : AppStyle.TYPE_TITLE);
+          int padH = dp(compactPlay4Col ? UiPolishPolicy.PLAY_EXPORT_FORMAT_4COL_PAD_H_DP : 12);
+          tab.setTextSize(textSp);
           tab.setMinHeight(dp(AppStyle.TOUCH_MIN));
-          tab.setPadding(dp(12), dp(10), dp(12), dp(10));
+          tab.setPadding(padH, dp(10), padH, dp(10));
           tab.setSingleLine(labels[i].indexOf('\n') < 0);
           tab.setContentDescription(labels[i].replace('\n', ' '));
         }
@@ -368,13 +529,16 @@ final class SlidingTabBar extends LinearLayout {
       case DOCK, SEGMENT -> new LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f);
       case ACCENT_PILLS -> {
         float w = itemWeights != null && index < itemWeights.length ? itemWeights[index] : 1f;
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(30), w);
+        LinearLayout.LayoutParams lp =
+            new LinearLayout.LayoutParams(
+                0, true ? LayoutParams.MATCH_PARENT : dp(30), w);
         if (index > 0) lp.leftMargin = dp(4);
         yield lp;
       }
       case SCROLL_PILLS -> {
+        int chipHeight = dp(true ? 34 : 30);
         LinearLayout.LayoutParams lp =
-            new LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, dp(30));
+            new LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, chipHeight);
         if (index < tabs.length - 1) lp.rightMargin = dp(6);
         yield lp;
       }
@@ -415,6 +579,7 @@ final class SlidingTabBar extends LinearLayout {
   void select(int index, boolean animate) {
     if (index < 0 || index >= tabs.length) return;
     if (index == selectedIndex && pendingFromIndex < 0) {
+      if (true && slideAnim != null && animate && AppMotion.enabled()) return;
       applyAllTabStyles(1f);
       return;
     }
@@ -467,11 +632,30 @@ final class SlidingTabBar extends LinearLayout {
   }
 
   void setItemContentDescription(int index, CharSequence description) {
-    if (index >= 0 && index < tabs.length) tabs[index].setContentDescription(description);
+    if (index >= 0 && index < tabs.length) {
+      tabs[index].setContentDescription(
+          description == null ? null : description.toString());
+    }
   }
 
   void setTabsEnabled(boolean enabled) {
     for (TextView tab : tabs) tab.setEnabled(enabled);
+  }
+
+  void updateLabels(String[] labels) {
+    if (labels == null || labels.length != tabs.length) return;
+    this.rawLabels = labels.clone();
+    for (int i = 0; i < labels.length; i++) {
+      if (variant == Variant.EXPORT_RAIL) {
+        tabs[i].setSingleLine(labels[i].indexOf('\n') < 0);
+        tabs[i].setContentDescription(labels[i].replace('\n', ' '));
+        if (labels[i].indexOf('\n') <= 0) tabs[i].setText(labels[i]);
+      } else {
+        tabs[i].setText(labels[i]);
+      }
+    }
+    applyAllTabStyles(1f, true);
+    requestLayout();
   }
 
   TextView getTabView(int index) {
@@ -496,19 +680,31 @@ final class SlidingTabBar extends LinearLayout {
 
   private void cancelSlideAnim() {
     if (slideAnim != null) {
+      // cancel() dispatches onAnimationEnd synchronously. Keep the current frame for retargeting.
+      if (true) slideAnim.removeAllListeners();
       slideAnim.cancel();
       slideAnim = null;
     }
   }
 
   private void startSlideTo(int targetIndex) {
+    boolean redirect = slideAnim != null;
     cancelSlideAnim();
+    if (true) {
+      if (emphasis.length != tabs.length) {
+        startEmphasis = new float[tabs.length];
+        emphasis = new float[tabs.length];
+      }
+      for (int i = 0; i < tabs.length; i++) {
+        startEmphasis[i] = redirect ? emphasis[i] : (i == fromIndex ? 1f : 0f);
+      }
+    }
     fromRect.set(indRect);
     computeSlotRect(targetIndex, toRect);
     slideFraction = 0f;
     applyAllTabStyles(0f, true);
     ValueAnimator anim = ValueAnimator.ofFloat(0f, 1f);
-    anim.setDuration(AppMotion.TAB_SLIDE_MS);
+    anim.setDuration(true ? AppMotion.PLAY_TAB_MS : AppMotion.TAB_SLIDE_MS);
     anim.setInterpolator(AppMotion.PRECISION_OUT);
     anim.addUpdateListener(
         a -> {
@@ -564,8 +760,16 @@ final class SlidingTabBar extends LinearLayout {
       boolean isSelected = indicatorVisible && i == selectedIndex;
       int selColor = selectedColorFor(i);
 
+      boolean sliding = true && t < 1f && startEmphasis.length == tabs.length;
+      float level = isSelected ? 1f : 0f;
+      if (sliding) {
+        level = indicatorVisible ? lerp(startEmphasis[i], level, t) : 0f;
+        emphasis[i] = level;
+      }
       int color;
-      if (!indicatorVisible) {
+      if (sliding) {
+        color = (int) colorEval.evaluate(level, unselColor, selColor);
+      } else if (!indicatorVisible) {
         color = unselColor;
       } else if (i == selectedIndex && fromIndex != selectedIndex && t < 1f) {
         color = (int) colorEval.evaluate(t, unselColor, selColor);
@@ -578,7 +782,40 @@ final class SlidingTabBar extends LinearLayout {
       if (updateStructure) {
         tab.setSelected(isSelected);
         AppStyle.setTypeface(tab, isSelected ? selectedTypeface() : unselectedTypeface());
-        if (variant == Variant.EXPORT_RAIL && rawLabels[i].indexOf('\n') > 0) {
+        if (true
+            && variant == Variant.SCROLL_PILLS
+            && i == iconOnlyIndex) {
+          int resId = isSelected ? iconOnlySelectedRes : iconOnlyUnselectedRes;
+          int iconColor = isSelected ? selColor : unselColor;
+          int sz = dp(iconOnlySizeDp > 0 ? iconOnlySizeDp : 17);
+          Drawable icon = getContext().getDrawable(resId);
+          if (icon != null) {
+            icon = icon.mutate();
+            icon.setTint(iconColor);
+            LayerDrawable layer =
+                new LayerDrawable(new Drawable[] {new ColorDrawable(Color.TRANSPARENT), icon});
+            layer.setLayerSize(1, sz, sz);
+            layer.setLayerGravity(1, Gravity.CENTER);
+            tab.setBackground(
+                new RippleDrawable(
+                    ColorStateList.valueOf(AppStyle.RIPPLE),
+                    layer,
+                    AppStyle.shape(getContext(), Color.WHITE, 17f, false)));
+          }
+          tab.setForeground(null);
+          tab.setText("");
+        } else if (true
+            && variant == Variant.DOCK
+            && itemIcons != null
+            && i < itemIcons.length
+            && itemIcons[i] != 0) {
+          tab.setTextColor((int) colorEval.evaluate(level, unselColor, AppStyle.INK));
+          tab.setCompoundDrawablesRelative(
+              null,
+              AppStyle.inlineVectorIcon(getContext(), itemIcons[i], UiPolishPolicy.ICON_DOCK_DP, color),
+              null,
+              null);
+        } else if (variant == Variant.EXPORT_RAIL && rawLabels[i].indexOf('\n') > 0) {
           styleMultilineExportTab(tab, rawLabels[i], isSelected, color);
         } else if (variant == Variant.SEGMENT && showActiveDot) {
           styleSegmentDotTab(tab, rawLabels[i], isSelected, color);
@@ -588,16 +825,27 @@ final class SlidingTabBar extends LinearLayout {
           tab.setTextColor(color);
         }
       } else {
-        tab.setTextColor(color);
+        if (true
+            && variant == Variant.DOCK
+            && itemIcons != null
+            && i < itemIcons.length
+            && itemIcons[i] != 0) {
+          tab.setTextColor((int) colorEval.evaluate(level, unselColor, AppStyle.INK));
+          android.graphics.drawable.Drawable[] d = tab.getCompoundDrawablesRelative();
+          if (d[1] != null) d[1].setTint(color);
+        } else {
+          tab.setTextColor(color);
+        }
       }
     }
   }
 
   private void styleUnselectedDotTab(
-      TextView tab, String label, boolean selected, int dotColor, int color) {
+      TextView tab, String raw, boolean selected, int dotColor, int color) {
     tab.setTextColor(color);
+    String translated = raw;
     if (selected || dotColor == 0) {
-      tab.setText(label);
+      tab.setText(translated);
       return;
     }
     int dotSize = dp(4);
@@ -605,7 +853,7 @@ final class SlidingTabBar extends LinearLayout {
     dot.setShape(GradientDrawable.OVAL);
     dot.setColor(dotColor);
     dot.setBounds(0, 0, dotSize, dotSize);
-    SpannableStringBuilder styled = new SpannableStringBuilder("  " + label);
+    SpannableStringBuilder styled = new SpannableStringBuilder("  " + translated);
     styled.setSpan(
         new ImageSpan(dot, DynamicDrawableSpan.ALIGN_CENTER),
         0,
@@ -614,10 +862,13 @@ final class SlidingTabBar extends LinearLayout {
     tab.setText(styled);
   }
 
-  private void styleSegmentDotTab(TextView tab, String label, boolean selected, int color) {
+  private GradientDrawable activeDotDrawable;
+
+  private void styleSegmentDotTab(TextView tab, String raw, boolean selected, int color) {
     tab.setTextColor(color);
+    String translated = raw;
     if (!selected) {
-      tab.setText(label);
+      tab.setText(translated);
       return;
     }
     if (activeDotDrawable == null) {
@@ -628,7 +879,7 @@ final class SlidingTabBar extends LinearLayout {
       dot.setBounds(0, 0, dotSize, dotSize);
       activeDotDrawable = dot;
     }
-    SpannableStringBuilder styled = new SpannableStringBuilder("  " + label);
+    SpannableStringBuilder styled = new SpannableStringBuilder("  " + translated);
     styled.setSpan(
         new ImageSpan(activeDotDrawable, DynamicDrawableSpan.ALIGN_CENTER),
         0,
@@ -637,57 +888,77 @@ final class SlidingTabBar extends LinearLayout {
     tab.setText(styled);
   }
 
-  private void styleMultilineExportTab(
-      TextView tab, String label, boolean selected, int titleColor) {
-    int newline = label.indexOf('\n');
+  private float exportSubtitleScale() {
+    return (true && tabs.length >= 4)
+        ? UiPolishPolicy.PLAY_EXPORT_FORMAT_4COL_SUB_SCALE
+        : 0.82f;
+  }
+
+  private void styleMultilineExportTab(TextView tab, String raw, boolean selected, int titleColor) {
+    String translated = raw;
+    int newline = translated.indexOf('\n');
     tab.setTextColor(titleColor);
     if (newline <= 0) {
-      tab.setText(label);
+      tab.setText(translated);
       return;
     }
     // Leave title range unspanned so per-frame setTextColor() smoothly fades title without setText().
     int subColor = selected ? AppStyle.GOLD : AppStyle.MUTED;
-    SpannableStringBuilder styled = new SpannableStringBuilder(label);
+    SpannableStringBuilder styled = new SpannableStringBuilder(translated);
     styled.setSpan(
         new ForegroundColorSpan(subColor),
         newline + 1,
-        label.length(),
+        translated.length(),
         Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
     styled.setSpan(
-        new RelativeSizeSpan(0.82f),
+        new RelativeSizeSpan(exportSubtitleScale()),
         newline + 1,
-        label.length(),
+        translated.length(),
         Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
     tab.setText(styled);
     tab.setFontFeatureSettings("tnum");
   }
 
   @Override
-  protected void onLayout(boolean changed, int l, int t, int r, int b) {
-    super.onLayout(changed, l, t, r, b);
-    if (adaptiveVertical && tabs.length > 0) {
-      int available = (r - l) - getPaddingLeft() - getPaddingRight();
+  protected void onMeasure(int widthSpec, int heightSpec) {
+    // Both export sheets measure the body before fixing the height of the floating card.
+    // Choose the rail orientation in that pass, so a vertical rail reserves all three rows.
+    if (adaptiveVertical
+        && tabs.length > 0
+        && MeasureSpec.getMode(widthSpec) != MeasureSpec.UNSPECIFIED) {
+      int available = MeasureSpec.getSize(widthSpec) - getPaddingLeft() - getPaddingRight();
       if (available > 0) {
-        float widest = 0f;
+        float widestSlot = 0f;
+        float subScale = variant == Variant.EXPORT_RAIL ? exportSubtitleScale() : 1f;
         for (TextView tab : tabs) {
-          for (String line : tab.getText().toString().split("\n")) {
-            widest = Math.max(widest, tab.getPaint().measureText(line) + dp(24));
+          String[] lines = tab.getText().toString().split("\n");
+          float widestLine = 0f;
+          for (int lineIndex = 0; lineIndex < lines.length; lineIndex++) {
+            float scale = (lineIndex > 0 && variant == Variant.EXPORT_RAIL) ? subScale : 1f;
+            widestLine =
+                Math.max(widestLine, tab.getPaint().measureText(lines[lineIndex]) * scale);
           }
+          int horizPad = tab.getPaddingLeft() + tab.getPaddingRight();
+          widestSlot = Math.max(widestSlot, widestLine + horizPad);
         }
-        int desired = widest * tabs.length > available ? VERTICAL : HORIZONTAL;
+        int desired =
+            UiPolishPolicy.exportRailNeedsVertical(widestSlot, 0, tabs.length, available)
+                ? VERTICAL
+                : HORIZONTAL;
         if (getOrientation() != desired) {
-          post(
-              () -> {
-                setOrientation(desired);
-                for (int i = 0; i < tabs.length; i++) {
-                  tabs[i].setLayoutParams(createSlotLayoutParams(i));
-                }
-              });
-          return;
+          setOrientation(desired);
+          for (int i = 0; i < tabs.length; i++) {
+            tabs[i].setLayoutParams(createSlotLayoutParams(i));
+          }
         }
       }
     }
+    super.onMeasure(widthSpec, heightSpec);
+  }
 
+  @Override
+  protected void onLayout(boolean changed, int l, int t, int r, int b) {
+    super.onLayout(changed, l, t, r, b);
     if (selectedIndex < 0 || selectedIndex >= tabs.length) return;
     if (!indicatorReady) {
       indicatorReady = true;
@@ -715,7 +986,26 @@ final class SlidingTabBar extends LinearLayout {
   protected void onDraw(Canvas canvas) {
     super.onDraw(canvas);
     if (!indicatorReady || indRect.isEmpty() || indicatorAlpha <= 0.005f) return;
-    float radius = indicatorCornerRadiusPx();
+    if (opticalIndicator != null) {
+      opticalIndicator.setBounds(
+          Math.round(indRect.left),
+          Math.round(indRect.top),
+          Math.round(indRect.right),
+          Math.round(indRect.bottom));
+      opticalIndicator.setAlpha(Math.round(255f * indicatorAlpha));
+      opticalIndicator.draw(canvas);
+      return;
+    }
+    boolean guardPillEdges =
+        true
+            && (variant == Variant.ACCENT_PILLS || variant == Variant.SCROLL_PILLS);
+    float edgeGuard = guardPillEdges ? 0.5f : 0f;
+    float drawLeft = indRect.left + edgeGuard;
+    float drawTop = indRect.top + edgeGuard;
+    float drawRight = indRect.right - edgeGuard;
+    float drawBottom = indRect.bottom - edgeGuard;
+    if (drawRight <= drawLeft || drawBottom <= drawTop) return;
+    float radius = Math.min(indicatorCornerRadiusPx(), (drawBottom - drawTop) * 0.5f);
     float halfStroke = strokePaint.getStrokeWidth() * 0.5f;
     boolean morphingColor =
         itemAccents != null
@@ -736,16 +1026,16 @@ final class SlidingTabBar extends LinearLayout {
     if (fillAlpha > 0) {
       fillPaint.setColor(fillColor);
       fillPaint.setAlpha(fillAlpha);
-      canvas.drawRoundRect(indRect, radius, radius, fillPaint);
+      canvas.drawRoundRect(drawLeft, drawTop, drawRight, drawBottom, radius, radius, fillPaint);
     }
     if (strokeAlpha > 0 && strokePaint.getStrokeWidth() > 0f) {
       strokePaint.setColor(strokeColor);
       strokePaint.setAlpha(strokeAlpha);
       canvas.drawRoundRect(
-          indRect.left + halfStroke,
-          indRect.top + halfStroke,
-          indRect.right - halfStroke,
-          indRect.bottom - halfStroke,
+          drawLeft + halfStroke,
+          drawTop + halfStroke,
+          drawRight - halfStroke,
+          drawBottom - halfStroke,
           Math.max(0f, radius - halfStroke),
           Math.max(0f, radius - halfStroke),
           strokePaint);

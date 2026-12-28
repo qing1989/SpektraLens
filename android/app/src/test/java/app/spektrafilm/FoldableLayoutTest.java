@@ -67,7 +67,7 @@ public final class FoldableLayoutTest {
     check(FoldableLayout.cropDeckMaxDp(w) == 480, "medium crop 480dp");
     check(FoldableLayout.lightTableDefaultLandscape(w), "medium lighttable landscape");
     check(FoldableLayout.lightTableAddPopup(w), "medium floating add popup");
-    check(FoldableLayout.lightTableAddPopupWidthDp(w) == 232, "medium popup 232dp");
+    check(FoldableLayout.lightTableAddPopupWidthDp(w) == 296, "medium popup 296dp");
     check(FoldableLayout.lightTableContextBarMaxDp(w) == 440, "medium ctx bar 440dp");
     check(FoldableLayout.readingPageMaxDp(w) == 560, "medium reading 560dp");
     check(FoldableLayout.galleryColumns(w) == 4, "medium gallery 4 cols");
@@ -96,7 +96,7 @@ public final class FoldableLayoutTest {
     check(FoldableLayout.cropDeckMaxDp(w) == 520, "expanded crop 520dp");
     check(FoldableLayout.lightTableDefaultLandscape(w), "expanded lighttable landscape");
     check(FoldableLayout.lightTableAddPopup(w), "expanded floating add popup");
-    check(FoldableLayout.lightTableAddPopupWidthDp(w) == 232, "expanded popup 232dp");
+    check(FoldableLayout.lightTableAddPopupWidthDp(w) == 336, "expanded popup 336dp");
     check(FoldableLayout.lightTableContextBarMaxDp(w) == 480, "expanded ctx bar 480dp");
     check(FoldableLayout.readingPageMaxDp(w) == 600, "expanded reading 600dp");
     check(FoldableLayout.galleryColumns(w) == 5, "expanded gallery 5 cols");

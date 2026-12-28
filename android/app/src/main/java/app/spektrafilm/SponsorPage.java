@@ -87,9 +87,10 @@ final class SponsorPage extends FrameLayout {
     setClickable(true);
 
     FrameLayout sheetWrap = new FrameLayout(activity);
-    sheetWrap.setBackground(AppStyle.shape(activity, AppStyle.SURFACE, AppStyle.R_LARGE, true));
+    sheetWrap.setBackground(
+        AppStyle.shape(activity, AppStyle.SURFACE, UiPolishPolicy.PLAY_SHEET_R_DP, true));
     sheetWrap.setClipToOutline(true);
-    MaxHeightScrollView sheet = new MaxHeightScrollView(activity, dp(620));
+    MaxHeightScrollView sheet = new MaxHeightScrollView(activity);
     sheet.setFillViewport(false);
     sheet.setVerticalScrollBarEnabled(false);
     sheet.setOverScrollMode(View.OVER_SCROLL_NEVER);
@@ -122,7 +123,10 @@ final class SponsorPage extends FrameLayout {
 
     LinearLayout facts = vertical();
     facts.setPadding(dp(16), dp(3), dp(16), dp(3));
-    AppStyle.surface(facts, AppStyle.CONTROL, AppStyle.R_MEDIUM, true);
+    facts.setBackground(
+        AppStyle.playOpticalCardShell(activity, UiPolishPolicy.PLAY_SETTINGS_CARD_R_DP));
+    facts.setClipToOutline(true);
+    AppStyle.applyPlayElevation(facts, 1.25f, 3f);
     fact(facts, "完全自愿", "不影响功能，也不解锁内容");
     divider(facts);
     fact(facts, "隐私优先", "App 不读取、保存或上传付款信息");
@@ -175,9 +179,12 @@ final class SponsorPage extends FrameLayout {
 
     LinearLayout header = new LinearLayout(activity);
     header.setGravity(Gravity.CENTER_VERTICAL);
-    header.setPadding(dp(16), dp(8), dp(16), dp(8));
-    ImageButton back =
-        AppStyle.iconButton(activity, R.drawable.ic_ui_back, "返回赞助说明", AppStyle.INK);
+    header.setPadding(dp(13), dp(6), dp(13), dp(6));
+    header.setClipChildren(false);
+    header.setClipToPadding(false);
+    TextView back = new TextView(activity);
+    back.setContentDescription("返回赞助说明");
+    AppStyle.stylePlayOpticalCircleButton(back, R.drawable.ic_ui_back, 18, AppStyle.INK, 3);
     back.setOnClickListener(view -> showIntro());
     header.addView(back, new LinearLayout.LayoutParams(dp(44), dp(44)));
 
@@ -467,11 +474,8 @@ final class SponsorPage extends FrameLayout {
   }
 
   private final class MaxHeightScrollView extends ScrollView {
-    private final int preferredMinimumHeight;
-
-    MaxHeightScrollView(Activity context, int preferredMinimumHeight) {
+    MaxHeightScrollView(Activity context) {
       super(context);
-      this.preferredMinimumHeight = preferredMinimumHeight;
     }
 
     @Override
@@ -483,10 +487,6 @@ final class SponsorPage extends FrameLayout {
       int viewport = getResources().getDisplayMetrics().heightPixels - dp(36);
       int maximum = Math.max(dp(120), Math.min(available, viewport));
       super.onMeasure(widthSpec, MeasureSpec.makeMeasureSpec(maximum, MeasureSpec.AT_MOST));
-      int minimum = Math.min(preferredMinimumHeight, maximum);
-      if (getMeasuredHeight() < minimum) {
-        setMeasuredDimension(getMeasuredWidth(), minimum);
-      }
     }
   }
 }

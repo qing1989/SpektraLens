@@ -2,6 +2,8 @@
 // Copyright (c) 2026 SpektraLens contributors. See NOTICE for upstream attribution.
 package app.spektrafilm;
 
+import android.animation.Animator;
+import android.animation.AnimatorListenerAdapter;
 import android.animation.ArgbEvaluator;
 import android.animation.ValueAnimator;
 import android.annotation.SuppressLint;
@@ -11,12 +13,12 @@ import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.RectF;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.InsetDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
 import android.view.View;
 import android.widget.FrameLayout;
-import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.SeekBar;
@@ -26,8 +28,8 @@ import java.util.Locale;
 /**
  * Full-screen Precision Instrument crop page launched from the editor action bar.
  * Top bar strictly centers「裁切」on the 50% screen axis with「取消 / 完成」flanking it;
- * bottom deck combines 90° rotate, horizontal flip, reset, a horizontally scrollable 7-aspect
- * ratio rail, and straighten slider linked to a 9×9 fine optical calibration grid.
+ * bottom deck combines 90° rotate, horizontal flip, reset, sliding 6-aspect ratio rail,
+ * and straighten slider linked to a 9×9 fine optical calibration grid.
  */
 @SuppressLint("ViewConstructor")
 final class CropPage extends LinearLayout {
@@ -47,15 +49,16 @@ final class CropPage extends LinearLayout {
   private final int fullWidth, fullHeight;
   private final float originalAspect;
   private final TextView dimPill, angleValue;
-  private final TextView[] ratioChips = new TextView[RATIO_LABELS.length];
-  private final LinearLayout ratioRow;
-  private final HorizontalScrollView ratioScroll;
+  private final SlidingTabBar ratioBar;
   private final AdjustmentSeekBar angleBar;
   private final FrameLayout deckHost;
   private final View flipBtn, resetBtn;
+  private TextView confirmTitle;
   private final ArgbEvaluator angleColorEval = new ArgbEvaluator();
   private ValueAnimator angleHighlightAnim;
   private float angleActive;
+  private int anglePillFillColor, anglePillStrokeColor;
+  private float currentAngleDeg;
   private int selectedRatioIndex = 0;
 
   CropPage(
@@ -78,12 +81,18 @@ final class CropPage extends LinearLayout {
         previewBitmap != null && previewBitmap.getHeight() > 0
             ? previewBitmap.getWidth() / (float) previewBitmap.getHeight()
             : this.fullWidth / (float) this.fullHeight;
+    this.currentAngleDeg = initialAngleDeg;
+    boolean play = true;
 
     setOrientation(VERTICAL);
     setBackgroundColor(AppStyle.BG);
     setTag("crop.page");
     setAccessibilityPaneTitle("裁切");
     setClickable(true);
+    if (play) {
+      setClipChildren(false);
+      setClipToPadding(false);
+    }
 
     cropView =
         new CropEditor(
@@ -96,9 +105,60 @@ final class CropPage extends LinearLayout {
             initialAngleDeg);
     cropView.setTag("crop.editor");
 
+    // Direct edition keeps top bar (取消 | 裁切 | 完成). Play Open-Air hides top bar and moves
+    // cancel/confirm into the centered 326dp bottom confirmation capsule so canvas reaches ~66%.
+    if (!play) {
+      FrameLayout topBar = new FrameLayout(activity);
+      topBar.setPadding(dp(12), dp(6), dp(12), dp(6));
+
+      TextView cancel = text("取消", AppStyle.TYPE_BODY, AppStyle.MUTED);
+      cancel.setTag("crop.cancel");
+      cancel.setContentDescription("取消");
+      cancel.setGravity(Gravity.CENTER);
+      cancel.setPadding(dp(12), 0, dp(12), 0);
+      AppStyle.pillAction(cancel, AppStyle.MUTED, Color.TRANSPARENT);
+      AppStyle.setTypeface(cancel, AppStyle.FONT_MEDIUM);
+      topBar.addView(
+          cancel, new FrameLayout.LayoutParams(-2, dp(42), Gravity.START | Gravity.CENTER_VERTICAL));
+      cancel.setOnClickListener(v -> listener.onCancel());
+
+      TextView title = text("裁切", AppStyle.TYPE_TITLE, AppStyle.INK);
+      title.setGravity(Gravity.CENTER);
+      AppStyle.setTypeface(title, AppStyle.FONT_BOLD);
+      title.setAccessibilityHeading(true);
+      FrameLayout.LayoutParams titleParams =
+          new FrameLayout.LayoutParams(-1, dp(42), Gravity.CENTER);
+      titleParams.leftMargin = titleParams.rightMargin = dp(92);
+      topBar.addView(title, titleParams);
+
+      TextView done = text("完成", AppStyle.TYPE_BODY, AppStyle.ON_PRIMARY);
+      done.setTag("crop.done");
+      done.setGravity(Gravity.CENTER);
+      done.setPadding(dp(14), 0, dp(14), 0);
+      AppStyle.action(done, AppStyle.ON_PRIMARY, AppStyle.PRIMARY, 10f);
+      AppStyle.setTypeface(done, AppStyle.FONT_BOLD);
+      topBar.addView(
+          done, new FrameLayout.LayoutParams(-2, dp(34), Gravity.END | Gravity.CENTER_VERTICAL));
+      done.setOnClickListener(
+          v ->
+              listener.onApply(
+                  cropView.value(),
+                  cropView.turns(),
+                  cropView.flipH(),
+                  cropView.flipV(),
+                  cropView.angleDeg()));
+
+      addView(topBar, new LayoutParams(-1, dp(50)));
+    }
+
     // Center crop stage + live output dimensions pill
     FrameLayout stage = new FrameLayout(activity);
-    stage.setBackgroundColor(AppStyle.STAGE_BG);
+    if (play) {
+      stage.setBackgroundColor(Color.TRANSPARENT);
+      stage.setClipToOutline(false);
+    } else {
+      stage.setBackgroundColor(AppStyle.STAGE_BG);
+    }
     stage.addView(cropView, new FrameLayout.LayoutParams(-1, -1));
 
     dimPill = text("", AppStyle.TYPE_MICRO, AppStyle.NOTICE_INK);
@@ -106,68 +166,58 @@ final class CropPage extends LinearLayout {
     AppStyle.setNumericTypeface(dimPill);
     dimPill.setGravity(Gravity.CENTER);
     dimPill.setPadding(dp(12), dp(5), dp(12), dp(5));
-    GradientDrawable pillBg = AppStyle.shape(activity, AppStyle.NOTICE_BG, 7f, false);
-    pillBg.setStroke(Math.max(1, dp(.75f)), 0x26ffffff);
+    GradientDrawable pillBg =
+        AppStyle.shape(activity, play ? 0xd4121216 : AppStyle.NOTICE_BG, play ? 14f : 7f, false);
+    pillBg.setStroke(Math.max(1, dp(.75f)), play ? 0x38ffffff : 0x26ffffff);
     dimPill.setBackground(pillBg);
     FrameLayout.LayoutParams pillParams =
         new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
     pillParams.bottomMargin = dp(10);
     stage.addView(dimPill, pillParams);
 
-    addView(stage, new LayoutParams(-1, 0, 1));
+    LayoutParams stageLp = new LayoutParams(-1, 0, 1);
+    if (play) stageLp.setMargins(0, 0, 0, dp(4));
+    addView(stage, stageLp);
 
-    // Bottom Precision Instrument control deck: cancel/confirm dock on top, controls below.
+    // Bottom control deck (open-air zero box in Play; surface card in Direct)
     LinearLayout deck = new LinearLayout(activity);
     deck.setOrientation(VERTICAL);
-    deck.setBackgroundColor(AppStyle.BG);
-    deck.setPadding(dp(16), dp(8), dp(16), dp(16));
-
-    View topHairline = new View(activity);
-    topHairline.setBackgroundColor(AppStyle.OUTLINE);
-    addView(topHairline, new LayoutParams(-1, Math.max(1, dp(.75f))));
-
-
-    // Row 2 control created before Row 1 so resetBtn can reference final ratioRow cleanly.
-    ratioRow = new LinearLayout(activity);
-    ratioRow.setOrientation(HORIZONTAL);
-    ratioRow.setGravity(Gravity.CENTER_VERTICAL);
-    for (int i = 0; i < RATIO_LABELS.length; i++) {
-      final int idx = i;
-      TextView chip = text(RATIO_LABELS[i], AppStyle.TYPE_MICRO, AppStyle.MUTED);
-      chip.setGravity(Gravity.CENTER);
-      chip.setSingleLine(true);
-      chip.setClickable(true);
-      chip.setFocusable(true);
-      chip.setOnClickListener(
-          v -> {
-            selectedRatioIndex = idx;
-            updateRatioChips();
-            cropView.ratio(aspectForIndex(idx));
-            updateDimensions();
-            revealRatioTab(idx);
-          });
-      ratioChips[i] = chip;
-      LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(dp(56), -1);
-      if (i > 0) cp.leftMargin = dp(5);
-      ratioRow.addView(chip, cp);
+    if (play) {
+      deck.setBackground(null);
+      deck.setClipChildren(false);
+      deck.setClipToPadding(false);
+      deck.setPadding(dp(14), dp(10), dp(14), dp(8));
+    } else {
+      deck.setBackgroundColor(AppStyle.SURFACE);
+      deck.setPadding(dp(16), dp(12), dp(16), dp(18));
+      View topHairline = new View(activity);
+      topHairline.setBackgroundColor(AppStyle.OUTLINE);
+      addView(topHairline, new LayoutParams(-1, Math.max(1, dp(.75f))));
     }
-    ratioScroll = new HorizontalScrollView(activity);
-    ratioScroll.setTag("crop.ratio.scroll");
-    ratioScroll.setClipToPadding(false);
-    ratioScroll.setFillViewport(false);
-    AppStyle.hideScrollBars(ratioScroll);
-    ratioScroll.addView(
-        ratioRow, new FrameLayout.LayoutParams(minRatioRowWidth(), dp(34)));
-    ratioScroll.addOnLayoutChangeListener(
-        (v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
-          updateRatioRowWidth();
-          if (right - left != oldRight - oldLeft) revealRatioTab(selectedRatioIndex);
+
+    // Row 2 control created before Row 1 so resetBtn can reference final ratioBar cleanly.
+    ratioBar = new SlidingTabBar(activity, SlidingTabBar.Variant.ACCENT_PILLS);
+    ratioBar.setAutoSizeRangeSp(8, AppStyle.TYPE_MICRO);
+    ratioBar.setItemWeights(new float[] {0.95f, 1.15f, 0.85f, 0.85f, 0.85f, 0.95f, 1.15f});
+    ratioBar.setItems(
+        RATIO_LABELS,
+        selectedRatioIndex,
+        idx -> {
+          if (selectedRatioIndex == idx) return;
+          selectedRatioIndex = idx;
+          ratioBar.select(idx, true);
+          cropView.ratio(aspectForIndex(idx));
+          updateDimensions();
         });
 
     // Row 1: 旋转 90° | 水平翻转 | 重置构图
     LinearLayout actionsRow = new LinearLayout(activity);
     actionsRow.setOrientation(HORIZONTAL);
     actionsRow.setGravity(Gravity.CENTER_VERTICAL);
+    if (play) {
+      actionsRow.setClipChildren(false);
+      actionsRow.setClipToPadding(false);
+    }
     View rotateBtn =
         actionChip(
             R.drawable.ic_crop_rotate,
@@ -196,8 +246,7 @@ final class CropPage extends LinearLayout {
             AppStyle.INK,
             () -> {
               selectedRatioIndex = 0;
-              updateRatioChips();
-              ratioScroll.smoothScrollTo(0, 0);
+              ratioBar.select(0, true);
               cropView.resetAll();
               syncAngleSlider(0f, true);
               updateDimensions();
@@ -205,34 +254,57 @@ final class CropPage extends LinearLayout {
     rotateBtn.setTag("crop.rotate");
     flipBtn.setTag("crop.flip");
     resetBtn.setTag("crop.reset");
-    actionsRow.addView(rotateBtn, new LayoutParams(0, dp(38), 1));
-    LayoutParams midP = new LayoutParams(0, dp(38), 1);
+    int actH = dp(play ? 36 : 38);
+    actionsRow.addView(rotateBtn, new LayoutParams(0, actH, 1));
+    LayoutParams midP = new LayoutParams(0, actH, 1);
     midP.leftMargin = dp(8);
     actionsRow.addView(flipBtn, midP);
-    LayoutParams endP = new LayoutParams(0, dp(38), 1);
-    endP.leftMargin = dp(8);
-    actionsRow.addView(resetBtn, endP);
-    deck.addView(actionsRow, new LayoutParams(-1, -2));
-
-    // Row 2: 7 aspect ratio chips; scroll horizontally only when the row cannot fit.
-    LayoutParams ratioRowParams = new LayoutParams(-1, dp(34));
-    ratioRowParams.topMargin = dp(10);
-    deck.addView(ratioScroll, ratioRowParams);
+    if (!play) {
+      LayoutParams endP = new LayoutParams(0, actH, 1);
+      endP.leftMargin = dp(8);
+      actionsRow.addView(resetBtn, endP);
+    }
+    if (play) {
+      // Play Open-Air order matches Board 03: Ratio row -> Actions row -> Inline Straightener -> 326dp Confirm Capsule.
+      LayoutParams ratioRowParams = new LayoutParams(-1, dp(32));
+      deck.addView(ratioBar, ratioRowParams);
+      LayoutParams actRowLp = new LayoutParams(-1, -2);
+      actRowLp.topMargin = dp(12);
+      deck.addView(actionsRow, actRowLp);
+    } else {
+      deck.addView(actionsRow, new LayoutParams(-1, -2));
+      LayoutParams ratioRowParams = new LayoutParams(-1, dp(30));
+      ratioRowParams.topMargin = dp(10);
+      deck.addView(ratioBar, ratioRowParams);
+    }
 
     // Row 3: Straighten vernier slider (-45° .. +45°, step 0.1°)
-    LinearLayout angleHead = new LinearLayout(activity);
-    angleHead.setOrientation(HORIZONTAL);
-    angleHead.setGravity(Gravity.CENTER_VERTICAL);
-    LayoutParams ahParams = new LayoutParams(-1, -2);
-    ahParams.topMargin = dp(12);
-    TextView angleLabel = text("拉直", AppStyle.TYPE_BODY, AppStyle.INK);
-    AppStyle.setTypeface(angleLabel, AppStyle.FONT_MEDIUM);
-    angleHead.addView(angleLabel, new LayoutParams(0, -2, 1));
     angleValue = text(formatAngle(initialAngleDeg), AppStyle.TYPE_LABEL, AppStyle.VALUE);
-    AppStyle.setNumericTypeface(angleValue);
-    AppStyle.setTypeface(angleValue, AppStyle.FONT_SEMIBOLD);
-    angleHead.addView(angleValue, new LayoutParams(-2, -2));
-    deck.addView(angleHead, ahParams);
+    if (play) {
+      AppStyle.setNumericTypeface(angleValue, AppStyle.FONT_SEMIBOLD);
+      angleValue.setGravity(Gravity.CENTER);
+      angleValue.setSingleLine(true);
+      angleValue.setMinWidth(dp(48));
+      angleValue.setPadding(dp(8), dp(2.5f), dp(8), dp(2.5f));
+      boolean angleEdited = Math.abs(initialAngleDeg) >= 0.05f;
+      anglePillFillColor = AppStyle.playSliderValueFill(angleEdited, false);
+      anglePillStrokeColor = AppStyle.playSliderValueStroke(angleEdited, false);
+      angleValue.setBackground(AppStyle.playSliderValuePill(activity, angleEdited, false));
+      angleValue.setTextColor(AppStyle.playSliderValueInk(angleEdited, false));
+    } else {
+      LinearLayout angleHead = new LinearLayout(activity);
+      angleHead.setOrientation(HORIZONTAL);
+      angleHead.setGravity(Gravity.CENTER_VERTICAL);
+      LayoutParams ahParams = new LayoutParams(-1, -2);
+      ahParams.topMargin = dp(12);
+      TextView angleLabel = text("拉直", AppStyle.TYPE_BODY, AppStyle.INK);
+      AppStyle.setTypeface(angleLabel, AppStyle.FONT_MEDIUM);
+      angleHead.addView(angleLabel, new LayoutParams(0, -2, 1));
+      AppStyle.setNumericTypeface(angleValue);
+      AppStyle.setTypeface(angleValue, AppStyle.FONT_SEMIBOLD);
+      angleHead.addView(angleValue, new LayoutParams(-2, -2));
+      deck.addView(angleHead, ahParams);
+    }
 
     angleBar =
         new AdjustmentSeekBar(
@@ -262,8 +334,11 @@ final class CropPage extends LinearLayout {
           public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
             if (!fromUser) return;
             float deg = Math.round((progress - 450)) / 10f;
+            currentAngleDeg = deg;
             angleValue.setText(formatAngle(deg));
+            updateAngleValuePill(Math.abs(deg) >= 0.05f, angleActive > 0.5f);
             cropView.setAngle(deg, false);
+            updateDimensions();
           }
 
           @Override
@@ -272,66 +347,104 @@ final class CropPage extends LinearLayout {
           @Override
           public void onStopTrackingTouch(SeekBar bar) {}
         });
-    LayoutParams barParams = new LayoutParams(-1, dp(AppStyle.TOUCH_MIN));
-    deck.addView(angleBar, barParams);
+    if (play) {
+      LinearLayout inlineAngle = new LinearLayout(activity);
+      inlineAngle.setOrientation(HORIZONTAL);
+      inlineAngle.setGravity(Gravity.CENTER_VERTICAL);
+      TextView angleLbl = text("拉直", AppStyle.TYPE_LABEL, AppStyle.INK);
+      AppStyle.setTypeface(angleLbl, AppStyle.FONT_MEDIUM);
+      angleLbl.setSingleLine(true);
+      LayoutParams lblLp = new LayoutParams(-2, -2);
+      lblLp.setMarginEnd(dp(8));
+      inlineAngle.addView(angleLbl, lblLp);
+      inlineAngle.addView(angleBar, new LayoutParams(0, dp(36), 1f));
+      LayoutParams valLp = new LayoutParams(-2, -2);
+      valLp.setMarginStart(dp(6));
+      inlineAngle.addView(angleValue, valLp);
+      LayoutParams iaLp = new LayoutParams(-1, -2);
+      iaLp.topMargin = dp(12);
+      deck.addView(inlineAngle, iaLp);
 
-    // Same position as the editor's 5-tab dock: cancel | 裁切与拉直 | confirm.
-    FrameLayout confirmDock = new FrameLayout(activity);
-    confirmDock.setBackground(
-        AppStyle.shape(activity, AppStyle.EDITOR_TABS_BG, 14f, true));
-    confirmDock.setClipToOutline(true);
-    confirmDock.setPadding(dp(6), dp(4), dp(6), dp(4));
+      // Centered 326dp floating glass confirmation capsule matching the 5-Tab Editor Dock!
+      FrameLayout confirmCapsule = new FrameLayout(activity);
+      confirmCapsule.setBackground(
+          AppStyle.playNavDockShell(activity, UiPolishPolicy.PLAY_EDITOR_DOCK_OUTER_R_DP));
+      confirmCapsule.setClipToOutline(true);
+      AppStyle.applyPlayElevation(confirmCapsule, 3f, 8f);
+      confirmCapsule.setPadding(dp(9), 0, dp(9), 0);
 
-    TextView cancel = text("取消", AppStyle.TYPE_BODY, AppStyle.MUTED);
-    cancel.setTag("crop.cancel");
-    cancel.setGravity(Gravity.CENTER);
-    cancel.setSingleLine(true);
-    AppStyle.setTypeface(cancel, AppStyle.FONT_MEDIUM);
-    cancel.setOnClickListener(v -> listener.onCancel());
-    confirmDock.addView(
-        cancel, new FrameLayout.LayoutParams(-2, dp(44), Gravity.START | Gravity.CENTER_VERTICAL));
+      TextView cancelCircle = text("", AppStyle.TYPE_BODY, AppStyle.INK);
+      cancelCircle.setTag("crop.cancel");
+      cancelCircle.setContentDescription("取消");
+      AppStyle.stylePlayOpticalCircleButton(
+          cancelCircle, R.drawable.ic_ui_close, 16, 18f, AppStyle.INK, 0);
+      cancelCircle.setOnClickListener(v -> listener.onCancel());
+      confirmCapsule.addView(
+          cancelCircle,
+          new FrameLayout.LayoutParams(
+              dp(38), dp(38), Gravity.START | Gravity.CENTER_VERTICAL));
 
-    TextView confirmTitle = text("裁切与拉直", AppStyle.TYPE_BODY, AppStyle.INK);
-    confirmTitle.setGravity(Gravity.CENTER);
-    confirmTitle.setSingleLine(true);
-    AppStyle.setTypeface(confirmTitle, AppStyle.FONT_SEMIBOLD);
-    confirmTitle.setAccessibilityHeading(true);
-    FrameLayout.LayoutParams titleParams =
-        new FrameLayout.LayoutParams(-1, dp(44), Gravity.CENTER);
-    titleParams.leftMargin = titleParams.rightMargin = dp(64);
-    confirmDock.addView(confirmTitle, titleParams);
+      confirmTitle = text("裁剪与拉直", AppStyle.TYPE_BODY, AppStyle.INK);
+      AppStyle.setTypeface(confirmTitle, AppStyle.FONT_SEMIBOLD);
+      confirmTitle.setGravity(Gravity.CENTER);
+      confirmTitle.setSingleLine(true);
+      confirmCapsule.addView(
+          confirmTitle, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
 
-    TextView done = text("完成", AppStyle.TYPE_BODY, AppStyle.ON_PRIMARY);
-    done.setTag("crop.done");
-    done.setGravity(Gravity.CENTER);
-    done.setSingleLine(true);
-    done.setPadding(dp(14), 0, dp(14), 0);
-    AppStyle.action(done, AppStyle.ON_PRIMARY, AppStyle.PRIMARY, 10f);
-    AppStyle.setTypeface(done, AppStyle.FONT_BOLD);
-    done.setOnClickListener(
-        v ->
-            listener.onApply(
-                cropView.value(),
-                cropView.turns(),
-                cropView.flipH(),
-                cropView.flipV(),
-                cropView.angleDeg()));
-    confirmDock.addView(
-        done, new FrameLayout.LayoutParams(-2, dp(36), Gravity.END | Gravity.CENTER_VERTICAL));
+      // Keep rotate and flip stationary when the first edit makes reset available.
+      FrameLayout.LayoutParams resetLp = new FrameLayout.LayoutParams(-1, dp(44), Gravity.CENTER);
+      resetLp.leftMargin = resetLp.rightMargin = dp(46);
+      confirmCapsule.addView(resetBtn, resetLp);
 
-    FrameLayout confirmHost = new FrameLayout(activity);
-    confirmHost.addView(confirmDock, new FrameLayout.LayoutParams(-1, dp(52)));
-    LayoutParams confirmHostLp = new LayoutParams(-1, dp(52));
-    confirmHostLp.topMargin = dp(4);
-    confirmHostLp.bottomMargin = dp(10);
-    deck.addView(confirmHost, confirmHostLp);
+      ImageView doneCircle = new ImageView(activity);
+      doneCircle.setTag("crop.done");
+      doneCircle.setContentDescription("完成");
+      doneCircle.setClickable(true);
+      doneCircle.setFocusable(true);
+      doneCircle.setImageResource(R.drawable.ic_material_check);
+      doneCircle.setImageTintList(ColorStateList.valueOf(AppStyle.ON_PRIMARY));
+      doneCircle.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+      doneCircle.setPadding(dp(9), dp(9), dp(9), dp(9));
+      GradientDrawable doneFill = AppStyle.shape(activity, AppStyle.PRIMARY, 19f, false);
+      GradientDrawable doneMask = AppStyle.shape(activity, Color.WHITE, 19f, false);
+      doneCircle.setBackground(
+          new RippleDrawable(ColorStateList.valueOf(AppStyle.RIPPLE), doneFill, doneMask));
+      doneCircle.setOnClickListener(
+          v ->
+              listener.onApply(
+                  cropView.value(),
+                  cropView.turns(),
+                  cropView.flipH(),
+                  cropView.flipV(),
+                  cropView.angleDeg()));
+      confirmCapsule.addView(
+          doneCircle,
+          new FrameLayout.LayoutParams(
+              dp(38), dp(38), Gravity.END | Gravity.CENTER_VERTICAL));
+
+      int dockW = dp(UiPolishPolicy.editorDockWidthDp(FoldableUi.windowWidthDp(activity)));
+      LayoutParams capLp =
+          new LayoutParams(dockW, dp(UiPolishPolicy.PLAY_EDITOR_DOCK_H_DP));
+      capLp.gravity = Gravity.CENTER_HORIZONTAL;
+      capLp.topMargin = dp(14);
+      capLp.bottomMargin = dp(14);
+      deck.addView(confirmCapsule, capLp);
+    } else {
+      LayoutParams barParams = new LayoutParams(-1, dp(AppStyle.TOUCH_MIN));
+      deck.addView(angleBar, barParams);
+    }
 
     deckHost = FoldableUi.wrapCenteredMaxWidth(activity, deck, FoldableLayout::cropDeckMaxDp);
-    deckHost.setBackgroundColor(AppStyle.BG);
+    if (play) {
+      deckHost.setBackgroundColor(Color.TRANSPARENT);
+      deckHost.setClipChildren(false);
+      deckHost.setClipToPadding(false);
+    } else {
+      deckHost.setBackgroundColor(AppStyle.SURFACE);
+    }
     addView(deckHost, new LayoutParams(-1, -2));
 
     cropView.setOnChangeListener(this::updateDimensions);
-    updateRatioChips();
     updateDimensions();
   }
 
@@ -362,6 +475,7 @@ final class CropPage extends LinearLayout {
     animate().cancel();
     deckHost.animate().cancel();
     cropView.cancelAnimations();
+    ratioBar.cancelAnimations();
     if (angleHighlightAnim != null) {
       angleHighlightAnim.cancel();
       angleHighlightAnim = null;
@@ -387,8 +501,54 @@ final class CropPage extends LinearLayout {
 
   private void animateAngleValueActive(boolean active) {
     if (angleHighlightAnim != null) {
-      angleHighlightAnim.cancel();
+      ValueAnimator prev = angleHighlightAnim;
       angleHighlightAnim = null;
+      prev.cancel();
+    }
+    boolean edited = Math.abs(currentAngleDeg) >= 0.05f;
+    if (true
+        && angleValue.getBackground() instanceof GradientDrawable bg) {
+      float startActive = angleActive;
+      float endActive = active ? 1f : 0f;
+      if (!AppMotion.enabled()) {
+        angleActive = endActive;
+        updateAngleValuePill(edited, active);
+        return;
+      }
+      int strokePx = Math.max(1, dp(.75f));
+      int startInk = angleValue.getCurrentTextColor();
+      int endInk = AppStyle.playSliderValueInk(edited, active);
+      int startFill = anglePillFillColor;
+      int endFill = AppStyle.playSliderValueFill(edited, active);
+      int startStroke = anglePillStrokeColor;
+      int endStroke = AppStyle.playSliderValueStroke(edited, active);
+      ValueAnimator anim = ValueAnimator.ofFloat(0f, 1f);
+      anim.setDuration(AppMotion.SLIDER_ACTIVE_MS);
+      anim.setInterpolator(AppMotion.PRECISION_OUT);
+      anim.addUpdateListener(
+          a -> {
+            float frac = (float) a.getAnimatedValue();
+            angleActive = startActive + (endActive - startActive) * frac;
+            angleValue.setTextColor((int) angleColorEval.evaluate(frac, startInk, endInk));
+            anglePillFillColor = (int) angleColorEval.evaluate(frac, startFill, endFill);
+            anglePillStrokeColor = (int) angleColorEval.evaluate(frac, startStroke, endStroke);
+            bg.setColor(anglePillFillColor);
+            bg.setStroke(strokePx, anglePillStrokeColor);
+          });
+      anim.addListener(
+          new AnimatorListenerAdapter() {
+            @Override
+            public void onAnimationEnd(Animator animation) {
+              if (angleHighlightAnim == animation) {
+                angleHighlightAnim = null;
+                angleActive = endActive;
+                updateAngleValuePill(Math.abs(currentAngleDeg) >= 0.05f, active);
+              }
+            }
+          });
+      angleHighlightAnim = anim;
+      anim.start();
+      return;
     }
     float target = active ? 1f : 0f;
     angleValue.setPivotX(angleValue.getWidth());
@@ -417,74 +577,22 @@ final class CropPage extends LinearLayout {
     anim.start();
   }
 
+  private void updateAngleValuePill(boolean edited, boolean active) {
+    if (!true) return;
+    anglePillFillColor = AppStyle.playSliderValueFill(edited, active);
+    anglePillStrokeColor = AppStyle.playSliderValueStroke(edited, active);
+    if (angleValue.getBackground() instanceof GradientDrawable bg) {
+      AppStyle.stylePlaySliderValuePill(bg, edited, active, Math.max(1, dp(.75f)));
+    }
+    angleValue.setTextColor(AppStyle.playSliderValueInk(edited, active));
+  }
+
   void navigateBack() {
     listener.onCancel();
   }
 
   void finishPendingTapOutside(float rawX, float rawY) {
     if (angleBar != null) angleBar.finishPendingTapOutside(rawX, rawY);
-  }
-
-  private void revealRatioTab(int index) {
-    ratioScroll.post(
-        () -> {
-          if (index < 0 || index >= ratioChips.length) return;
-          View tab = ratioChips[index];
-          int viewport = ratioScroll.getWidth();
-          if (viewport <= 0) return;
-          int target = ratioScroll.getScrollX();
-          if (tab.getLeft() < target) {
-            target = tab.getLeft();
-          } else if (tab.getRight() > target + viewport) {
-            target = tab.getRight() - viewport;
-          }
-          target = Math.max(0, Math.min(target, ratioRow.getWidth() - viewport));
-          if (target != ratioScroll.getScrollX()) ratioScroll.smoothScrollTo(target, 0);
-        });
-  }
-
-  private int minRatioRowWidth() {
-    return dp(56) * RATIO_LABELS.length + dp(5) * (RATIO_LABELS.length - 1);
-  }
-
-  private void updateRatioRowWidth() {
-    int viewport = ratioScroll.getWidth();
-    if (viewport <= 0) return;
-    int gap = dp(5) * (RATIO_LABELS.length - 1);
-    int chipWidth = Math.max(dp(56), (viewport - gap) / RATIO_LABELS.length);
-    int rowWidth = chipWidth * RATIO_LABELS.length + gap;
-    FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) ratioRow.getLayoutParams();
-    if (lp == null) return;
-    if (lp.width != rowWidth) {
-      lp.width = rowWidth;
-      ratioRow.setLayoutParams(lp);
-    }
-    for (TextView chip : ratioChips) {
-      LinearLayout.LayoutParams cp = (LinearLayout.LayoutParams) chip.getLayoutParams();
-      if (cp.width != chipWidth) {
-        cp.width = chipWidth;
-        chip.setLayoutParams(cp);
-      }
-    }
-  }
-
-  private void updateRatioChips() {
-    for (int i = 0; i < ratioChips.length; i++) {
-      boolean active = i == selectedRatioIndex;
-      TextView chip = ratioChips[i];
-      chip.setSelected(active);
-      chip.setTextColor(active ? AppStyle.GOLD : AppStyle.MUTED);
-      AppStyle.setTypeface(chip, active ? AppStyle.FONT_SEMIBOLD : AppStyle.FONT_MEDIUM);
-      GradientDrawable bg =
-          AppStyle.shape(
-              activity, active ? AppStyle.ACCENT_SOFT : AppStyle.CONTROL, AppStyle.R_SMALL, false);
-      if (active) bg.setStroke(Math.max(1, dp(.85f)), AppStyle.GOLD);
-      chip.setBackground(
-          new RippleDrawable(
-              ColorStateList.valueOf(AppStyle.RIPPLE),
-              bg,
-              AppStyle.shape(activity, Color.WHITE, AppStyle.R_SMALL, false)));
-    }
   }
 
   private float aspectForIndex(int index) {
@@ -507,10 +615,12 @@ final class CropPage extends LinearLayout {
   }
 
   private void syncAngleSlider(float deg, boolean animate) {
+    currentAngleDeg = deg;
     int progress = Math.max(0, Math.min(900, Math.round(deg * 10f) + 450));
     if (animate) angleBar.setProgressAnimated(progress, AppMotion.SLIDER_RESET_MS);
     else angleBar.setProgress(progress);
     angleValue.setText(formatAngle(deg));
+    updateAngleValuePill(Math.abs(deg) >= 0.05f, angleActive > 0.5f);
   }
 
   private boolean isDefaultFraming() {
@@ -521,22 +631,30 @@ final class CropPage extends LinearLayout {
     return r.left <= 0.002f && r.top <= 0.002f && r.right >= 0.998f && r.bottom >= 0.998f;
   }
 
-  private void syncActionButtons() {
+  private void syncPlayActionButtons() {
+    if (!true) return;
     if (resetBtn != null) {
-      resetBtn.setVisibility(isDefaultFraming() ? View.GONE : View.VISIBLE);
+      boolean pristine = isDefaultFraming();
+      resetBtn.setVisibility(pristine ? View.GONE : View.VISIBLE);
+      if (confirmTitle != null) confirmTitle.setVisibility(pristine ? View.VISIBLE : View.GONE);
     }
     if (flipBtn instanceof LinearLayout flipLayout) {
       boolean flipped = cropView.flipH();
       flipLayout.setSelected(flipped);
-      GradientDrawable bg =
-          AppStyle.shape(
-              activity, flipped ? AppStyle.ACCENT_SOFT : AppStyle.CONTROL, 10f, !flipped);
-      if (flipped) bg.setStroke(Math.max(1, dp(1f)), AppStyle.GOLD);
-      flipLayout.setBackground(
-          new RippleDrawable(
-              ColorStateList.valueOf(AppStyle.RIPPLE),
-              bg,
-              AppStyle.shape(activity, Color.WHITE, 10f, false)));
+      if (flipped) {
+        GradientDrawable activeBg =
+            AppStyle.shape(activity, AppStyle.ACCENT_SOFT, UiPolishPolicy.PLAY_TOP_BTN_R_DP, false);
+        activeBg.setStroke(Math.max(1, dp(1f)), AppStyle.GOLD);
+        flipLayout.setBackground(
+            new RippleDrawable(
+                ColorStateList.valueOf(AppStyle.RIPPLE),
+                activeBg,
+                AppStyle.shape(activity, Color.WHITE, UiPolishPolicy.PLAY_TOP_BTN_R_DP, false)));
+      } else {
+        flipLayout.setBackground(
+            AppStyle.playOpticalCapsuleAction(activity, UiPolishPolicy.PLAY_TOP_BTN_R_DP, 0));
+      }
+      AppStyle.applyPlayElevation(flipLayout, 1f, 2f);
       int fg = flipped ? AppStyle.GOLD : AppStyle.INK;
       for (int i = 0; i < flipLayout.getChildCount(); i++) {
         View child = flipLayout.getChildAt(i);
@@ -552,7 +670,15 @@ final class CropPage extends LinearLayout {
   private void updateDimensions() {
     int outW = cropView.outputWidth(fullWidth, fullHeight);
     int outH = cropView.outputHeight(fullWidth, fullHeight);
-    syncActionButtons();
+    if (true) {
+      syncPlayActionButtons();
+      if (Math.abs(currentAngleDeg) >= 0.05f) {
+        dimPill.setText(outW + " × " + outH + " px · " + formatAngle(currentAngleDeg));
+      } else {
+        dimPill.setText(outW + " × " + outH + " px");
+      }
+      return;
+    }
     String prefix = RATIO_LABELS[selectedRatioIndex];
     dimPill.setText(prefix + " · " + outW + " × " + outH);
   }
@@ -563,18 +689,29 @@ final class CropPage extends LinearLayout {
   }
 
   private View actionChip(int iconRes, String label, int color, Runnable action) {
+    boolean play = true;
     LinearLayout btn = new LinearLayout(activity);
     btn.setOrientation(HORIZONTAL);
     btn.setGravity(Gravity.CENTER);
     btn.setClickable(true);
     btn.setFocusable(true);
-    btn.setPadding(dp(8), 0, dp(8), 0);
-    GradientDrawable bg = AppStyle.shape(activity, AppStyle.CONTROL, 10f, true);
-    btn.setBackground(
-        new RippleDrawable(
-            ColorStateList.valueOf(AppStyle.RIPPLE),
-            bg,
-            AppStyle.shape(activity, Color.WHITE, 10f, false)));
+    btn.setPadding(dp(play ? 7 : 8), 0, dp(play ? 7 : 8), 0);
+    if (play && iconRes == R.drawable.ic_ui_reset) {
+      color = AppStyle.GOLD;
+      btn.setBackground(new RippleDrawable(ColorStateList.valueOf(AppStyle.RIPPLE), null,
+          AppStyle.shape(activity, Color.WHITE, 22f, false)));
+    } else if (play) {
+      btn.setBackground(
+          AppStyle.playOpticalCapsuleAction(activity, UiPolishPolicy.PLAY_TOP_BTN_R_DP, 0));
+      AppStyle.applyPlayElevation(btn, 1f, 2f);
+    } else {
+      GradientDrawable bg = AppStyle.shape(activity, AppStyle.CONTROL, 10f, true);
+      btn.setBackground(
+          new RippleDrawable(
+              ColorStateList.valueOf(AppStyle.RIPPLE),
+              bg,
+              AppStyle.shape(activity, Color.WHITE, 10f, false)));
+    }
     if (iconRes != 0) {
       ImageView icon = new ImageView(activity);
       icon.setImageResource(iconRes);
@@ -587,6 +724,7 @@ final class CropPage extends LinearLayout {
     TextView tv = text(label, AppStyle.TYPE_MICRO, color);
     AppStyle.setTypeface(tv, AppStyle.FONT_SEMIBOLD);
     tv.setSingleLine(true);
+    tv.setEllipsize(android.text.TextUtils.TruncateAt.END);
     btn.addView(tv, new LayoutParams(-2, -2));
     btn.setOnClickListener(v -> action.run());
     return btn;

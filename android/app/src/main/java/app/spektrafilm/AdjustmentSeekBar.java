@@ -52,6 +52,7 @@ final class AdjustmentSeekBar extends SeekBar {
   private boolean activeState;
   private float activeProgress; // 0..1
   private float visualProgress; // float progress for smooth step/reset motion
+  private long lastDetentTick;
   private float detentPulse; // 0..1..0
   private ValueAnimator activeAnim, progressAnim, detentAnim;
   private final Runnable activateSoon =
@@ -95,9 +96,18 @@ final class AdjustmentSeekBar extends SeekBar {
     touchSlop = configuration.getScaledTouchSlop();
     doubleTapSlop = configuration.getScaledDoubleTapSlop();
     density = getResources().getDisplayMetrics().density;
-    track = new Track(colors, Math.round(2f * density), density);
-    // Intrinsic box leaves room for active 16×28dp thumb + subtle outer glow without clipping.
-    thumb = new VernierThumb(Math.round(20 * density), Math.round(32 * density), density);
+    boolean play = true;
+    track =
+        new Track(
+            colors,
+            Math.round((play ? UiPolishPolicy.PLAY_SLIDER_TRACK_H_DP : 2f) * density),
+            density);
+    // Intrinsic box leaves room for active thumb expansion + warm halo without clipping.
+    thumb =
+        new VernierThumb(
+            Math.round(20 * density),
+            Math.round(32 * density),
+            density);
     setProgressTintList(null);
     setSecondaryProgressTintList(null);
     setProgressBackgroundTintList(null);
@@ -107,12 +117,16 @@ final class AdjustmentSeekBar extends SeekBar {
     setSplitTrack(false);
     setBackground(null);
     setMinWidth(0);
-    setMinHeight(Math.round(14 * density));
-    setMaxHeight(Math.round(14 * density));
+    int barH = Math.round((play ? 20 : 14) * density);
+    setMinHeight(barH);
+    setMaxHeight(barH);
     int half = thumb.getIntrinsicWidth() / 2;
     thumbHitHalfWidth = Math.max(half + Math.round(8 * density), Math.round(22 * density));
-    // Leave generous thumb travel clearance from both ends so 0% / 100% never hug the screen edge.
-    int inset = Math.max(half + Math.round(6 * density), Math.round(14 * density));
+    // Leave clean thumb travel clearance from both ends so 0% / 100% never clip.
+    int inset =
+        play
+            ? Math.max(half + Math.round(4 * density), Math.round(14 * density))
+            : Math.max(half + Math.round(6 * density), Math.round(14 * density));
     setThumbOffset(half);
     setPadding(inset, 0, inset, 0);
   }
@@ -254,16 +268,21 @@ final class AdjustmentSeekBar extends SeekBar {
   private int tapZone(float x) {
     float center = thumbCenterX();
     int dir = getLayoutDirection() == LAYOUT_DIRECTION_RTL ? -1 : 1;
-    float left = getPaddingLeft();
-    float right = Math.max(left, getWidth() - getPaddingRight());
-    float leftSide = Math.max(0f, center - left);
-    float rightSide = Math.max(0f, right - center);
-    float maxHalf = Math.min(thumbHitHalfWidth, 10f * density);
-    float minHalf = 3f * density;
-    float leftDead = Math.min(maxHalf, Math.max(minHalf, leftSide * 0.40f));
-    float rightDead = Math.min(maxHalf, Math.max(minHalf, rightSide * 0.40f));
-    if (x < center - leftDead) return -dir;
-    if (x > center + rightDead) return dir;
+    if (true) {
+      float left = getPaddingLeft();
+      float right = Math.max(left, getWidth() - getPaddingRight());
+      float leftSide = Math.max(0f, center - left);
+      float rightSide = Math.max(0f, right - center);
+      float maxHalf = Math.min(thumbHitHalfWidth, 10f * density);
+      float minHalf = 3f * density;
+      float leftDead = Math.min(maxHalf, Math.max(minHalf, leftSide * 0.40f));
+      float rightDead = Math.min(maxHalf, Math.max(minHalf, rightSide * 0.40f));
+      if (x < center - leftDead) return -dir;
+      if (x > center + rightDead) return dir;
+      return 0;
+    }
+    if (x < center - thumbHitHalfWidth) return -dir;
+    if (x > center + thumbHitHalfWidth) return dir;
     return 0;
   }
 
@@ -301,7 +320,8 @@ final class AdjustmentSeekBar extends SeekBar {
       dragging = false;
       setPressed(true);
       removeCallbacks(activateSoon);
-      postDelayed(activateSoon, AppMotion.SLIDER_ACTIVE_DELAY_MS);
+      // A tap changes one step. Only a confirmed horizontal drag takes over the workbench.
+      if (!true) postDelayed(activateSoon, AppMotion.SLIDER_ACTIVE_DELAY_MS);
       return true;
     }
     if (touchDown == null) return true;
@@ -373,10 +393,22 @@ final class AdjustmentSeekBar extends SeekBar {
 
   private void stepBy(int delta) {
     int current = getProgress();
-    int next = Math.max(0, Math.min(getMax(), current + delta));
+    int tapStep = (true && getMax() >= 300) ? 5 : 1;
+    int next = Math.max(0, Math.min(getMax(), current + delta * tapStep));
     if (next == current) return;
     if (delegate != null) ticker.onStartTrackingTouch(this);
     setProgressAnimated(next, AppMotion.SLIDER_STEP_MS);
+    if (true && AppMotion.enabled()) {
+      // Pulse just the thumb, not the entire focus HUD. Retarget from the current scale.
+      if (activeAnim != null) activeAnim.cancel();
+      activeAnim = ValueAnimator.ofFloat(activeProgress, .78f, 0f);
+      activeAnim.setDuration(AppMotion.PLAY_STEP_PULSE_MS);
+      activeAnim.addUpdateListener(a -> {
+        activeProgress = (float) a.getAnimatedValue();
+        syncVisualDrawables();
+      });
+      activeAnim.start();
+    }
     lastProgress = current;
     ticker.onProgressChanged(this, next, true);
     if (delegate != null) ticker.onStopTrackingTouch(this);
@@ -493,10 +525,16 @@ final class AdjustmentSeekBar extends SeekBar {
     boolean zero =
         detent != Integer.MIN_VALUE
             && ((from < detent && pos >= detent) || (from > detent && pos <= detent));
-    if (zero) triggerDetentPulse();
     long now = SystemClock.uptimeMillis();
-    // 刻度限 25 次/秒，快速甩动是连续的嗒嗒声而不是一片嗡嗡；过零不受限频。
-    if (zero || now - lastTick >= 40) {
+    boolean due = true
+        ? UiPolishPolicy.sliderTickDue(zero, now - lastTick, now - lastDetentTick)
+        : zero || now - lastTick >= 40;
+    if (due) {
+      if (zero) {
+        lastDetentTick = now;
+        // A step landing exactly on the detent already pulsed in setProgressAnimated.
+        if (!true || dragging || pos != detent) triggerDetentPulse();
+      }
       lastTick = now;
       if (Haptics.enabled) {
         performHapticFeedback(
@@ -618,11 +656,50 @@ final class AdjustmentSeekBar extends SeekBar {
     public void draw(Canvas canvas) {
       Rect bounds = getBounds();
       float radius = height / 2f, y = bounds.exactCenterY();
-      // Precision engineering tick marks (9 ticks with emphasized center index + detent pulse).
+      int baseAlpha = enabled ? alpha : alpha * 2 / 5;
+      if (true) {
+        // Open-Air precision slim rail (2.5dp) with crisp single center zero-detent tick.
+        paint.setAlpha(Math.round(baseAlpha * (monochrome ? 0.55f : 0.92f)));
+        canvas.drawRoundRect(
+            bounds.left, y - radius, bounds.right, y + radius, radius, radius, paint);
+
+        if (detentFraction >= 0f) {
+          float displayDetent = rtl ? 1f - detentFraction : detentFraction;
+          float tx = bounds.left + bounds.width() * displayDetent;
+          float halfH = (5.0f + 2.5f * detentPulse) * density;
+          tickPaint.setStrokeWidth(Math.max(1.5f, 1.5f * density));
+          tickPaint.setStrokeCap(Paint.Cap.ROUND);
+          int tickColor =
+              detentPulse > 0.01f
+                  ? (int) colorEval.evaluate(detentPulse, AppStyle.MUTED, AppStyle.GOLD)
+                  : AppStyle.MUTED;
+          tickPaint.setColor(tickColor);
+          tickPaint.setAlpha(Math.round(baseAlpha * (0.55f + 0.45f * detentPulse)));
+          canvas.drawLine(tx, y - halfH, tx, y + halfH, tickPaint);
+        }
+
+        if (monochrome) {
+          float anchorFrac = detentFraction >= 0f ? detentFraction : 0f;
+          float displayAnchor = rtl ? 1f - anchorFrac : anchorFrac;
+          float displayThumb = rtl ? 1f - visualFraction : visualFraction;
+          float x0 = bounds.left + bounds.width() * Math.min(displayAnchor, displayThumb);
+          float x1 = bounds.left + bounds.width() * Math.max(displayAnchor, displayThumb);
+          if (x1 - x0 >= 1f) {
+            float activeH = (UiPolishPolicy.PLAY_SLIDER_TRACK_H_DP + 0.5f * activeProgress) * density;
+            float activeR = activeH * 0.5f;
+            activePaint.setShader(null);
+            activePaint.setColor(AppStyle.GOLD);
+            activePaint.setAlpha(baseAlpha);
+            canvas.drawRoundRect(x0, y - activeR, x1, y + activeR, activeR, activeR, activePaint);
+          }
+        }
+        return;
+      }
+
+      // Direct edition: 9-tick precision engineering ruler + active range highlight.
       float span = Math.max(1f, bounds.width() - 4 * density);
       float startX = bounds.left + 2 * density;
       tickPaint.setStrokeWidth(Math.max(1f, density));
-      int baseAlpha = enabled ? alpha : alpha * 2 / 5;
       for (int i = 0; i <= 8; i++) {
         boolean center = i == 4;
         float tx = startX + span * (i / 8f);
@@ -703,12 +780,13 @@ final class AdjustmentSeekBar extends SeekBar {
       Rect b = getBounds();
       float cx = b.exactCenterX() + shiftX;
       float cy = b.exactCenterY();
+      int baseAlpha = enabled ? alpha : alpha * 2 / 5;
+
       float w = (14f + 2f * activeProgress) * density;
       float h = (24f + 4f * activeProgress) * density;
       box.set(cx - w * 0.5f, cy - h * 0.5f, cx + w * 0.5f, cy + h * 0.5f);
       float radius = (4.5f + 0.5f * activeProgress) * density;
 
-      int baseAlpha = enabled ? alpha : alpha * 2 / 5;
       if (activeProgress > 0.01f && enabled) {
         float outset = 2.0f * density * activeProgress;
         glowBox.set(

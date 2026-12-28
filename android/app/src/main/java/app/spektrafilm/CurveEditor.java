@@ -170,7 +170,7 @@ final class CurveEditor extends View {
         && Math.abs(points.get(3).y - 0.81f) < 0.03f;
   }
 
-  /** Applies a classic subtle film S-curve (or clears it when the same S is already active). */
+  /** Applies a classic subtle film S-curve (or resets to identity if already S-curved). */
   void toggleFilmSCurve(boolean animate) {
     float[] prevSnapshot = animate ? captureCurrentSamples() : null;
     boolean alreadyS = isFilmSCurve();
@@ -431,9 +431,10 @@ final class CurveEditor extends View {
     float w = getWidth(), h = getHeight();
     if (w <= 0 || h <= 0) return;
 
-    float strokeW = Math.max(1f, d);
+    float strokeW = Math.max(1f, true ? 0.75f * d : d);
     float half = strokeW * 0.5f;
-    float corner = AppStyle.R_MEDIUM * d;
+    float corner =
+        (true ? UiPolishPolicy.PLAY_CURVE_VIEW_R_DP : AppStyle.R_MEDIUM) * d;
     float pad = 10f * d;
 
     boxRect.set(half, half, w - half, h - half);
@@ -453,7 +454,8 @@ final class CurveEditor extends View {
 
     // 1. Instrument stage background
     paint.setStyle(Paint.Style.FILL);
-    paint.setColor(AppStyle.STAGE_BG);
+    paint.setColor(
+        true ? (light ? 0xffeaeaf0 : 0xff19191e) : AppStyle.STAGE_BG);
     c.drawRect(boxRect, paint);
 
     // 2. Crisp 4×4 internal grid (3×3 inner lines aligned to 0.25 / 0.50 / 0.75 plot anchors)
@@ -556,10 +558,11 @@ final class CurveEditor extends View {
 
     c.restoreToCount(save);
 
-    // 6. Crisp 1dp rounded outer bezel
+    // 6. Crisp outer bezel (0.75dp optical hairline on Play, 1dp outline on Direct)
     paint.setStyle(Paint.Style.STROKE);
     paint.setStrokeWidth(strokeW);
-    paint.setColor(AppStyle.OUTLINE);
+    paint.setColor(
+        true ? (light ? 0x16000000 : 0x1effffff) : AppStyle.OUTLINE);
     c.drawRoundRect(boxRect, corner, corner, paint);
   }
 

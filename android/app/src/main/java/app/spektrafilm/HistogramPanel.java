@@ -67,24 +67,22 @@ final class HistogramPanel extends LinearLayout {
     syncAccessibility();
   }
 
-  /** Short panels trim a few dp vertically while keeping the exact same frameless language. */
-  /** Floating compact HUD badge mounted in the top-right corner of the photo stage. */
+  /** Floating compact HUD badge mounted in top-right of photoStage (Play Open-Air mode). */
   void setFloatingOverlay(boolean floating) {
     if (floatingOverlay == floating) return;
     floatingOverlay = floating;
     if (floating) {
       android.graphics.drawable.GradientDrawable bg =
-          AppStyle.shape(getContext(), 0xc40a0a0c, 12f, false);
+          AppStyle.shape(getContext(), 0xb80f1117, 12f, false);
       bg.setStroke(Math.max(1, dp(0.75f)), 0x26ffffff);
       setBackground(bg);
       setClipToOutline(true);
-      setPadding(dp(6), dp(4), dp(6), dp(4));
-      scope.getLayoutParams().height = dp(34);
+      setPadding(dp(6), dp(5), dp(6), dp(4));
+      scope.getLayoutParams().height = dp(39);
       scope.requestLayout();
     } else {
       setBackground(null);
       setClipToOutline(false);
-      setPadding(0, 0, 0, 0);
       scope.getLayoutParams().height = dp(compact ? 40 : 50);
       applySpacing();
       scope.requestLayout();
@@ -92,6 +90,7 @@ final class HistogramPanel extends LinearLayout {
     scope.invalidate();
   }
 
+  /** Short panels trim a few dp vertically while keeping the exact same frameless language. */
   void setCompact(boolean nextCompact) {
     if (floatingOverlay) return;
     if (compact == nextCompact) return;
@@ -265,6 +264,7 @@ final class HistogramPanel extends LinearLayout {
     private final Paint featherPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint railPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint dotPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint labelPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint layerPaint = new Paint();
     private final Path fillPath = new Path();
     private final Path strokePath = new Path();
@@ -472,13 +472,13 @@ final class HistogramPanel extends LinearLayout {
         }
         if (total > 0) {
           int rLow = frame.bins[offset] + frame.bins[offset + 1];
-          int gLow = frame.bins[offset + n] + frame.bins[offset + n + 1];
-          int bLow = frame.bins[offset + 2 * n] + frame.bins[offset + 2 * n + 1];
+          int gLow = frame.bins[4 + n] + frame.bins[5 + n];
+          int bLow = frame.bins[4 + 2 * n] + frame.bins[5 + 2 * n];
           int minLow = Math.min(rLow, Math.min(gLow, bLow));
 
-          int rHigh = frame.bins[offset + last - 1] + frame.bins[offset + last];
-          int gHigh = frame.bins[offset + n + last - 1] + frame.bins[offset + n + last];
-          int bHigh = frame.bins[offset + 2 * n + last - 1] + frame.bins[offset + 2 * n + last];
+          int rHigh = frame.bins[4 + last - 1] + frame.bins[4 + last];
+          int gHigh = frame.bins[4 + n + last - 1] + frame.bins[4 + n + last];
+          int bHigh = frame.bins[4 + 2 * n + last - 1] + frame.bins[4 + 2 * n + last];
           int maxHigh = Math.max(rHigh, Math.max(gHigh, bHigh));
 
           nextShadowClip = (minLow / (float) total) > CLIP_THRESHOLD;
@@ -607,8 +607,7 @@ final class HistogramPanel extends LinearLayout {
       featherPaint.setShader(null);
     }
 
-    private void drawRgbWave(
-        Canvas canvas, int w, int h, float baseline, float amplitude, boolean light, float weight) {
+    private void drawRgbWave(Canvas canvas, int w, int h, float baseline, float amplitude, boolean light, float weight) {
       layerPaint.setAlpha(Math.round(255 * weight));
       int layer = canvas.saveLayer(0f, 0f, w, h, layerPaint);
       if (!light) {
@@ -652,8 +651,7 @@ final class HistogramPanel extends LinearLayout {
       canvas.restoreToCount(layer);
     }
 
-    private void drawLumaWave(
-        Canvas canvas, int w, int h, float baseline, float amplitude, boolean light, float weight) {
+    private void drawLumaWave(Canvas canvas, int w, int h, float baseline, float amplitude, boolean light, float weight) {
       layerPaint.setAlpha(Math.round(255 * weight));
       int layer = canvas.saveLayer(0f, 0f, w, h, layerPaint);
       buildPaths(lumaDraw, w, baseline, amplitude);
@@ -682,7 +680,8 @@ final class HistogramPanel extends LinearLayout {
       ensureShaders(w, h, light);
 
       float railH = Math.max(1f, dpf(1f));
-      float baseline = h - railH;
+      float labelReserve = floatingOverlay ? dpf(10f) : 0f;
+      float baseline = h - railH - labelReserve;
       float topPad = dpf(floatingOverlay ? 3f : 6f);
       float amplitude = Math.max(dpf(4f), baseline - topPad);
 
@@ -690,7 +689,7 @@ final class HistogramPanel extends LinearLayout {
       strokePaint.setBlendMode(null);
       strokePaint.setShader(null);
       strokePaint.setStrokeWidth(Math.max(1f, dpf(0.75f)));
-      strokePaint.setColor(light ? 0x14111113 : 0x12ffffff);
+      strokePaint.setColor(light ? 0x14111113 : 0x18ffffff);
       for (int i = 1; i < 5; i++) {
         float x = Math.round(w * i / 5f) + 0.5f;
         canvas.drawLine(x, topPad * 0.7f, x, baseline, strokePaint);
@@ -709,19 +708,29 @@ final class HistogramPanel extends LinearLayout {
 
       // 3. Precision 1dp tonal hairline along the baseline.
       railPaint.setShader(railShader);
-      canvas.drawRect(0f, baseline, w, h, railPaint);
+      canvas.drawRect(0f, baseline, w, baseline + railH, railPaint);
       railPaint.setShader(null);
 
       // 4. Silent clipping micro-dots with smooth scale/fade entrance + single halo pulse.
-      float dotR = dpf(2.4f);
+      float dotR = dpf(2.2f);
       float dotY = dpf(floatingOverlay ? 4f : 6f);
       if (shadowClipProgress > 0.01f) {
-        int col = light ? 0xff1c1c22 : 0xffe4e4ec;
+        int col = floatingOverlay ? 0xff60a5fa : (light ? 0xff1c1c22 : 0xffe4e4ec);
         drawClipDot(canvas, dpf(5f), dotY, dotR, col, shadowClipProgress, shadowHaloPulse);
       }
       if (highlightClipProgress > 0.01f) {
         drawClipDot(
             canvas, w - dpf(5f), dotY, dotR, AppStyle.GOLD, highlightClipProgress, highlightHaloPulse);
+      }
+
+      // 5. Floating overlay micro mode label (RGB / LUMA).
+      if (floatingOverlay) {
+        labelPaint.setColor(0xbfffffff);
+        labelPaint.setTextSize(dpf(8f));
+        labelPaint.setTextAlign(Paint.Align.CENTER);
+        labelPaint.setTypeface(AppStyle.typeface(getContext(), AppStyle.FONT_BOLD));
+        labelPaint.setLetterSpacing(0.08f);
+        canvas.drawText(lumaMode ? "LUMA" : "RGB", w * 0.5f, h - dpf(1f), labelPaint);
       }
     }
 

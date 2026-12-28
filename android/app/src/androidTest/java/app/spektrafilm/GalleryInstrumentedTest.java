@@ -89,7 +89,8 @@ public final class GalleryInstrumentedTest extends ActivityInstrumentationTestCa
   }
 
   private View findByDescription(View view, String description) {
-    if (description.contentEquals(view.getContentDescription())) return view;
+    CharSequence current = view.getContentDescription();
+    if (current != null && description.contentEquals(current)) return view;
     if (view instanceof ViewGroup)
       for (int i = 0; i < ((ViewGroup) view).getChildCount(); i++) {
         View found = findByDescription(((ViewGroup) view).getChildAt(i), description);
@@ -156,10 +157,11 @@ public final class GalleryInstrumentedTest extends ActivityInstrumentationTestCa
               () -> grid.performItemClick(grid.getChildAt(1), 1, grid.getAdapter().getItemId(1)));
       getInstrumentation().waitForIdleSync();
       FrameLayout selectedTile = (FrameLayout) grid.getChildAt(1);
-      View badge = selectedTile.getChildAt(2);
+      View badge = find(selectedTile, "1");
+      assertNotNull("Order badge 1 is visible", badge);
       assertEquals(View.VISIBLE, badge.getVisibility());
-      assertEquals(AppStyle.dp(activity, AppStyle.SELECTION_BADGE), badge.getWidth());
-      assertEquals(AppStyle.dp(activity, AppStyle.SELECTION_BADGE), badge.getHeight());
+      assertTrue(badge.getWidth() >= AppStyle.dp(activity, 20));
+      assertTrue(badge.getHeight() >= AppStyle.dp(activity, 20));
       assertTrue("The photo keeps the full selection target", selectedTile.getWidth() > badge.getWidth());
       assertTrue(sheet[0].isShowing());
       getInstrumentation()
@@ -169,6 +171,11 @@ public final class GalleryInstrumentedTest extends ActivityInstrumentationTestCa
                           sheet[0].getWindow().getDecorView(), "确认导入")
                       .performClick());
       assertEquals("unique-frame-1", selected[0]);
+      long dismissDeadline = System.currentTimeMillis() + 1500L;
+      while (sheet[0].isShowing() && System.currentTimeMillis() < dismissDeadline) {
+        Thread.sleep(40);
+        getInstrumentation().waitForIdleSync();
+      }
       assertFalse(sheet[0].isShowing());
     } finally {
       getInstrumentation().runOnMainSync(() -> sheet[0].dismiss());
@@ -186,10 +193,12 @@ public final class GalleryInstrumentedTest extends ActivityInstrumentationTestCa
     return null;
   }
 
-  public void testSelectionStopsAtTwentyWithoutDiscardingPreviousChoices() throws Exception {
+  public void testSelectionStopsAtNinetyNineWithoutDiscardingPreviousChoices() throws Exception {
+    assertEquals(99, MainActivity.MAX_BATCH_IMPORT);
     MainActivity activity = getActivity();
+    int limit = MainActivity.MAX_BATCH_IMPORT;
     List<GalleryPhotos.Photo> photos = new ArrayList<>();
-    for (int i = 0; i < 21; i++)
+    for (int i = 0; i < limit + 1; i++)
       photos.add(
           GalleryPhotos.Photo.imported(
               "limited-frame-" + i,
@@ -202,7 +211,7 @@ public final class GalleryInstrumentedTest extends ActivityInstrumentationTestCa
               sheet[0] =
                   new GallerySheet(
                       activity,
-                      20,
+                      limit,
                       new GallerySheet.Listener() {
                         public void importPhotos(List<GalleryPhotos.Photo> chosen) {}
 
@@ -218,32 +227,47 @@ public final class GalleryInstrumentedTest extends ActivityInstrumentationTestCa
       getInstrumentation()
           .runOnMainSync(
               () -> {
-                for (int i = 0; i < 21; i++)
+                for (int i = 0; i < limit + 1; i++)
                   grid.performItemClick(null, i, grid.getAdapter().getItemId(i));
               });
       getInstrumentation().waitForIdleSync();
-      View selectedTwenty =
-          find(sheet[0].getWindow().getDecorView(), "已选 20 张");
-      assertNotNull(selectedTwenty);
+      View selectedLimit =
+          find(sheet[0].getWindow().getDecorView(), "已选 " + limit + " 张");
+      assertNotNull(selectedLimit);
       View feedback = sheet[0].getWindow().getDecorView().findViewWithTag(AppNotice.TAG);
       assertTrue("Selection-limit feedback is text in the gallery's own window", feedback instanceof TextView);
-      assertEquals("最多选择 20 张照片", ((TextView) feedback).getText().toString());
-      for (android.graphics.drawable.Drawable icon : ((TextView) feedback).getCompoundDrawables())
-        assertNull("Selection-limit feedback contains no app icon", icon);
+      assertEquals("最多选择 " + limit + " 张照片", ((TextView) feedback).getText().toString());
+      for (android.graphics.drawable.Drawable icon : ((TextView) feedback).getCompoundDrawablesRelative())
+        assertFalse(
+            "Selection-limit feedback contains no bitmap app icon",
+            icon instanceof android.graphics.drawable.BitmapDrawable);
       TextView confirm =
           (TextView) findPrefix(sheet[0].getWindow().getDecorView(), "确认导入");
       assertNotNull(confirm);
       assertTrue(confirm.isEnabled());
+      assertEquals("确认导入 · " + limit + " 张", confirm.getText().toString());
 
-      // At the limit the newest tap is rejected before the existing 20 are preserved.
+      // At the limit the newest tap is rejected before the existing 99 are preserved.
       getInstrumentation()
           .runOnMainSync(
               () -> grid.performItemClick(null, 0, grid.getAdapter().getItemId(0)));
-      assertNotNull(find(sheet[0].getWindow().getDecorView(), "已选 19 张"));
+      assertNotNull(find(sheet[0].getWindow().getDecorView(), "已选 " + (limit - 1) + " 张"));
       getInstrumentation()
           .runOnMainSync(
-              () -> grid.performItemClick(null, 20, grid.getAdapter().getItemId(20)));
-      assertNotNull(find(sheet[0].getWindow().getDecorView(), "已选 20 张"));
+              () -> {
+                grid.performItemClick(null, limit, grid.getAdapter().getItemId(limit));
+                grid.setSelection(limit);
+              });
+      getInstrumentation().waitForIdleSync();
+      assertNotNull(find(sheet[0].getWindow().getDecorView(), "已选 " + limit + " 张"));
+      View badge = find(sheet[0].getWindow().getDecorView(), String.valueOf(limit));
+      assertTrue("Order badge 99 is rendered visibly", badge instanceof TextView);
+      TextView badgeText = (TextView) badge;
+      assertEquals(1, badgeText.getLineCount());
+      assertTrue(
+          "Order badge 99 must not clip horizontally",
+          badgeText.getWidth() - badgeText.getPaddingLeft() - badgeText.getPaddingRight()
+              >= Math.floor(badgeText.getPaint().measureText(String.valueOf(limit))));
     } finally {
       getInstrumentation().runOnMainSync(() -> sheet[0].dismiss());
     }
@@ -282,7 +306,7 @@ public final class GalleryInstrumentedTest extends ActivityInstrumentationTestCa
       ListView albums = list(sheet[0].getWindow().getDecorView());
       assertNotNull(albums);
       assertTrue(albums.isShown());
-      assertEquals(1, albums.getAdapter().getCount());
+      assertEquals(2, albums.getAdapter().getCount());
       GridView gridView = grid(sheet[0].getWindow().getDecorView());
       assertNotNull(gridView);
       View photosPanel = (View) gridView.getParent();
@@ -311,13 +335,116 @@ public final class GalleryInstrumentedTest extends ActivityInstrumentationTestCa
           .runOnMainSync(
               () ->
                   albums.performItemClick(
-                      albums.getChildAt(0), 0, albums.getAdapter().getItemId(0)));
+                      albums.getChildAt(1), 1, albums.getAdapter().getItemId(1)));
       getInstrumentation().waitForIdleSync();
       assertFalse(albums.isShown());
       assertTrue(gridView.isShown());
-      assertNotNull(find(sheet[0].getWindow().getDecorView(), "已导入"));
     } finally {
       getInstrumentation().runOnMainSync(() -> sheet[0].dismiss());
+    }
+  }
+
+  public void testBatchImportAcceptsNinetyNineAndTruncatesOverLimit() throws Exception {
+    MainActivity activity = getActivity();
+    File dir = new File(activity.getCacheDir(), "batch-import-99-qa");
+    if (!dir.exists()) assertTrue(dir.mkdirs());
+    File sample = new File(dir, "sample.jpg");
+    android.graphics.Bitmap bmp =
+        android.graphics.Bitmap.createBitmap(64, 64, android.graphics.Bitmap.Config.ARGB_8888);
+    bmp.eraseColor(0xff4a6fa5);
+    try (java.io.FileOutputStream out = new java.io.FileOutputStream(sample)) {
+      assertTrue(bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, out));
+    } finally {
+      bmp.recycle();
+    }
+
+    int limit = MainActivity.MAX_BATCH_IMPORT;
+    assertEquals(99, limit);
+    List<GalleryPhotos.Photo> hundred = new ArrayList<>();
+    android.net.Uri sampleUri = android.net.Uri.fromFile(sample);
+    for (int i = 0; i < limit + 1; i++) {
+      hundred.add(
+          new GalleryPhotos.Photo(
+              sampleUri, null, "batch99_" + i + ".jpg", "qa", "QA", null));
+    }
+
+    java.lang.reflect.Field libraryField = MainActivity.class.getDeclaredField("library");
+    libraryField.setAccessible(true);
+    java.lang.reflect.Field runningField =
+        MainActivity.class.getDeclaredField("batchImportRunning");
+    runningField.setAccessible(true);
+    java.lang.reflect.Method importBatch =
+        MainActivity.class.getDeclaredMethod("importPhotosBatch", List.class);
+    importBatch.setAccessible(true);
+
+    @SuppressWarnings("unchecked")
+    List<Object> library = (List<Object>) libraryField.get(activity);
+    int beforeCount = library.size();
+    Set<Object> beforeItems = new java.util.HashSet<>(library);
+    String[] overflowNotice = {null};
+    try {
+      getInstrumentation()
+          .runOnMainSync(
+              () -> {
+                try {
+                  importBatch.invoke(activity, hundred);
+                  View notice = activity.getWindow().getDecorView().findViewWithTag(AppNotice.TAG);
+                  if (notice instanceof TextView tv) overflowNotice[0] = tv.getText().toString();
+                } catch (Exception e) {
+                  throw new RuntimeException(e);
+                }
+              });
+      assertEquals(
+          "每次最多导入 " + limit + " 张，已选取前 " + limit + " 张", overflowNotice[0]);
+
+      long deadline = System.currentTimeMillis() + 60_000L;
+      while (System.currentTimeMillis() < deadline) {
+        boolean running = (Boolean) runningField.get(activity);
+        if (!running && library.size() >= beforeCount + limit) break;
+        Thread.sleep(100);
+      }
+      getInstrumentation().waitForIdleSync();
+      assertFalse("Batch import finished", (Boolean) runningField.get(activity));
+      assertEquals(
+          "Exact 99 photos imported from 100-item request", beforeCount + limit, library.size());
+      int keepAwake = android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON;
+      assertEquals(
+          "FLAG_KEEP_SCREEN_ON cleared after batch import",
+          0,
+          activity.getWindow().getAttributes().flags & keepAwake);
+    } finally {
+      // Remove only the QA frames created by this test and persist the clean library.
+      getInstrumentation()
+          .runOnMainSync(
+              () -> {
+                try {
+                  List<Object> added = new ArrayList<>();
+                  for (Object item : library) {
+                    if (!beforeItems.contains(item)) added.add(item);
+                  }
+                  library.removeAll(added);
+                  java.lang.reflect.Method writeLib =
+                      MainActivity.class.getDeclaredMethod("writeLibrary");
+                  writeLib.setAccessible(true);
+                  writeLib.invoke(activity);
+                  java.lang.reflect.Field idField = null;
+                  java.lang.reflect.Field pathField = null;
+                  for (Object item : added) {
+                    if (idField == null) {
+                      idField = item.getClass().getDeclaredField("id");
+                      idField.setAccessible(true);
+                      pathField = item.getClass().getDeclaredField("path");
+                      pathField.setAccessible(true);
+                    }
+                    new File((String) pathField.get(item)).delete();
+                    new File(new File(activity.getFilesDir(), "thumbnails"), idField.get(item) + ".jpg")
+                        .delete();
+                  }
+                } catch (Exception ignored) {
+                }
+              });
+      sample.delete();
+      dir.delete();
     }
   }
 }

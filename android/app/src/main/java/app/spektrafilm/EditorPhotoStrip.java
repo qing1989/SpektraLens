@@ -246,12 +246,21 @@ final class EditorPhotoStrip extends HorizontalScrollView {
     view.setTag("editor.strip." + photo.id);
     view.setClickable(true);
     view.setFocusable(true);
+    boolean play = true;
     // Fixed 2dp ring: the photo sits inside the border, not underneath it.
-    view.setPadding(dp(2), dp(2), dp(2), dp(2));
+    int padDp = play ? (int) UiPolishPolicy.PLAY_STRIP_THUMB_INSET_DP : 2;
+    view.setPadding(dp(padDp), dp(padDp), dp(padDp), dp(padDp));
     ImageView image = new ImageView(context);
     image.setScaleType(ImageView.ScaleType.CENTER_CROP);
-    image.setBackground(AppStyle.shape(context, AppStyle.CONTROL, RADIUS_DP - 2, false));
+    float innerR = play ? UiPolishPolicy.PLAY_STRIP_THUMB_INNER_R_DP : (RADIUS_DP - 2);
+    image.setBackground(AppStyle.shape(context, AppStyle.CONTROL, innerR, false));
     image.setClipToOutline(true);
+    if (play) {
+      GradientDrawable rim = AppStyle.shape(context, Color.TRANSPARENT, innerR, false);
+      rim.setStroke(
+          Math.max(1, dp(0.5f)), AppStyle.isLight() ? 0x18111113 : 0x24ffffff);
+      image.setForeground(rim);
+    }
     image.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
     view.addView(image, new FrameLayout.LayoutParams(-1, -1));
     view.setOnClickListener(
@@ -264,15 +273,17 @@ final class EditorPhotoStrip extends HorizontalScrollView {
   }
 
   private void style(Thumb thumb, boolean selected) {
+    boolean play = true;
+    float outerR = play ? UiPolishPolicy.PLAY_STRIP_THUMB_R_DP : RADIUS_DP;
     int stroke = dp(selected ? 1.75f : 0f);
-    GradientDrawable border = AppStyle.shape(context, Color.TRANSPARENT, RADIUS_DP, false);
+    GradientDrawable border = AppStyle.shape(context, Color.TRANSPARENT, outerR, false);
     if (selected) border.setStroke(stroke, AppStyle.GOLD);
     // Keep the selected accent ring outside the inset image; unselected tiles stay borderless.
-    int ring = dp(2);
+    int ring = dp(play ? (int) UiPolishPolicy.PLAY_STRIP_THUMB_INSET_DP : 2);
     int offset = selected ? Math.max(0, ring - Math.round(stroke / 2f)) : 0;
     LayerDrawable inset = new LayerDrawable(new android.graphics.drawable.Drawable[] {border});
     inset.setLayerInset(0, offset, offset, offset, offset);
-    GradientDrawable mask = AppStyle.shape(context, Color.WHITE, RADIUS_DP, false);
+    GradientDrawable mask = AppStyle.shape(context, Color.WHITE, outerR, false);
     thumb.view.setForeground(
         new RippleDrawable(
             ColorStateList.valueOf(AppStyle.RIPPLE), selected ? inset : null, mask));

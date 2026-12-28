@@ -7,6 +7,7 @@ import java.util.regex.Pattern;
 
 /** Static-image and camera-RAW allow-list shared across gallery and file import. */
 final class PhotoFormatPolicy {
+  static final int MAX_BATCH_IMPORT = 99;
   private static final String RAW_EXT_GROUP =
       "dng|rw2|arw|cr2|cr3|nef|nrw|raf|orf|pef|srw|3fr|iiq|sr2|srf|raw|gpr|dcr|kdc|mrw|x3f|erf";
   private static final Pattern SUPPORTED_EXTENSION =

@@ -393,6 +393,14 @@ final class HomePhotoImages implements AutoCloseable {
     items.values().removeIf(item -> !item.hero);
   }
 
+  void unbindCard(ImageView view) {
+    Item item = items.remove(view);
+    if (item == null) return;
+    Request request = inFlight.get(item);
+    if (request != null) request.current = false;
+    view.setImageDrawable(null);
+  }
+
   void remove(File original) {
     if (original == null) return;
     evictMemoryByOriginal(original);
